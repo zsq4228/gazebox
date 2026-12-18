@@ -1,0 +1,183 @@
+"""Drive the whole app loop headlessly: fake camera features, fake keys, fake screenshot."""
+
+import queue
+import time
+
+import numpy as np
+import pytest
+
+from conftest import SCREEN, synthetic_features
+from gazebox import app as app_mod
+from gazebox import config
+from gazebox.model import GazeModel
+from gazebox.selection import latest_selection
+from gazebox.snap import Candidate
+
+QtWidgets = pytest.importorskip("PySide6.QtWidgets")
+
+
+class FakeTracker:
+    def __init__(self, *a, **k):
+        self.q = queue.SimpleQueue()
+        self.error = None
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def drain(self):
+        out = []
+        while not self.q.empty():
+            out.append(self.q.get())
+        return out
+
+
+class FakeKeys:
+    def __init__(self, key_name, events):
+        self.events = events
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+@pytest.fixture
+def qt_app():
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    return app
+
+
+@pytest.fixture
+def model():
+    rng = np.random.default_rng(0)
+    feats, targets = [], []
+    for fy in np.linspace(0.05, 0.95, 5):
+        for fx in np.linspace(0.05, 0.95, 5):
+            for _ in range(20):
+                x, y = fx * SCREEN[0], fy * SCREEN[1]
+                feats.append(synthetic_features(x, y, rng, 0.002))
+                targets.append((x, y))
+    m = GazeModel.fit(np.array(feats), np.array(targets), SCREEN)
+    m.error_px = 80.0
+    return m
+
+
+def make_app(monkeypatch, qt_app, model, snap=False, candidates=None):
+    monkeypatch.setattr(app_mod, "KeyListener", FakeKeys)
+    import gazebox.tracker
+
+    monkeypatch.setattr(gazebox.tracker, "GazeTracker", FakeTracker)
+    screen_w = qt_app.primaryScreen().geometry().width()
+    screen_h = qt_app.primaryScreen().geometry().height()
+    frame = np.zeros((screen_h * 2, screen_w * 2, 3), dtype=np.uint8)
+    frame[:, :, 1] = 120
+    monkeypatch.setattr(app_mod, "grab_primary", lambda: frame)
+    if candidates is not None:
+        import gazebox.snap
+
+        monkeypatch.setattr(gazebox.snap, "find_candidates", lambda rgb, model, effort: candidates)
+    settings = config.Settings(snap=snap, min_hold_s=0.1)
+    a = app_mod.GazeboxApp(settings, model, qt_app)
+    return a
+
+
+def look_and_hold(a, x, y, t0):
+    """Stream gaze at (x, y) for one second while holding the key."""
+    a.keys.put(("down", t0))
+    for i in range(30):
+        a.tracker.q.put((t0 + i / 30, synthetic_features(x, y)))
+    return t0 + 1.0
+
+
+def test_hold_release_captures_region(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model)
+    sx, sy = a.screen_w * 0.4, a.screen_h * 0.5
+    a.machine.min_hold = 0.0
+    t_end = look_and_hold(a, sx, sy, t0=time.monotonic() - 2.0)
+    a.step()
+    a.step()
+    assert a.machine.selecting and a.state.box is not None
+    cx, cy = a.state.box.center
+    assert abs(cx - sx) < 60 and abs(cy - sy) < 60
+
+    captured = {}
+    monkeypatch.setattr(
+        "PySide6.QtCore.QTimer.singleShot", lambda ms, fn: captured.setdefault("fn", fn)
+    )
+    a.keys.put(("up", t_end))
+    a.step()
+    captured["fn"]()
+    rec = latest_selection()
+    assert rec["kind"] == "region"
+    x, y, w, h = rec["rect"]
+    assert w == a.box_px and abs(x + w / 2 - sx) < 60
+    clip = QtWidgets.QApplication.clipboard().image()
+    assert clip.width() == 2 * w  # Retina-style 2x frame
+
+
+def test_snap_review_and_confirm(monkeypatch, qt_app, model):
+    cands = [Candidate("Run button", 10, 10, 80, 40), Candidate("Stop button", 100, 10, 80, 40)]
+    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=cands)
+    a.machine.min_hold = 0.0
+    t_end = look_and_hold(a, a.screen_w * 0.6, a.screen_h * 0.3, t0=time.monotonic() - 2.0)
+    a.step()
+    a.step()
+    captured = {}
+    monkeypatch.setattr("PySide6.QtCore.QTimer.singleShot", lambda ms, fn: captured.setdefault("fn", fn))
+    a.keys.put(("up", t_end))
+    a.step()
+    captured["fn"]()
+    a.pending.result(timeout=5)
+    a.step()
+    assert [label for _, label in a.state.candidates] == ["Run button", "Stop button"]
+
+    # tap: next candidate
+    a.keys.put(("down", t_end + 1.0))
+    a.keys.put(("up", t_end + 1.05))
+    a.step()
+    assert a.active == 1
+
+    a._confirm()
+    rec = latest_selection()
+    assert rec["kind"] == "target" and rec["label"] == "Stop button"
+    assert rec["other_candidates"] == ["Run button"]
+    assert rec["rect"][2] == 40  # 80 physical px at 2x
+    assert rec["region_image"]
+
+
+def test_escape_cancels_while_claude_is_looking(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=[])
+    a.machine.min_hold = 0.0
+    t_end = look_and_hold(a, a.screen_w * 0.5, a.screen_h * 0.5, t0=time.monotonic() - 2.0)
+    a.step()
+    a.step()
+    captured = {}
+    monkeypatch.setattr("PySide6.QtCore.QTimer.singleShot", lambda ms, fn: captured.setdefault("fn", fn))
+    a.keys.put(("up", t_end))
+    a.step()
+    captured["fn"]()
+    assert a.state.region is not None and "looking" in a.state.status
+    a.keys.put(("esc", t_end + 0.5))
+    a.step()
+    assert a.state.region is None and a.state.status == ""
+
+
+def test_overlay_paints_offscreen(qt_app):
+    from gazebox.overlay import Overlay, OverlayState
+    from gazebox.selection import Rect
+
+    o = Overlay(qt_app.primaryScreen())
+    o.set_state(
+        OverlayState(
+            region=Rect(100, 100, 300, 200),
+            candidates=[(Rect(10, 10, 50, 30), "a label"), (Rect(80, 40, 60, 30), "b")],
+            active=0,
+            status="tap = next",
+        )
+    )
+    img = o.grab().toImage()
+    assert not img.isNull()

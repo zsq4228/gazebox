@@ -1,0 +1,52 @@
+"""Screen capture and image helpers."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from gazebox.selection import Rect
+
+
+def grab_primary() -> np.ndarray:
+    """Full screenshot of the primary display as an (H, W, 3) RGB array in physical pixels.
+
+    On macOS the terminal running gazebox needs Screen Recording permission;
+    without it the capture comes back as wallpaper only.
+    """
+    import mss
+
+    with mss.MSS() as sct:
+        shot = sct.grab(sct.monitors[1])
+        bgra = np.asarray(shot)
+    return np.ascontiguousarray(bgra[:, :, 2::-1])
+
+
+def crop(frame: np.ndarray, rect: Rect, scale: float) -> np.ndarray:
+    """Cut a logical-pixel rect out of a physical-pixel frame (Retina scale is usually 2)."""
+    h, w = frame.shape[:2]
+    x0 = int(np.clip(round(rect.x * scale), 0, w))
+    y0 = int(np.clip(round(rect.y * scale), 0, h))
+    x1 = int(np.clip(round((rect.x + rect.w) * scale), x0, w))
+    y1 = int(np.clip(round((rect.y + rect.h) * scale), y0, h))
+    return np.ascontiguousarray(frame[y0:y1, x0:x1])
+
+
+def encode_png(rgb: np.ndarray) -> bytes:
+    import cv2
+
+    ok, buf = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    if not ok:
+        raise RuntimeError("PNG encoding failed")
+    return buf.tobytes()
+
+
+def resize_to_fit(rgb: np.ndarray, max_edge: int) -> tuple[np.ndarray, float]:
+    """Downscale so the long edge is at most max_edge. Returns (image, factor <= 1)."""
+    h, w = rgb.shape[:2]
+    factor = min(1.0, max_edge / max(h, w))
+    if factor >= 1.0:
+        return rgb, 1.0
+    import cv2
+
+    size = (max(1, round(w * factor)), max(1, round(h * factor)))
+    return cv2.resize(rgb, size, interpolation=cv2.INTER_AREA), factor
