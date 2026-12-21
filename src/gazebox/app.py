@@ -15,6 +15,7 @@ from gazebox.capture import crop, encode_png, grab_primary
 from gazebox.filters import OneEuroFilter, StickyBox
 from gazebox.hotkey import Action, HoldTapMachine, KeyListener
 from gazebox.model import GazeModel
+from gazebox.pointer import warp_cursor
 from gazebox.selection import Rect, box_around, box_size, save_selection, settle_point
 
 FLASH_S = 0.9
@@ -87,8 +88,20 @@ class GazeboxApp:
                 if self.settings.snap
                 else "AI snap is off (use --snap to turn it on).\n"
             )
+            + (
+                "Freefall mode: after a selection the pointer moves there. Hold Freefall's talk "
+                'shortcut (Ctrl+Space) and say "click" or "scroll down"; for anything else run '
+                '`gazebox ask "..."`.\n'
+                if self.settings.freefall
+                else "The pointer moves to each selection (--warp).\n" if self.settings.warp else ""
+            )
             + "Ctrl+C to quit."
         )
+        if self.settings.freefall:
+            from gazebox.freefall import brain_running
+
+            if not brain_running():
+                print("note: Freefall doesn't seem to be running (no ~/.freefall control socket). Open the app.")
 
     def shutdown(self) -> None:
         self.timer.stop()
@@ -211,7 +224,8 @@ class GazeboxApp:
         )
         self._to_clipboard(rgb)
         if not self.settings.snap:
-            self._flash(rect, "Region copied")
+            self._point_at(rect)
+            self._flash(rect, self._done_text("Region copied"))
             return
         from gazebox.snap import find_candidates
 
@@ -232,10 +246,12 @@ class GazeboxApp:
         try:
             cands = fut.result()
         except Exception as e:
-            self._flash(self.region, f"AI failed ({e}); region kept")
+            self._point_at(self.region)
+            self._flash(self.region, self._done_text(f"AI failed ({e}); region kept"))
             return
         if not cands:
-            self._flash(self.region, "No clear target; region kept")
+            self._point_at(self.region)
+            self._flash(self.region, self._done_text("No clear target; region kept"))
             return
         s = self.region_scale
         self.candidates = cands
@@ -275,9 +291,26 @@ class GazeboxApp:
         )
         self._to_clipboard(sub)
         self.candidates = []
-        self._flash(target, f"Copied: {c.label}")
+        self._point_at(target)
+        self._flash(target, self._done_text(f"Copied: {c.label}"))
 
     # ---- helpers ---------------------------------------------------------
+
+    def _point_at(self, rect: Rect | None) -> None:
+        """Move the system pointer to the selection (--warp / --freefall)."""
+        if rect is None or not self.settings.warp:
+            return
+        try:
+            warp_cursor(*rect.center)
+        except Exception as e:  # e.g. missing Accessibility permission
+            print(f"could not move the pointer: {e}")
+
+    def _done_text(self, text: str) -> str:
+        if self.settings.freefall:
+            return f"{text} · ⌃Space + “click”, or gazebox ask"
+        if self.settings.warp:
+            return f"{text} · pointer moved"
+        return text
 
     def _flash(self, rect: Rect | None, text: str) -> None:
         self.state = self._State(flash=rect, status=text)

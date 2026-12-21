@@ -59,3 +59,8 @@ class Settings:
     model: str = "claude-opus-5-5"
     effort: str = "low"
     show_gaze: bool = False
+    # Move the system pointer to each finished selection (MAGIC pointing), so any
+    # tool that treats the pointer as "here" (Freefall, voice agents) gets it.
+    warp: bool = False
+    # Freefall preset: warp plus hints for Freefall's push-to-talk.
+    freefall: bool = False

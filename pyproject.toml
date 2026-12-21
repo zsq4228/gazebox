@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gazebox"
-version = "0.1.0"
+version = "0.2.0"
 description = "Look at something on screen, hold a key, and hand that region to AI. Webcam-only gaze selection for macOS."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
-keywords = ["eye-tracking", "gaze", "webcam", "mediapipe", "claude", "mcp", "hci"]
+keywords = ["eye-tracking", "gaze", "webcam", "mediapipe", "claude", "mcp", "hci", "freefall", "computer-use"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Operating System :: MacOS",
@@ -30,6 +30,8 @@ dependencies = [
 [project.optional-dependencies]
 snap = ["anthropic>=2.22"]
 mcp = ["mcp>=2.3"]
+# `gazebox ask` talks to Freefall over MCP. Freefall itself is installed separately.
+freefall = ["mcp>=2.3"]
 all = ["anthropic>=2.22", "mcp>=2.3"]
 dev = ["pytest>=8", "anthropic>=2.22", "mcp>=2.3"]
 

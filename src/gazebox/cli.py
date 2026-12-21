@@ -1,4 +1,4 @@
-"""Command line: gazebox calibrate | run | mcp | doctor."""
+"""Command line: gazebox calibrate | run | ask | mcp | doctor."""
 
 from __future__ import annotations
 
@@ -27,6 +27,18 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--effort", default=defaults.effort, choices=["low", "medium", "high"])
     run.add_argument("--review-timeout", type=float, default=defaults.review_timeout_s)
     run.add_argument("--show-gaze", action="store_true", help="draw a debug dot at the gaze point")
+    run.add_argument("--warp", action="store_true", help="move the mouse pointer to each selection")
+    run.add_argument(
+        "--freefall", action="store_true", help="work with Freefall: --warp plus push-to-talk hints"
+    )
+
+    ask = sub.add_parser("ask", help="send your latest selection plus an instruction to Freefall")
+    ask.add_argument("instruction", help='what to do with it, e.g. "click it" or "explain this"')
+    ask.add_argument("--mode", choices=["dry-run", "background", "drive", "guide"], help="Freefall input mode")
+    ask.add_argument("--provider", help="Freefall model, vendor:model (e.g. ollama:qwen3-vl:4b)")
+    ask.add_argument("--wait", action="store_true", help="wait for the task to finish")
+    ask.add_argument("--max-age", type=float, default=300, help="ignore selections older than this (s)")
+    ask.add_argument("--no-move", action="store_true", help="don't move the pointer to the selection")
 
     sub.add_parser("mcp", help="run the MCP server (stdio) for Claude Code")
     sub.add_parser("doctor", help="check camera, model, calibration and permissions")
@@ -48,8 +60,21 @@ def main(argv: list[str] | None = None) -> int:
             effort=args.effort,
             review_timeout_s=args.review_timeout,
             show_gaze=args.show_gaze,
+            warp=args.warp or args.freefall,
+            freefall=args.freefall,
         )
         return run_app(settings)
+    if args.cmd == "ask":
+        from gazebox.freefall import ask as freefall_ask
+
+        return freefall_ask(
+            args.instruction,
+            mode=args.mode,
+            provider=args.provider,
+            wait=args.wait,
+            max_age=args.max_age,
+            move_pointer=not args.no_move,
+        )
     if args.cmd == "mcp":
         from gazebox.mcp_server import main as mcp_main
 

@@ -66,8 +66,10 @@ def model():
     return m
 
 
-def make_app(monkeypatch, qt_app, model, snap=False, candidates=None):
+def make_app(monkeypatch, qt_app, model, snap=False, candidates=None, warp=False):
     monkeypatch.setattr(app_mod, "KeyListener", FakeKeys)
+    moved = []
+    monkeypatch.setattr(app_mod, "warp_cursor", lambda x, y: moved.append((x, y)))
     import gazebox.tracker
 
     monkeypatch.setattr(gazebox.tracker, "GazeTracker", FakeTracker)
@@ -80,8 +82,9 @@ def make_app(monkeypatch, qt_app, model, snap=False, candidates=None):
         import gazebox.snap
 
         monkeypatch.setattr(gazebox.snap, "find_candidates", lambda rgb, model, effort: candidates)
-    settings = config.Settings(snap=snap, min_hold_s=0.1)
+    settings = config.Settings(snap=snap, min_hold_s=0.1, warp=warp)
     a = app_mod.GazeboxApp(settings, model, qt_app)
+    a.moved = moved
     return a
 
 
@@ -117,6 +120,41 @@ def test_hold_release_captures_region(monkeypatch, qt_app, model):
     assert w == a.box_px and abs(x + w / 2 - sx) < 60
     clip = QtWidgets.QApplication.clipboard().image()
     assert clip.width() == 2 * w  # Retina-style 2x frame
+    assert a.moved == []  # pointer untouched without --warp
+
+
+def test_warp_moves_pointer_to_region_and_to_confirmed_target(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, warp=True)
+    a.machine.min_hold = 0.0
+    t_end = look_and_hold(a, a.screen_w * 0.3, a.screen_h * 0.6, t0=time.monotonic() - 2.0)
+    a.step()
+    a.step()
+    captured = {}
+    monkeypatch.setattr("PySide6.QtCore.QTimer.singleShot", lambda ms, fn: captured.setdefault("fn", fn))
+    a.keys.put(("up", t_end))
+    a.step()
+    captured["fn"]()
+    x, y, w, h = latest_selection()["rect"]
+    assert a.moved == [(x + w / 2, y + h / 2)]
+    assert "pointer moved" in a.state.status
+
+    cands = [Candidate("OK button", 20, 40, 60, 20)]
+    b = make_app(monkeypatch, qt_app, model, snap=True, candidates=cands, warp=True)
+    b.machine.min_hold = 0.0
+    t_end = look_and_hold(b, b.screen_w * 0.5, b.screen_h * 0.5, t0=time.monotonic() - 2.0)
+    b.step()
+    b.step()
+    captured.clear()
+    b.keys.put(("up", t_end))
+    b.step()
+    captured["fn"]()
+    b.pending.result(timeout=5)
+    b.step()
+    assert b.moved == []  # nothing moves while you are still choosing
+    b._confirm()
+    tx, ty, tw, th = latest_selection()["rect"]
+    assert b.moved == [(tx + tw / 2, ty + th / 2)]
+    assert (tw, th) == (30, 10)  # 60x20 physical px at 2x
 
 
 def test_snap_review_and_confirm(monkeypatch, qt_app, model):
