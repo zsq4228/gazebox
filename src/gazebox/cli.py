@@ -1,4 +1,4 @@
-"""Command line: gazebox calibrate | run | ask | mcp | doctor."""
+"""Command line: gazebox calibrate | run | skydive | mcp | doctor."""
 
 from __future__ import annotations
 
@@ -29,21 +29,26 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--show-gaze", action="store_true", help="draw a debug dot at the gaze point")
     run.add_argument("--warp", action="store_true", help="move the mouse pointer to each selection")
     run.add_argument(
-        "--freefall", action="store_true", help="work with Freefall: --warp plus push-to-talk hints"
+        "--pin",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="keep a marker on each selection this long, for agents that watch the screen",
+    )
+    run.add_argument(
+        "--skydive",
+        action="store_true",
+        help=f"work with OpenAI Skydive: same as --pin {config.SKYDIVE_PIN_S:.0f}, plus hints",
     )
 
-    ask = sub.add_parser("ask", help="send your latest selection plus an instruction to Freefall")
-    ask.add_argument("instruction", help='what to do with it, e.g. "click it" or "explain this"')
-    ask.add_argument("--mode", choices=["dry-run", "background", "drive", "guide"], help="Freefall input mode")
-    ask.add_argument("--provider", help="Freefall model, vendor:model (e.g. ollama:qwen3-vl:4b)")
-    ask.add_argument("--wait", action="store_true", help="wait for the task to finish")
-    ask.add_argument("--max-age", type=float, default=300, help="ignore selections older than this (s)")
-    ask.add_argument("--no-move", action="store_true", help="don't move the pointer to the selection")
+    sky = sub.add_parser("skydive", help="print the custom instructions to paste into Skydive")
+    sky.add_argument("--raw", action="store_true", help="print only the instruction text")
 
-    sub.add_parser("mcp", help="run the MCP server (stdio) for Claude Code")
+    sub.add_parser("mcp", help="run the MCP server (stdio) for Codex, ChatGPT and Claude Code")
     sub.add_parser("doctor", help="check camera, model, calibration and permissions")
 
     args = parser.parse_args(argv)
+    config.record_python()
 
     if args.cmd == "calibrate":
         from gazebox.calibration import run_calibration_window
@@ -60,21 +65,15 @@ def main(argv: list[str] | None = None) -> int:
             effort=args.effort,
             review_timeout_s=args.review_timeout,
             show_gaze=args.show_gaze,
-            warp=args.warp or args.freefall,
-            freefall=args.freefall,
+            warp=args.warp,
+            pin_s=max(0.0, args.pin) if args.pin is not None else (config.SKYDIVE_PIN_S if args.skydive else 0.0),
+            skydive=args.skydive,
         )
         return run_app(settings)
-    if args.cmd == "ask":
-        from gazebox.freefall import ask as freefall_ask
+    if args.cmd == "skydive":
+        from gazebox.skydive import main as skydive_main
 
-        return freefall_ask(
-            args.instruction,
-            mode=args.mode,
-            provider=args.provider,
-            wait=args.wait,
-            max_age=args.max_age,
-            move_pointer=not args.no_move,
-        )
+        return skydive_main(raw=args.raw)
     if args.cmd == "mcp":
         from gazebox.mcp_server import main as mcp_main
 

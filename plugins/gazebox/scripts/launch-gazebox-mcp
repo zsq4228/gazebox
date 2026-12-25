@@ -1,0 +1,31 @@
+#!/bin/sh
+# Starts the MCP server of the gazebox install on this machine.
+#
+# Apps started from the Dock don't see your shell's PATH or virtualenv, so this
+# script looks for gazebox itself. Order:
+#   1. $GAZEBOX_BIN, if you set it
+#   2. the Python that gazebox last ran under (gazebox writes it to ~/.gazebox/python)
+#   3. `gazebox` on PATH, then the usual install locations
+set -u
+
+home="${GAZEBOX_HOME:-$HOME/.gazebox}"
+
+if [ -n "${GAZEBOX_BIN:-}" ] && [ -x "$GAZEBOX_BIN" ]; then
+  exec "$GAZEBOX_BIN" mcp
+fi
+
+if [ -r "$home/python" ]; then
+  py=$(head -n 1 "$home/python")
+  if [ -n "$py" ] && [ -x "$py" ]; then
+    exec "$py" -m gazebox mcp
+  fi
+fi
+
+PATH="${PATH:-/usr/bin:/bin}:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+export PATH
+if command -v gazebox >/dev/null 2>&1; then
+  exec gazebox mcp
+fi
+
+echo "gazebox was not found. Install it from https://github.com/zsq4228/gazebox and run 'gazebox doctor' once, or set GAZEBOX_BIN to the gazebox executable." >&2
+exit 127

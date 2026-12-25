@@ -2,6 +2,7 @@
 
   hold the key         a box follows your gaze; release to select the region
   tap the key          (while reviewing AI candidates) highlight the next one
+                       (otherwise) dismiss the marker left by the last selection
   wait                 (while reviewing) the highlighted candidate is accepted
   Esc                  cancel
 
@@ -22,6 +23,7 @@ class Action(enum.Enum):
     NEXT = "next"
     CONFIRM = "confirm"
     CANCEL = "cancel"
+    DISMISS = "dismiss"
 
 
 class State(enum.Enum):
@@ -67,7 +69,7 @@ class HoldTapMachine:
             self._deadline = t + self.review_timeout
             return [Action.NEXT]
         self.state = State.IDLE
-        return []
+        return [Action.DISMISS]
 
     def escape(self, t: float) -> list[Action]:
         if self.state is State.IDLE:

@@ -16,10 +16,10 @@ def test_hold_selects():
     assert m.state is State.IDLE
 
 
-def test_quick_tap_when_idle_does_nothing():
+def test_quick_tap_when_idle_dismisses_the_marker():
     m = machine()
     m.key_down(0.0)
-    assert m.key_up(0.1) == []
+    assert m.key_up(0.1) == [Action.DISMISS]
     assert m.state is State.IDLE
 
 

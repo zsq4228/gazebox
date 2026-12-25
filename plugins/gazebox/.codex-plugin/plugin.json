@@ -1,0 +1,29 @@
+{
+  "name": "gazebox",
+  "version": "0.3.0",
+  "description": "Point at things on your screen with your eyes. Codex and ChatGPT get the region you looked at, so \"fix this\" works without describing it.",
+  "author": {
+    "name": "zsq4228",
+    "url": "https://github.com/zsq4228"
+  },
+  "homepage": "https://github.com/zsq4228/gazebox",
+  "repository": "https://github.com/zsq4228/gazebox",
+  "license": "MIT",
+  "keywords": ["eye-tracking", "gaze", "webcam", "screen", "skydive", "macos"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "gazebox",
+    "shortDescription": "Point at things on screen with your eyes",
+    "longDescription": "gazebox tracks your gaze with the Mac's webcam. Hold a key, look at something and release: the region you looked at is captured. This plugin lets Codex and ChatGPT fetch that region, so you can say \"explain this\" or \"fix this\" without describing what you mean. It needs the gazebox app installed and running on your Mac. Camera frames never leave your machine; only the screen region you select is shared with the chat.",
+    "developerName": "zsq4228",
+    "category": "Productivity",
+    "capabilities": ["Read"],
+    "websiteURL": "https://github.com/zsq4228/gazebox",
+    "defaultPrompt": [
+      "Explain what I just selected with gazebox.",
+      "Fix the thing I looked at."
+    ],
+    "brandColor": "#FF00AA"
+  }
+}

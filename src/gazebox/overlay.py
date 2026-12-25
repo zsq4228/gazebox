@@ -8,9 +8,11 @@ from PySide6.QtCore import QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
+from gazebox.config import MARKER_RGB, MARKER_TAG
 from gazebox.selection import Rect
 
 ACCENT = QColor(64, 156, 255)
+MARK = QColor(*MARKER_RGB)
 CONFIRM = QColor(52, 199, 89)
 TEXT = QColor(255, 255, 255)
 PILL = QColor(20, 20, 24, 210)
@@ -24,6 +26,7 @@ class OverlayState:
     active: int = 0
     status: str = ""
     flash: Rect | None = None  # brief green confirmation
+    pin: Rect | None = None  # marker left on the selection for screen agents (--pin / --skydive)
     gaze: tuple[float, float] | None = None  # debug dot (--show-gaze)
 
 
@@ -87,8 +90,10 @@ class Overlay(QWidget):
             self._pill(p, r, f"{s.active + 1}/{len(s.candidates)}  {label}")
         if s.flash is not None:
             self._box(p, self._q(s.flash), CONFIRM, 3, 40)
+        if s.pin is not None:
+            self._marker(p, self._q(s.pin))
         if s.status:
-            anchor = s.region or s.box or s.flash
+            anchor = s.region or s.box or s.flash or s.pin
             if anchor is not None:
                 q = self._q(anchor)
                 self._pill(p, QRectF(q.left(), q.bottom() + 36, q.width(), 0), s.status)
@@ -105,6 +110,40 @@ class Overlay(QWidget):
         fill.setAlpha(fill_alpha)
         p.setBrush(fill)
         p.drawRoundedRect(r, 10, 10)
+
+    def _marker(self, p: QPainter, r: QRectF) -> None:
+        """A frame and a tag that a model watching the screen can pick out.
+
+        No fill, so what is inside stays readable. The white line under the
+        coloured one keeps the frame visible on light and dark backgrounds, and
+        the colour is one that app UIs rarely use.
+        """
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 235), 8))
+        p.drawRoundedRect(r, 10, 10)
+        p.setPen(QPen(MARK, 4))
+        p.drawRoundedRect(r, 10, 10)
+
+        font = QFont()
+        font.setPointSize(13)
+        font.setBold(True)
+        fm = QFontMetrics(font)
+        w, h = fm.horizontalAdvance(MARKER_TAG) + 18, fm.height() + 8
+        # The tag goes outside the frame so it never covers what was selected:
+        # above it, or below when the frame touches the top of the screen.
+        x, y = r.left() - 2, r.top() - h - 5
+        if y < 2:
+            y = r.bottom() + 5
+        if y + h > self.height() - 2:  # a frame as tall as the screen: inside is all that is left
+            x, y = r.left() + 8, r.top() + 8
+        x = max(2.0, min(x, self.width() - w - 2.0))
+        tag = QRectF(x, y, w, h)
+        p.setPen(QPen(QColor(255, 255, 255, 235), 2))
+        p.setBrush(MARK)
+        p.drawRoundedRect(tag, 6, 6)
+        p.setPen(TEXT)
+        p.setFont(font)
+        p.drawText(tag, Qt.AlignmentFlag.AlignCenter, MARKER_TAG)
 
     def _pill(self, p: QPainter, anchor: QRectF, text: str) -> None:
         font = QFont()

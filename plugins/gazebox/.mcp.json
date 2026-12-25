@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "gazebox": {
+      "command": "./scripts/launch-gazebox-mcp",
+      "args": [],
+      "cwd": "."
+    }
+  }
+}

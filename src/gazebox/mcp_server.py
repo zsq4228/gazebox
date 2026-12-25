@@ -1,6 +1,9 @@
-"""MCP server so Claude Code (or any MCP client) can see what you looked at.
+"""MCP server so an agent can see what you looked at.
 
-Register with Claude Code:
+Codex and the ChatGPT desktop app: install the plugin in plugins/gazebox, which
+starts this server through its launcher script.
+
+Claude Code:
     claude mcp add gazebox -- /path/to/.venv/bin/gazebox mcp
 """
 

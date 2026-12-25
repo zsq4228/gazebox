@@ -1,0 +1,20 @@
+{
+  "name": "gazebox",
+  "interface": {
+    "displayName": "gazebox"
+  },
+  "plugins": [
+    {
+      "name": "gazebox",
+      "source": {
+        "source": "local",
+        "path": "./plugins/gazebox"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

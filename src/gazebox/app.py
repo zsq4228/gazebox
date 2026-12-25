@@ -64,6 +64,7 @@ class GazeboxApp:
         self.candidates: list = []
         self.active = 0
         self.flash_until = 0.0
+        self.pin_until = 0.0
         self.state = OverlayState()
         self._dirty = True
         self._reported_error = False
@@ -88,20 +89,22 @@ class GazeboxApp:
                 if self.settings.snap
                 else "AI snap is off (use --snap to turn it on).\n"
             )
+            + ("The pointer moves to each selection (--warp).\n" if self.settings.warp else "")
             + (
-                "Freefall mode: after a selection the pointer moves there. Hold Freefall's talk "
-                'shortcut (Ctrl+Space) and say "click" or "scroll down"; for anything else run '
-                '`gazebox ask "..."`.\n'
-                if self.settings.freefall
-                else "The pointer moves to each selection (--warp).\n" if self.settings.warp else ""
+                f"Each selection stays marked for {self.settings.pin_s:.0f} s "
+                f'({config.MARKER_COLOR_NAME} box tagged "{config.MARKER_TAG}"). '
+                "Tap the key or press Esc to clear it.\n"
+                if self.settings.pin_s > 0
+                else ""
+            )
+            + (
+                "Skydive: select first, then tell Skydive what to do with it. "
+                "Run `gazebox skydive` once for the custom instructions to paste into Skydive.\n"
+                if self.settings.skydive
+                else ""
             )
             + "Ctrl+C to quit."
         )
-        if self.settings.freefall:
-            from gazebox.freefall import brain_running
-
-            if not brain_running():
-                print("note: Freefall doesn't seem to be running (no ~/.freefall control socket). Open the app.")
 
     def shutdown(self) -> None:
         self.timer.stop()
@@ -133,8 +136,11 @@ class GazeboxApp:
                 actions = self.machine.key_up(t)
             else:
                 actions = self.machine.escape(t)
-                # Esc also cancels while Claude is still looking (the key machine is idle then).
-                if not actions and (self.pending is not None or self.state.region is not None):
+                # Esc also cancels while Claude is still looking, and clears a pinned
+                # marker (the key machine is idle in both cases).
+                if not actions and (
+                    self.pending is not None or self.state.region is not None or self.state.pin is not None
+                ):
                     actions = [Action.CANCEL]
             for a in actions:
                 self.handle(a, t)
@@ -157,9 +163,13 @@ class GazeboxApp:
         self._poll_snap(now)
 
         if self.flash_until and now >= self.flash_until:
+            # The status text goes; a pinned marker stays until its own deadline.
             self.flash_until = 0.0
-            self.state = self._State()
+            self.state = self._State(pin=self.state.pin)
             self._dirty = True
+
+        if self.pin_until and now >= self.pin_until:
+            self._unpin()
 
         if self._dirty:
             self.overlay.set_state(self.state)
@@ -170,6 +180,7 @@ class GazeboxApp:
             self.generation += 1
             self.candidates = []
             self.flash_until = 0.0
+            self.pin_until = 0.0
             self.sticky.reset()
             self.state = self._State()
             self._dirty = True
@@ -197,8 +208,11 @@ class GazeboxApp:
         elif action is Action.CANCEL:
             self.generation += 1
             self.candidates = []
+            self.pin_until = 0.0
             self.state = self._State()
             self._dirty = True
+        elif action is Action.DISMISS:
+            self._unpin()
 
     # ---- capture / snap / confirm --------------------------------------
 
@@ -225,7 +239,7 @@ class GazeboxApp:
         self._to_clipboard(rgb)
         if not self.settings.snap:
             self._point_at(rect)
-            self._flash(rect, self._done_text("Region copied"))
+            self._flash(rect, self._done_text("Region copied"), pin=True)
             return
         from gazebox.snap import find_candidates
 
@@ -247,11 +261,11 @@ class GazeboxApp:
             cands = fut.result()
         except Exception as e:
             self._point_at(self.region)
-            self._flash(self.region, self._done_text(f"AI failed ({e}); region kept"))
+            self._flash(self.region, self._done_text(f"AI failed ({e}); region kept"), pin=True)
             return
         if not cands:
             self._point_at(self.region)
-            self._flash(self.region, self._done_text("No clear target; region kept"))
+            self._flash(self.region, self._done_text("No clear target; region kept"), pin=True)
             return
         s = self.region_scale
         self.candidates = cands
@@ -292,12 +306,12 @@ class GazeboxApp:
         self._to_clipboard(sub)
         self.candidates = []
         self._point_at(target)
-        self._flash(target, self._done_text(f"Copied: {c.label}"))
+        self._flash(target, self._done_text(f"Copied: {c.label}"), pin=True)
 
     # ---- helpers ---------------------------------------------------------
 
     def _point_at(self, rect: Rect | None) -> None:
-        """Move the system pointer to the selection (--warp / --freefall)."""
+        """Move the system pointer to the selection (--warp)."""
         if rect is None or not self.settings.warp:
             return
         try:
@@ -306,18 +320,32 @@ class GazeboxApp:
             print(f"could not move the pointer: {e}")
 
     def _done_text(self, text: str) -> str:
-        if self.settings.freefall:
-            return f"{text} · ⌃Space + “click”, or gazebox ask"
         if self.settings.warp:
-            return f"{text} · pointer moved"
+            text += " · pointer moved"
+        if self.settings.pin_s > 0:
+            text += " · marked"
         return text
 
-    def _flash(self, rect: Rect | None, text: str) -> None:
-        self.state = self._State(flash=rect, status=text)
+    def _flash(self, rect: Rect | None, text: str, pin: bool = False) -> None:
+        """Show the outcome for a moment. With `pin`, leave the marker on `rect` afterwards."""
+        now = time.monotonic()
+        if pin and rect is not None and self.settings.pin_s > 0:
+            self.state = self._State(pin=rect, status=text)
+            self.pin_until = now + self.settings.pin_s
+        else:
+            self.state = self._State(flash=rect, status=text)
+            self.pin_until = 0.0
         if rect is None:
             print(text)
-        self.flash_until = time.monotonic() + FLASH_S
+        self.flash_until = now + FLASH_S
         self._dirty = True
+
+    def _unpin(self) -> None:
+        self.pin_until = 0.0
+        if self.state.pin is not None:
+            self.state = self._State()
+            self.flash_until = 0.0
+            self._dirty = True
 
     def _to_clipboard(self, rgb: np.ndarray) -> None:
         from PySide6.QtGui import QGuiApplication, QImage

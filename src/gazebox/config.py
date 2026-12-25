@@ -12,6 +12,14 @@ FACE_MODEL_URL = (
 )
 
 
+# The marker left on a selection. Skydive's custom instructions (skydive.py)
+# describe it with these same words, so change them together.
+MARKER_TAG = "gazebox: this"
+MARKER_RGB = (255, 0, 170)
+MARKER_COLOR_NAME = "magenta"
+SKYDIVE_PIN_S = 20.0
+
+
 def home() -> Path:
     """Data directory. Override with GAZEBOX_HOME (the tests do)."""
     return Path(os.environ.get("GAZEBOX_HOME", Path.home() / ".gazebox"))
@@ -31,6 +39,28 @@ def latest_path() -> Path:
 
 def face_model_path() -> Path:
     return home() / "models" / "face_landmarker.task"
+
+
+def python_path_file() -> Path:
+    """Where gazebox records which Python it runs under (see record_python)."""
+    return home() / "python"
+
+
+def record_python() -> None:
+    """Remember this interpreter so the Codex plugin's launcher can find gazebox.
+
+    Apps started from the Dock don't see your shell's PATH or virtualenv, so the
+    plugin can't just run `gazebox`. It reads this file instead.
+    """
+    import sys
+
+    try:
+        path = python_path_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists() or path.read_text().strip() != sys.executable:
+            path.write_text(sys.executable + "\n")
+    except OSError:
+        pass
 
 
 @dataclass
@@ -60,7 +90,11 @@ class Settings:
     effort: str = "low"
     show_gaze: bool = False
     # Move the system pointer to each finished selection (MAGIC pointing), so any
-    # tool that treats the pointer as "here" (Freefall, voice agents) gets it.
+    # tool that treats the pointer as "here" gets it.
     warp: bool = False
-    # Freefall preset: warp plus hints for Freefall's push-to-talk.
-    freefall: bool = False
+    # Keep a marker on each finished selection for this many seconds (0 = off).
+    # A screen agent that watches the display, such as Skydive, sees the marker
+    # and knows what "this" means.
+    pin_s: float = 0.0
+    # Skydive preset: pin the marker and print Skydive hints.
+    skydive: bool = False
