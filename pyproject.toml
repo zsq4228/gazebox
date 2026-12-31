@@ -33,6 +33,11 @@ mcp = ["mcp>=2.3"]
 all = ["anthropic>=2.22", "mcp>=2.3"]
 dev = ["pytest>=8", "anthropic>=2.22", "mcp>=2.3"]
 
+[project.urls]
+Homepage = "https://github.com/zsq4228/gazebox"
+Issues = "https://github.com/zsq4228/gazebox/issues"
+Changelog = "https://github.com/zsq4228/gazebox/blob/main/CHANGELOG.md"
+
 [project.scripts]
 gazebox = "gazebox.cli:main"
 

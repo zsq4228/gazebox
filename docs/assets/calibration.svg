@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" width="960" height="600" role="img" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
+<title id="title">The gazebox calibration dots</title>
+<desc id="desc">The calibration screen with its 17 dots at their real positions, numbered in the order they appear. The 13 filled dots fit the gaze model; the 4 hollow dots measure its error.</desc>
+<rect x="0.5" y="0.5" width="959" height="599" rx="22" fill="#111114" stroke="#2c2d35"/>
+<circle cx="76.8" cy="48" r="20" fill="#e8e8ed"/>
+<text x="76.8" y="55.2" font-size="20" font-weight="700" text-anchor="middle" fill="#111114">1</text>
+<circle cx="480" cy="48" r="20" fill="#e8e8ed"/>
+<text x="480" y="55.2" font-size="20" font-weight="700" text-anchor="middle" fill="#111114">2</text>
+<circle cx="883.2" cy="48" r="20" fill="#e8e8ed"/>
+<text x="883.2" y="55.2" font-size="20" font-weight="700" text-anchor="middle" fill="#111114">3</text>
+<circle cx="76.8" cy="300" r="20" fill="#e8e8ed"/>
+<text x="76.8" y="307.2" font-size="20" font-weight="700" text-anchor="middle" fill="#111114">4</text>
+<circle cx="480" cy="300" r="20" fill="#e8e8ed"/>
+<text x="480" y="307.2" font-size="20" font-weight="700" text-anchor="middle" fill="#111114">5</text>
+<circle cx="883.2" cy="300" r="20" fill="#e8e8ed"/>
+<text x="883.2" y="307.2" font-size="20" font-weight="700" text-anchor="middle" fill="#111114">6</text>
+<circle cx="76.8" cy="552" r="20" fill="#e8e8ed"/>
+<text x="76.8" y="559.2" font-size="20" font-weight="700" text-anchor="middle" fill="#111114">7</text>
+<circle cx="480" cy="552" r="20" fill="#e8e8ed"/>
+<text x="480" y="559.2" font-size="20" font-weight="700" text-anchor="middle" fill="#111114">8</text>
+<circle cx="883.2" cy="552" r="20" fill="#e8e8ed"/>
+<text x="883.2" y="559.2" font-size="20" font-weight="700" text-anchor="middle" fill="#111114">9</text>
+<circle cx="278.4" cy="174" r="20" fill="#e8e8ed"/>
+<text x="278.4" y="181.2" font-size="20" font-weight="700" text-anchor="middle" fill="#111114">10</text>
+<circle cx="681.6" cy="174" r="20" fill="#e8e8ed"/>
+<text x="681.6" y="181.2" font-size="20" font-weight="700" text-anchor="middle" fill="#111114">11</text>
+<circle cx="278.4" cy="426" r="20" fill="#e8e8ed"/>
+<text x="278.4" y="433.2" font-size="20" font-weight="700" text-anchor="middle" fill="#111114">12</text>
+<circle cx="681.6" cy="426" r="20" fill="#e8e8ed"/>
+<text x="681.6" y="433.2" font-size="20" font-weight="700" text-anchor="middle" fill="#111114">13</text>
+<circle cx="336" cy="108" r="20" fill="none" stroke="#e8e8ed" stroke-width="2"/>
+<text x="336" y="115.2" font-size="20" font-weight="700" text-anchor="middle" fill="#e8e8ed">14</text>
+<circle cx="787.2" cy="252" r="20" fill="none" stroke="#e8e8ed" stroke-width="2"/>
+<text x="787.2" y="259.2" font-size="20" font-weight="700" text-anchor="middle" fill="#e8e8ed">15</text>
+<circle cx="172.8" cy="372" r="20" fill="none" stroke="#e8e8ed" stroke-width="2"/>
+<text x="172.8" y="379.2" font-size="20" font-weight="700" text-anchor="middle" fill="#e8e8ed">16</text>
+<circle cx="576" cy="504" r="20" fill="none" stroke="#e8e8ed" stroke-width="2"/>
+<text x="576" y="511.2" font-size="20" font-weight="700" text-anchor="middle" fill="#e8e8ed">17</text>
+</svg>

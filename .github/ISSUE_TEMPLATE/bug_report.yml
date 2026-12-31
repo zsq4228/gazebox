@@ -1,0 +1,82 @@
+name: Bug or accuracy report
+description: The box lands in the wrong place, the key does nothing, or something else does not work.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Webcam gaze tracking depends on the room and on the person, so the conditions matter as much as the symptom.
+        Check any screenshot for private content before you attach it.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what gazebox did. For an accuracy problem, say what you looked at and where the box landed.
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command
+      description: The gazebox command you ran, with its flags.
+      placeholder: gazebox run --skydive
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      description: Apple menu, About This Mac.
+      placeholder: "26.2"
+    validations:
+      required: true
+  - type: input
+    id: mac-model
+    attributes:
+      label: Mac model
+      description: Include the screen size, and say if you use an external display or camera.
+      placeholder: MacBook Air 13-inch, M3, built-in camera
+    validations:
+      required: true
+  - type: dropdown
+    id: eyewear
+    attributes:
+      label: Glasses
+      options:
+        - No glasses
+        - Glasses
+        - Glasses with a tint or a blue-light coating
+        - Contact lenses
+    validations:
+      required: true
+  - type: textarea
+    id: lighting
+    attributes:
+      label: Lighting
+      description: Where the light comes from, and whether a window or a lamp is behind you. Day or night.
+      placeholder: Evening, one ceiling light, no window behind me.
+    validations:
+      required: true
+  - type: input
+    id: calibration-error
+    attributes:
+      label: Calibration error
+      description: The error in pixels that `gazebox calibrate` shows on its last screen. `gazebox doctor` prints it again.
+      placeholder: 118 px
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of gazebox doctor
+      description: Paste everything it prints. It includes the path of your home folder; edit that out if you prefer.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Terminal output, a screenshot, or the agent you use it with (Skydive, Codex, ChatGPT, Claude Code).
+    validations:
+      required: false
