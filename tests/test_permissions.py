@@ -17,12 +17,27 @@ PROBES = (perms.camera, perms.screen_recording, perms.input_monitoring, perms.ac
 FRAMEWORKS = ("AVFoundation", "Quartz", "ApplicationServices", "AppKit")
 
 
+# The reads that go through ctypes, since pyobjc has no wrapper for them.
+SYSTEM_LIBRARY_READS = ("_hid_listen_access", "_secure_event_input", "_responsible_pid")
+
+
+def not_there():
+    raise OSError("no such library on this machine")
+
+
 @pytest.fixture
 def mac(monkeypatch):
-    """Pretend to be on macOS with none of the frameworks installed."""
+    """Pretend to be on macOS with nothing to ask: no framework imports and no system library answers.
+
+    Hiding the pyobjc modules is not enough for the second part. On a real Mac
+    IOKit, Carbon and libSystem are still there and would answer for the
+    machine the tests run on.
+    """
     monkeypatch.setattr(sys, "platform", "darwin")
     for name in FRAMEWORKS:
         monkeypatch.setitem(sys.modules, name, None)  # makes `import name` fail
+    for name in SYSTEM_LIBRARY_READS:
+        monkeypatch.setattr(perms, name, not_there)
     monkeypatch.delenv("TERM_PROGRAM", raising=False)
 
     def install(name, **attrs):
@@ -194,7 +209,10 @@ def test_host_app_falls_back_to_term_program(mac, monkeypatch):
         ("", None),
     ],
 )
-def test_terminal_names(monkeypatch, term, name):
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_terminal_names(monkeypatch, platform, term, name):
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(perms, "_responsible_pid", not_there)  # macOS names no app, so TERM_PROGRAM is all there is
     monkeypatch.setenv("TERM_PROGRAM", term)
     assert perms.host_app()["name"] == name
 
@@ -249,9 +267,23 @@ def test_summary_is_json_with_a_key_per_permission(mac, monkeypatch):
     assert set(perms.PANES) <= set(data)
 
 
+def test_summary_names_the_macos_version(mac, monkeypatch):
+    import platform
+
+    monkeypatch.setattr(platform, "mac_ver", lambda: ("26.7.3", ("", "", ""), "arm64"))
+    assert perms.summary()["macos"] == "26.7.3"
+    monkeypatch.setattr(platform, "mac_ver", lambda: ("", ("", "", ""), ""))
+    assert perms.summary()["macos"] is None
+
+
 def test_summary_off_macos(monkeypatch):
+    import platform
+
     monkeypatch.setattr(sys, "platform", "linux")
+    # Asked on a Mac, this still answers for the Mac, whatever sys.platform says.
+    monkeypatch.setattr(platform, "mac_ver", lambda: ("26.7.3", ("", "", ""), "arm64"))
     data = json.loads(json.dumps(perms.summary()))
+    assert data["platform"] == "linux"
     assert [data[name] for name in perms.PANES] == ["unsupported"] * 4
     assert data["secure_input"] is None
     assert data["macos"] is None

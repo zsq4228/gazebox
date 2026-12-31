@@ -15,17 +15,23 @@ Points and frames are global screen points with the origin at the top left of
 the main display, the space gazebox's own rects are in.
 
 Webcam gaze is off by a few centimetres, so the element under the gaze point
-is only a first guess. `candidates_near` also looks at eight points on a ring
-around it, `rank_elements` scores what was found by how far it is from the
-gaze point, and `pick` names a winner only when one candidate is well ahead.
-A confident wrong name is worse than an honest box.
+is only a first guess. `collect` also looks at rings of eight points around
+it, `rank_elements` scores what was found by how far it is from the gaze
+point, and `pick` names a winner only when one candidate is well ahead.
+A confident wrong name is worse than an honest box, so a winner has to be as
+sure as that lead makes it look. The rings reach as far out as a second
+control could be and still be a rival (`rival_reach`), and no winner is named
+when the lookup was cut short: a candidate that is alone only because nobody
+looked further is not ahead of anything. A hit-test sees what is under the
+point asked and nothing else, so a small control between two points can
+still go unseen.
 
 What this module leaves alone on purpose. It only reads: it never changes a
 setting in another app, including the ones that make Chromium and Electron
-build their accessibility tree. It asks about the elements under nine points
-and their ancestors and never lists a window's whole tree, which can take a
-second on a heavy page. It never reads what a password field holds. It runs
-no scripts in other apps.
+build their accessibility tree. It asks about the elements under 25 points
+(`look_points`) and their ancestors and never lists a window's whole tree,
+which can take a second on a heavy page. It never reads what a password
+field holds. It runs no scripts in other apps.
 
 Accessibility calls can be slow or hang when an app is busy. Each one gets a
 messaging timeout, a lookup stops at its deadline, and `collect` runs lookups
@@ -51,14 +57,19 @@ DEADLINE_S = 0.25  # one whole accessibility lookup
 CALL_TIMEOUT_S = 0.1  # one accessibility message; the first one to an app is the slow one
 MIN_CALL_TIMEOUT_S = 0.02  # macOS reads a timeout of 0 as "use the default", which is seconds
 OCR_DEADLINE_S = 2.0  # Vision loads its model on the first call, which takes over a second
-# English first: with Chinese first, Vision returns ASCII brackets and colons as full-width ones.
-OCR_LANGUAGES = ("en-US", "zh-Hans")
+# Chinese first: the order seen to read Chinese and English side by side on macOS 15 and 26. Its
+# price is that ASCII brackets and colons come back full-width, which plain_punctuation repairs in
+# lines of code. English first has not been seen to read Chinese at all; the macOS smoke run
+# reports what each order returns ("chinese_read" in text_recognition.json).
+OCR_LANGUAGES = ("zh-Hans", "en-US")
 # The smallest text Vision is asked to look for, as a fraction of the image height. None leaves
 # Vision's default of 1/32. The macOS smoke run reports what a lower value finds and costs on an
 # image the size of the screen ("small_text" in gaze_context.json).
 OCR_MIN_TEXT_HEIGHT: float | None = None
 
 RING_POINTS = 8
+RINGS = 3  # around the gaze point: the first at half the gaze error, the last as far out as a rival can be
+MAX_REACH_SIGMAS = 2.0  # however large the margin, no ring lies further out than this
 CHAIN_DEPTH = 32  # the element under the gaze, followed up to its window
 RING_DEPTH = 7  # an element on the ring and six ancestors
 MIN_FRAME_PX = 8
@@ -77,6 +88,10 @@ _AX_API_DISABLED = -25211  # this process has no Accessibility permission
 _NO_PERMISSION = "Accessibility is off. It is optional: turn it on in System Settings to get element names."
 _NO_FRAMEWORK = "The macOS accessibility framework could not be loaded. Reinstall gazebox to get it back."
 _NO_OCR = "Text recognition is not installed. Run: pip install 'gazebox[ocr]'"
+# Reasons for a lookup that saw less than it set out to. With any of them no single element is named.
+_NO_ANSWER = "The app did not answer in time, so no single element is named. If it was busy, select again."
+_OUT_OF_TIME = "There was no time to look all around the gaze, so no single element is named."
+_LOOKUP_FAILED = "The lookup broke off part-way, so no single element is named."
 
 _AX_ATTRIBUTES = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXPosition", "AXSize", "AXURL", "AXDocument"]
 SECURE_FIELD = "AXSecureTextField"  # AppKit reports it as the subrole of an AXTextField, some toolkits as the role
@@ -184,6 +199,41 @@ def ring_points(point, radius: float, count: int = RING_POINTS) -> list[tuple[fl
         for i in range(count):
             angle = 2 * math.pi * i / count
             points.append((x + radius * math.cos(angle), y + radius * math.sin(angle)))
+    return points
+
+
+def rival_reach(margin: float = PICK_MARGIN) -> float:
+    """How far from the gaze point, in sigmas, a second control still keeps one under the gaze from winning.
+
+    A control under the gaze scores 1 and wins only when it leads by `margin`.
+    So another control is its rival for as long as it scores more than
+    1 - margin, which the Gaussian of `rank_elements` turns into a distance:
+    1.18 sigma for a margin of 0.5. Capped at 2 sigma, so that a large margin
+    does not send the lookup all over the screen.
+    """
+    if margin <= 0:
+        return 0.0
+    if margin >= 1:
+        return MAX_REACH_SIGMAS
+    return min(MAX_REACH_SIGMAS, math.sqrt(-2.0 * math.log(1.0 - margin)))
+
+
+def look_points(point, sigma_px: float, margin: float = PICK_MARGIN, rings: int = RINGS) -> list[tuple[float, float]]:
+    """The points `collect` hit-tests, nearest first: the gaze point, then rings of eight around it.
+
+    The first ring is half the gaze error (`sigma_px`) out. The last is as far
+    out as a control can be and still be a rival (`rival_reach`), and the
+    others lie evenly between the two. The first ring alone would leave out
+    the band a winner is decided in: a button 0.6 sigma from the gaze scores
+    0.84, far too much to name its neighbour with confidence, and would never
+    be looked at.
+    """
+    sigma = max(float(sigma_px or 0.0), 0.0)
+    inner, outer = sigma / 2, rival_reach(margin) * sigma
+    points = ring_points(point, inner)
+    if rings > 1 and outer > inner:
+        for ring in range(1, rings):
+            points += ring_points(point, inner + (outer - inner) * ring / (rings - 1))[1:]
     return points
 
 
@@ -484,18 +534,26 @@ def _brief(element) -> dict:
     return out
 
 
-def assemble(point, rect, window, centre, chains, lines, sigma_px: float, margin: float = PICK_MARGIN) -> dict:
+def assemble(
+    point, rect, window, centre, chains, lines, sigma_px: float, margin: float = PICK_MARGIN, complete: bool = True
+) -> dict:
     """Turn what was read off the screen into the record `collect` returns.
 
     `window` is the window under the gaze point, `centre` the element chain at
     the gaze point, `chains` every chain found (the centre's among them) and
     `lines` the OCR lines of the crop. Any of them may be empty.
+
+    `complete` says whether every point around the gaze was looked at. When
+    not, the best candidate may lead only because its rivals were never seen,
+    so it is listed first among the candidates and not named as the element.
     """
     x, y = float(point[0]), float(point[1])
     box = _xywh(rect)
     window = window or {}
     elements = unique_elements(chains)
     winner, shortlist = pick(rank_elements(elements, (x, y), sigma_px, box), margin)
+    if not complete:
+        winner = None
     if any(is_secure(element) for chain in chains for element in chain):
         lines = []  # do not put text from around a password field into the record
     if box and box[2] > 0 and box[3] > 0:
@@ -633,6 +691,8 @@ class _Lookup:
         self._ax = ApplicationServices
         self._budget = budget
         self.blocked: str | None = None  # why no further call is worth making
+        self.out_of_time = False  # a message was not sent because the budget was spent
+        self.unanswered = False  # a message was sent and the app did not answer it in time
         self._apps: dict = {}
         self._failures: dict = {}
         self._items: dict = {}
@@ -651,11 +711,25 @@ class _Lookup:
     def _ready(self, element) -> bool:
         """Give an element what is left of the budget for one message. False when nothing is left."""
         if self._budget.spent():
+            self.out_of_time = True
             return False
         # Set on each element, never system-wide: that would change every
         # accessibility call this process makes.
         self._ax.AXUIElementSetMessagingTimeout(element, self._budget.call_timeout())
         return True
+
+    def _answered(self, err) -> bool:
+        """Whether a call got its answer. One that the app did not answer in time is remembered."""
+        if err == _AX_CANNOT_COMPLETE:
+            self.unanswered = True
+        return err == 0
+
+    @property
+    def cut_short(self) -> str | None:
+        """Why this lookup saw less than it was asked to look at; None when every question was put and answered."""
+        if self.unanswered:
+            return _NO_ANSWER
+        return _OUT_OF_TIME if self.out_of_time else None
 
     def hit(self, pid: int, x: float, y: float):
         """The element of one app under a point, or None."""
@@ -671,7 +745,7 @@ class _Lookup:
             self.blocked = _NO_PERMISSION
         elif err == _AX_CANNOT_COMPLETE:
             self._failures[pid] = self._failures.get(pid, 0) + 1
-        return element if err == 0 else None
+        return element if self._answered(err) else None
 
     def _frame(self, position, size) -> list[float] | None:
         try:
@@ -687,7 +761,7 @@ class _Lookup:
         if not self._ready(element):
             return None
         err, value = self._ax.AXUIElementCopyAttributeValue(element, "AXValue", None)
-        if err != 0:
+        if not self._answered(err):
             return None
         if isinstance(value, str):
             return _text(value)
@@ -706,7 +780,7 @@ class _Lookup:
             return None
         err, values = self._ax.AXUIElementCopyMultipleAttributeValues(element, _AX_ATTRIBUTES, 0, None)
         item = None
-        if err == 0 and values is not None:
+        if self._answered(err) and values is not None:
             raw = dict(zip(_AX_ATTRIBUTES, values))
             item = {
                 "role": _text(raw["AXRole"]),
@@ -734,7 +808,7 @@ class _Lookup:
         if not self._ready(element):
             return None
         err, parent = self._ax.AXUIElementCopyAttributeValue(element, "AXParent", None)
-        parent = parent if err == 0 else None
+        parent = parent if self._answered(err) else None
         self._parents[key] = parent
         return parent
 
@@ -780,15 +854,19 @@ def element_chain(pid: int, x: float, y: float, deadline_s: float = DEADLINE_S) 
         return []
 
 
-def _look(point, radius: float, budget: _Budget, found: dict, only_pid: int | None = None) -> None:
-    """Hit-test the point and the ring around it, filling `found` as answers arrive.
+def _look(points, budget: _Budget, found: dict, only_pid: int | None = None) -> None:
+    """Hit-test each point, the gaze point first, filling `found` as answers arrive.
 
     `found` is filled step by step so that a caller who stops waiting can use
     what is there. Each point is asked of the app whose window is on top at
     that point: asking another app would return a control hidden underneath.
     With `only_pid`, points on other apps' windows are skipped.
+
+    At the end `found["cut_short"]` holds the reason when the lookup saw less
+    than these points: it ran out of time, an app did not answer, or a call
+    raised. A point with no window under it has nothing to ask and is not
+    such a reason.
     """
-    points = ring_points(point, radius)
     try:
         windows = _window_list()
     except Exception:
@@ -806,6 +884,7 @@ def _look(point, radius: float, budget: _Budget, found: dict, only_pid: int | No
     except Exception:
         found["blocked"] = _NO_FRAMEWORK
         return
+    cut_short = _LOOKUP_FAILED  # what stands if a call below raises
     try:
         for index, ((x, y), owner) in enumerate(zip(points, owners)):
             if owner is None:
@@ -818,12 +897,14 @@ def _look(point, radius: float, budget: _Budget, found: dict, only_pid: int | No
                 found["chains"].append(chain)
             if lookup.blocked:
                 break
+        cut_short = lookup.cut_short
     finally:
         found["blocked"] = lookup.blocked
+        found["cut_short"] = cut_short
 
 
 def _new_found() -> dict:
-    return {"window": None, "centre": [], "chains": [], "blocked": None}
+    return {"window": None, "centre": [], "chains": [], "blocked": None, "cut_short": None}
 
 
 def candidates_near(pid: int, point, radius: float, deadline_s: float = DEADLINE_S) -> list[dict]:
@@ -833,12 +914,17 @@ def candidates_near(pid: int, point, radius: float, deadline_s: float = DEADLINE
     returns, ready for `rank_elements`. Ring points that fall on another app's
     window are skipped. The whole lookup stops at the deadline and returns
     what it has.
+
+    One ring says what is at that distance and nothing about what lies
+    between or beyond, and the list does not say whether the lookup was cut
+    short. `collect` looks at several rings (`look_points`) and names an
+    element only when it saw them all.
     """
     if sys.platform != "darwin":
         return []
     found = _new_found()
     try:
-        _look((float(point[0]), float(point[1])), float(radius), _Budget(deadline_s), found, only_pid=int(pid))
+        _look(ring_points(point, float(radius)), _Budget(deadline_s), found, only_pid=int(pid))
     except Exception:
         pass
     return unique_elements(found["chains"])
@@ -1032,10 +1118,11 @@ def _ms(seconds: float | None) -> int | None:
     return None if seconds is None else round(seconds * 1000)
 
 
-def _gather(point, radius: float, png_bytes, deadline_s: float, ocr_deadline_s: float):
+def _gather(points, png_bytes, deadline_s: float, ocr_deadline_s: float):
     """Run the lookup and the text recognition side by side, each for no longer than its deadline.
 
-    Returns (found, lines, timing in ms, reasons for what was left out).
+    `points` are the points to hit-test, the gaze point first. Returns (found,
+    lines, timing in ms, reasons for what was left out or cut short).
     """
     _load_frameworks()  # before the clock starts: a first import must not eat the lookup's deadline
     start = time.monotonic()
@@ -1051,19 +1138,19 @@ def _gather(point, radius: float, png_bytes, deadline_s: float, ocr_deadline_s: 
             if reader is None:
                 skipped["ocr"] = "Earlier text recognition is still running."
     live = _new_found()  # the lookup's thread writes here, possibly after we have stopped waiting for it
-    looker = _start("elements", lambda: _look(point, radius, _Budget(deadline_s), live))
+    looker = _start("elements", lambda: _look(points, _Budget(deadline_s), live))
     if looker is None:
         skipped["elements"] = "An earlier lookup has not returned."
         # The window under the gaze does not need the accessibility calls that lookup is stuck in.
-        namer = _start("window", lambda: live.update(window=window_at(*point)))
+        namer = _start("window", lambda: live.update(window=window_at(*points[0])))
         if namer is not None:
             namer.wait(deadline_s)
     elif looker.wait(deadline_s + _GRACE_S):
         timing["elements"] = _ms(looker.seconds)
-        if live["blocked"]:
-            skipped["elements"] = live["blocked"]
+        if live["blocked"] or live["cut_short"]:
+            skipped["elements"] = live["blocked"] or live["cut_short"]
     else:
-        skipped["elements"] = "Timed out."
+        skipped["elements"] = "Timed out."  # a call is stuck inside macOS, past its own timeout
     # What the lookup has found so far, whether or not it is still going.
     found = {"window": live["window"], "centre": list(live["centre"]), "chains": list(live["chains"])}
     if reader is not None:
@@ -1110,7 +1197,12 @@ def collect(
       candidates    the best three, the element first when there is one
       text_lines    text in the box, nearest to the gaze first
       timing_ms     how long the lookup and the text recognition took
-      skipped       a reason for each part that was left out
+      skipped       a reason for each part that was left out or cut short
+
+    An element is only named when the lookup saw everything it set out to
+    (`look_points`). Cut short by its deadline or by an app that did not
+    answer, it still lists the candidates it found and says why under
+    skipped["elements"].
 
     The accessibility lookup gets `deadline_s`; text recognition runs beside
     it and gets `ocr_deadline_s`, since its first call in a process is slow
@@ -1122,9 +1214,12 @@ def collect(
     sigma = _sigma(error_px, box)
     found, lines, timing, skipped = _new_found(), [], {}, {}
     if sys.platform == "darwin":
-        found, lines, timing, skipped = _gather((x, y), sigma / 2, png_bytes, deadline_s, ocr_deadline_s)
+        points = look_points((x, y), sigma, margin)
+        found, lines, timing, skipped = _gather(points, png_bytes, deadline_s, ocr_deadline_s)
+    complete = "elements" not in skipped  # the lookup ran to its end and saw every point
     try:
-        record = assemble((x, y), box, found["window"], found["centre"], found["chains"], lines, sigma, margin)
+        window, centre, chains = found["window"], found["centre"], found["chains"]
+        record = assemble((x, y), box, window, centre, chains, lines, sigma, margin, complete)
     except Exception:
         record = assemble((x, y), box, None, [], [], [], sigma, margin)
     record["timing_ms"] = timing

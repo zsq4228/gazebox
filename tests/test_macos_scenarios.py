@@ -18,6 +18,8 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from gazebox import context  # noqa: E402
+
 pytestmark = pytest.mark.skipif(
     sys.platform == "darwin", reason="on a Mac these scenarios run for real in tests/macos/"
 )
@@ -63,12 +65,15 @@ def test_the_helper_window_opens_and_says_where_its_widgets_are(scenarios, tmp_p
         assert all(len(box) == 4 and box[2] > 0 and box[3] > 0 for box in widgets.values())
         label, button, field, secret = (widgets[name] for name in ("label", "button", "field", "secret"))
         assert label[1] < button[1] < field[1] < secret[1]
-        # The gaze point of the scenario and the whole ring around it are on empty window,
-        # except for the one point of the ring that reaches up into the button.
-        empty = field[1] - (button[1] + button[3])
-        reach = scenarios.ERROR_PX / 2
-        assert empty >= scenarios.OFF_PX + reach + 10
-        assert scenarios.OFF_PX < reach < scenarios.OFF_PX + button[3]
+        # Of the ring candidates_near is given, one point reaches up into the button and the rest are on empty window.
+        ring = scenarios.ERROR_PX / 2
+        assert scenarios.OFF_PX < ring < scenarios.OFF_PX + button[3]
+        # collect looks further. As far as it looks, the button is the only control, with room to spare,
+        # and the field is still inside the box that is grabbed.
+        reach = context.rival_reach() * scenarios.ERROR_PX
+        room = scenarios.room_around_gaze(widgets)
+        assert room["above"] >= reach + 10 and room["below"] >= reach + 10, room
+        assert room["to_box_edge"] >= 10, room
     finally:
         helper.terminate()
         helper.wait(10)
@@ -86,6 +91,7 @@ def test_the_gaze_context_scenario_runs_to_the_end(scenarios, tmp_path):
     x, y, w, h = result["widgets"]["button"]
     assert result["gaze"] == [x + w / 2, y + h + scenarios.OFF_PX]
     assert len(result["box"]) == 4
+    assert result["room"] == scenarios.room_around_gaze(result["widgets"])
     assert result["accessibility"] == "unsupported" and result["ocr_available"] is False
     assert Path(result["document"]).read_text().startswith("Quarterly invoice total")
     # Every lookup ran and found nothing, since nothing here can be asked.
@@ -108,4 +114,5 @@ def test_the_text_recognition_scenario_runs_to_the_end(scenarios, tmp_path):
     assert result["available"] is False
     assert result["first"]["result"] == [] and result["second"]["result"] == []
     assert "failed" in result["raw_english_first"] and "failed" in result["raw_chinese_first"]
+    assert result["chinese_read"] == {"english_first": None, "chinese_first": None}
     assert result["nearest_to_third_line"] == []

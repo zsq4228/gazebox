@@ -59,10 +59,14 @@ def test_the_scene_is_what_the_other_tests_assume():
     assert scene["accessibility"] == "granted" and scene["screen_recording"] == "granted", explain(scene)
     widgets = scene["widgets"]
     assert set(widgets) == {"label", "button", "field", "secret"}, explain(scene)
-    button, field = widgets["button"], widgets["field"]
-    # Under the button there is empty window for the gaze point and for the ring around it.
-    assert field[1] - (button[1] + button[3]) >= OFF_PX + ERROR_PX / 2 + 10, explain(widgets)
-    assert button[3] >= ERROR_PX / 2 - OFF_PX + 4, explain(widgets)  # the ring's top point lands inside the button
+    # The ring candidates_near is given has its top point inside the button.
+    assert widgets["button"][3] >= ERROR_PX / 2 - OFF_PX + 4, explain(widgets)
+    # collect looks further out. As far as it looks the button is the only control, with room to
+    # spare, and the field's text is still inside the box that is grabbed.
+    reach = context.rival_reach() * ERROR_PX
+    room = scene["room"]
+    assert room["above"] >= reach + 10 and room["below"] >= reach + 10, explain(scene)
+    assert room["to_box_edge"] >= 10, explain(scene)
 
 
 def test_window_at_names_the_helper_window():
@@ -184,10 +188,15 @@ def test_ocr_reads_rendered_lines_of_code_as_written():
     assert again == read, explain(reading)
 
 
-def test_ocr_reads_chinese_with_english_listed_first():
+def test_ocr_reads_chinese_beside_english():
     reading = report("text_recognition")
     read = "".join(squeezed(line["text"]) for line in answer(reading["first"]))
     assert "退款金额" in read and "refundtotal" in read, explain(reading)
+    assert reading["chinese_read"]["chinese_first"] is True, explain(reading)  # the order gazebox uses
+    # Not asserted: whether listing English first would read the Chinese too. If it does, that order
+    # spares the punctuation repair and context.OCR_LANGUAGES can be turned round.
+    print("Chinese read with English listed first:", reading["chinese_read"]["english_first"])
+    print("English first returned:", explain(reading["raw_english_first"]))
 
 
 def test_ocr_boxes_are_fractions_measured_from_the_top():

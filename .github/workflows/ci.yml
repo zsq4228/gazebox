@@ -59,8 +59,10 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: python -m pytest -q
       # These post key events, move the pointer and open System Settings, so
-      # they only run where GAZEBOX_MAC_GUI=1 says that is fine.
+      # they only run where GAZEBOX_MAC_GUI=1 says that is fine. They run even
+      # when a test above failed: this is the only run the macOS code gets.
       - name: GUI smoke tests (native window system)
+        if: ${{ !cancelled() }}
         env:
           GAZEBOX_MAC_GUI: "1"
           GAZEBOX_SMOKE_OUT: smoke-out

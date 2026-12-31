@@ -257,10 +257,12 @@ def summary() -> dict:
     """Every probe in one JSON-ready dict, for `gazebox doctor --json`."""
     import platform
 
-    try:
-        macos_version = platform.mac_ver()[0] or None
-    except Exception:
-        macos_version = None
+    macos_version = None
+    if sys.platform == "darwin":  # the same test every probe makes, so the summary never contradicts itself
+        try:
+            macos_version = platform.mac_ver()[0] or None
+        except Exception:
+            pass
     return {
         "platform": sys.platform,
         "macos": macos_version,

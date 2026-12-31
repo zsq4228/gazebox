@@ -47,6 +47,16 @@ def test_macos_job_runs_the_suite_offscreen_then_the_gui_smoke_tests(workflow):
     assert "upload-artifact" in macos[gui:] and "if: always()" in macos[gui:]
 
 
+def test_a_failing_unit_test_does_not_keep_the_gui_smoke_tests_from_running(workflow):
+    """They are the only run the macOS code gets, so they must not wait on the rest of the suite."""
+    steps = re.split(r"^      - ", job(workflow, "macos"), flags=re.M)[1:]
+    offscreen = next(step for step in steps if "QT_QPA_PLATFORM: offscreen" in step)
+    smoke = next(step for step in steps if 'GAZEBOX_MAC_GUI: "1"' in step)
+    assert "if: ${{ !cancelled() }}" in smoke
+    # The failure itself still fails the job.
+    assert "continue-on-error" not in offscreen and "continue-on-error" not in smoke
+
+
 def test_workflow_and_smoke_tests_use_the_same_names(workflow):
     helper = (ROOT / "tests" / "macos" / "mac_gui.py").read_text()
     macos = job(workflow, "macos")

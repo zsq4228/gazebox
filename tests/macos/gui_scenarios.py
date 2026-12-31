@@ -256,15 +256,21 @@ def overlay(out_dir: Path) -> dict:
 
 SECRET = "hunter2-not-for-reading"  # typed into the helper's password field; no report may contain it
 OFF_PX = 40  # how far under the button the gaze point is put
-ERROR_PX = 120.0  # the calibration error the lookups are run with; the ring around the gaze is half of it
+# The calibration error the lookups are run with. candidates_near is given a ring of half of it;
+# collect looks further, out to context.rival_reach() times it (141 px).
+ERROR_PX = 120.0
+BOX_PX = 440  # the side of the box grabbed around the gaze point
 SETTLE_S = 2.0 if sys.platform == "darwin" else 0.0  # for a new window to reach the screen
 OCR_LINES = ["def refund(order, amount):", "    raise RefundTooLarge(order.id, amount)", "退款金额 Refund total: 30.00"]
 
 # The window gaze_context looks at. It runs in a process of its own, because
 # the lookups have to cross a process boundary as they do for a real app.
-# Under the button is a stretch of empty window: a gaze point there has one
-# control within reach, the button. The window prints where its widgets are
-# (global points: x, y, width, height), then READY.
+# The button stands alone: above and below it is empty window for further
+# than collect looks around a gaze point 40 px under it, so the button is the
+# one control a lookup there can find, and the fields are still inside the
+# box. Margins and spacing are set, not left to the style, so that this holds
+# on every platform. The window prints where its widgets are (global points:
+# x, y, width, height), then READY.
 HELPER_WINDOW = r"""
 import sys
 from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
@@ -273,6 +279,8 @@ app = QApplication([])
 window = QWidget()
 window.setWindowTitle("Probe Window - invoice.txt")
 layout = QVBoxLayout(window)
+layout.setContentsMargins(20, 12, 20, 12)
+layout.setSpacing(6)
 label = QLabel("Quarterly invoice total")
 label.setFixedHeight(24)
 button = QPushButton("Export report")
@@ -280,11 +288,13 @@ field = QLineEdit("refund amount 30.00")
 secret = QLineEdit(sys.argv[2])
 secret.setEchoMode(QLineEdit.EchoMode.Password)
 layout.addWidget(label)
+layout.addSpacing(90)
 layout.addWidget(button)
-layout.addSpacing(170)
+layout.addSpacing(200)
 layout.addWidget(field)
 layout.addWidget(secret)
-window.setGeometry(200, 200, 420, 340)
+layout.addStretch(1)
+window.setGeometry(200, 120, 420, 450)
 window.show()
 window.setWindowFilePath(sys.argv[1])
 window.raise_()
@@ -330,6 +340,30 @@ def start_helper_window(document: Path) -> tuple[subprocess.Popen, dict]:
     raise RuntimeError(f"the helper window did not start (exit code {helper.wait(10)})")
 
 
+def gaze_point(widgets: dict) -> tuple[float, float]:
+    """Where gaze_context puts the gaze: on empty window, under the middle of the button."""
+    x, y, w, h = widgets["button"]
+    return x + w / 2, y + h + OFF_PX
+
+
+def room_around_gaze(widgets: dict) -> dict:
+    """How far the scenario's gaze point is from the widgets other than the button, in px.
+
+    "above" is to the label and "below" to the first field. Both have to be
+    more than collect looks around the gaze point for the button to be the
+    only control it finds. "to_box_edge" is what is left between the field's
+    lower edge and the edge of the box, which has to stay positive for the
+    field's text to be in the crop.
+    """
+    _, gaze_y = gaze_point(widgets)
+    label, field = widgets["label"], widgets["field"]
+    return {
+        "above": gaze_y - (label[1] + label[3]),
+        "below": field[1] - gaze_y,
+        "to_box_edge": BOX_PX / 2 - (field[1] + field[3] - gaze_y),
+    }
+
+
 def gaze_context(out_dir: Path) -> dict:
     """What gazebox.context says about the helper window: its name, its button, and the button from 40 px off."""
     from PySide6.QtGui import QGuiApplication
@@ -359,11 +393,10 @@ def gaze_context(out_dir: Path) -> dict:
             return x + w / 2, y + h / 2
 
         def box(point):
-            return box_around(point, 400, screen.width(), screen.height())
+            return box_around(point, BOX_PX, screen.width(), screen.height())
 
-        x, y, w, h = widgets["button"]
-        gaze = (x + w / 2, y + h + OFF_PX)  # on empty window, under the middle of the button
-        out["gaze"], out["box"] = list(gaze), box(gaze).as_list()
+        gaze = gaze_point(widgets)
+        out["gaze"], out["box"], out["room"] = list(gaze), box(gaze).as_list(), room_around_gaze(widgets)
 
         # The first message to an app sets up the connection, so it is the slow one. It gets
         # more time here than gazebox gives it; what it took is in the report.
@@ -454,9 +487,20 @@ def text_recognition(out_dir: Path) -> dict:
     out: dict = {"available": context.ocr_available(), "drawn": OCR_LINES, "size": [width, height]}
     out["first"] = timed(lambda: context.ocr_lines(png))  # this call loads the model
     out["second"] = timed(lambda: context.ocr_lines(png))
-    # For choosing the language order: what Vision returns before gazebox tidies the punctuation.
+    # For choosing the language order: what Vision returns before gazebox tidies the punctuation,
+    # and whether the Chinese of the third line is in it. None when Vision could not be asked.
     out["raw_english_first"] = timed(lambda: context._vision_lines(png, ["en-US", "zh-Hans"]))
     out["raw_chinese_first"] = timed(lambda: context._vision_lines(png, ["zh-Hans", "en-US"]))
+
+    def chinese_read(step: dict):
+        if "result" not in step:
+            return None
+        return any(OCR_LINES[2].split()[0] in "".join(line["text"].split()) for line in step["result"])
+
+    out["chinese_read"] = {
+        "english_first": chinese_read(out["raw_english_first"]),
+        "chinese_first": chinese_read(out["raw_chinese_first"]),
+    }
     lines = out["second"].get("result") or []
     on_third_line = (200, 60 + 2 * 60 - 8)  # just above the baseline the third line was drawn on
     out["nearest_to_third_line"] = guarded(

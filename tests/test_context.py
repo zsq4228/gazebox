@@ -197,6 +197,49 @@ def test_ring_points():
     assert ring_points((400, 300), 0) == [(400.0, 300.0)]
 
 
+def test_a_rival_matters_out_to_where_its_score_is_what_the_margin_leaves():
+    """Under the gaze a control scores 1. A second one keeps it from winning while it scores more than 1 - margin."""
+    reach = context.rival_reach()
+    assert reach == pytest.approx(math.sqrt(2 * math.log(2)))  # 1.18 sigma at the default margin of 0.5
+    under = element("AXButton", [450, 390, 100, 30], "Save")
+
+    def winner_with_a_button_at(distance):
+        other = element("AXButton", [450, GAZE[1] + distance, 100, 30], "Delete")
+        return pick(rank_elements([under, other], GAZE, 100, BOX))[0]
+
+    assert winner_with_a_button_at(reach * 100 - 1) is None
+    assert describe(winner_with_a_button_at(reach * 100 + 1)) == "Save (button)"
+    assert context.rival_reach(0.3) == pytest.approx(math.sqrt(-2 * math.log(0.7)))
+    assert context.rival_reach(0) == 0 and context.rival_reach(-1) == 0  # no margin, no rivals
+    # However large the margin, never past two sigma.
+    assert context.rival_reach(0.99) == context.rival_reach(1) == context.rival_reach(2) == 2.0
+
+
+def test_a_lookup_looks_at_the_gaze_point_and_three_rings_out_to_where_a_rival_matters():
+    points = context.look_points((400, 300), 120)
+    assert len(points) == 1 + 3 * 8
+    assert points[:9] == ring_points((400, 300), 60)  # the gaze point, then a ring at half the error
+    radii = [math.hypot(x - 400, y - 300) for x, y in points]
+    reach = context.rival_reach() * 120
+    assert radii[9:17] == pytest.approx([(60 + reach) / 2] * 8)
+    assert radii[17:] == pytest.approx([reach] * 8)
+    # Nearest first, so that a lookup cut short by its deadline has seen what is closest.
+    assert [round(r, 6) for r in radii] == sorted(round(r, 6) for r in radii)
+    # The same eight directions on every ring: along the row and the column the gaze is in, and the diagonals.
+    for ring in (points[9:17], points[17:]):
+        angles = [math.degrees(math.atan2(y - 300, x - 400)) % 360 for x, y in ring]
+        assert angles == pytest.approx([0, 45, 90, 135, 180, 225, 270, 315], abs=1e-6)
+
+
+def test_the_rings_follow_the_margin():
+    radii = [math.hypot(x - 400, y - 300) for x, y in context.look_points((400, 300), 120, margin=0.3)]
+    assert max(radii) == pytest.approx(context.rival_reach(0.3) * 120)
+    # With a margin so small that a rival only matters close by, the first ring is enough.
+    assert context.rival_reach(0.05) < 0.5
+    assert context.look_points((400, 300), 120, margin=0.05) == ring_points((400, 300), 60)
+    assert context.look_points((400, 300), 0) == [(400.0, 300.0)]
+
+
 # ---- describe -------------------------------------------------------------
 
 
@@ -723,6 +766,16 @@ def test_assemble_without_a_winner_lists_candidates_and_no_path():
     assert record["app"] == {"name": "Editor", "bundle_id": None, "pid": 9}
 
 
+def test_assemble_names_no_winner_when_the_lookup_did_not_see_everything():
+    """A candidate that only looks alone because the search around it stopped early."""
+    args = (BUTTON_CENTRE, [229, 190, 360, 360], HELPER_WINDOW, RECORDED_CHAIN, [RECORDED_CHAIN], [], 100)
+    assert context.assemble(*args)["element"]["label"] == "Export report (button)"
+    record = context.assemble(*args, complete=False)
+    assert record["element"] is None and record["element_path"] is None
+    assert [c["label"] for c in record["candidates"]] == ["Export report (button)"]  # still offered
+    assert record["window_title"] == "Probe Window - invoice.txt"
+
+
 def test_assemble_takes_url_and_document_from_the_chain_under_the_gaze():
     text = element("AXStaticText", [450, 390, 100, 20], value="Plans")
     page = element("AXWebArea", [0, 0, 5000, 5000], "Pricing", url="https://example.com/pricing?utm=x")
@@ -1003,15 +1056,21 @@ def no_leftover_jobs():
         job.thread.join(5)
 
 
+HELPER_FRAME = [200, 81, 420, 478]
+
+
 def helper_app(pid=HELPER_PID, **window_attributes):
-    """The smoke tests' helper window as an accessibility tree: a label, a button, space, two fields."""
-    label = Element("AXStaticText", [220, 211, 380, 24], value="Quarterly invoice total")
+    """The smoke tests' helper window as an accessibility tree: a label, space, a button, more space, two fields.
+
+    The button stands alone: the label ends 96 px above it and the fields start 206 px below it.
+    """
+    label = Element("AXStaticText", [220, 121, 380, 24], value="Quarterly invoice total")
     button = Element("AXButton", [220, 241, 380, 32], title="Export report", description="")
-    field = Element("AXTextField", [220, 455, 380, 21], value="refund amount 30.00")
-    secret = Element("AXTextField", [220, 482, 380, 21], subrole="AXSecureTextField", value="hunter2")
+    field = Element("AXTextField", [220, 479, 380, 21], value="refund amount 30.00")
+    secret = Element("AXTextField", [220, 506, 380, 21], subrole="AXSecureTextField", value="hunter2")
     window = Element(
         "AXWindow",
-        [200, 172, 420, 340],
+        HELPER_FRAME,
         title="Probe Window - invoice.txt",
         subrole="AXStandardWindow",
         children=[label, button, field, secret],
@@ -1024,10 +1083,11 @@ def helper_app(pid=HELPER_PID, **window_attributes):
 
 HELPER_SCREEN = [
     (355, "Dock", "Dock", 20, [0, 0, 1024, 768]),
-    (HELPER_PID, "Python", "Probe Window - invoice.txt", 0, [200, 172, 420, 340]),
+    (HELPER_PID, "Python", "Probe Window - invoice.txt", 0, HELPER_FRAME),
 ]
 ON_BUTTON = (410.0, 257.0)
 BELOW_BUTTON = (410.0, 313.0)  # 40 px under the button's bottom edge, on empty window
+ON_SECRET = (410.0, 516.0)
 
 
 # ---- off macOS, and without the frameworks ---------------------------------
@@ -1086,7 +1146,7 @@ def test_window_at_names_the_app_and_the_window(mac):
     assert window["bundle_id"] == "org.python.python"
     assert window["pid"] == HELPER_PID
     assert window["title"] == "Probe Window - invoice.txt"
-    assert window["bounds"] == [200.0, 172.0, 420.0, 340.0]
+    assert window["bounds"] == [200.0, 81.0, 420.0, 478.0]
     assert window["id"] == 40 + HELPER_PID
     assert seen == [(1 | 16, 0)]  # on-screen windows without the desktop, front to back
     assert context.window_at(50, 50) is None  # the Dock's window does not count
@@ -1147,7 +1207,7 @@ def test_element_chain_reads_the_button_and_its_window(mac):
             "subrole": "AXStandardWindow",
             "title": "Probe Window - invoice.txt",
             "value": None,
-            "frame": [200.0, 172.0, 420.0, 340.0],
+            "frame": [200.0, 81.0, 420.0, 478.0],
         },
     ]
     assert describe(chain[0]) == "Export report (button)"
@@ -1214,8 +1274,8 @@ def test_values_are_read_for_text_and_fields_only(mac):
     def value_at(x, y):
         return context.element_chain(HELPER_PID, x, y)[0]["value"]
 
-    assert value_at(410, 220) == "Quarterly invoice total"
-    assert value_at(410, 465) == "refund amount 30.00"
+    assert value_at(410, 133) == "Quarterly invoice total"
+    assert value_at(410, 489) == "refund amount 30.00"
     assert value_at(230, 420) == 1 and type(value_at(230, 420)) is int
     assert value_at(350, 420) == 0.25
     assert value_at(410, 350) is None  # a text area's value is its whole text
@@ -1449,9 +1509,16 @@ def test_ocr_lines_returns_text_with_boxes_measured_from_the_top(mac):
     assert [line["text"] for line in lines] == [line.strip() for line in DRAWN]
     json.dumps(lines)
     assert vision.images == [b"\x89PNG..."]
-    # Accurate level, no language correction (it rewrites code), and English before Chinese.
-    assert vision.requests[0].settings == {"level": 0, "correction": False, "languages": ["en-US", "zh-Hans"]}
+    # Accurate level, no language correction (it rewrites code), and the language order that was
+    # seen to read both Chinese and English on macOS 15 and 26: Chinese first.
+    assert vision.requests[0].settings == {"level": 0, "correction": False, "languages": ["zh-Hans", "en-US"]}
     assert context.ocr_available() is True
+
+
+def test_the_recorded_lines_come_out_as_drawn_with_the_default_language_order():
+    """Chinese first is what RECORDED_OCR was read with. Its price, full-width punctuation in code, is repaired."""
+    assert context.OCR_LANGUAGES == ("zh-Hans", "en-US")
+    assert [context.plain_punctuation(text) for text, _, _ in RECORDED_OCR] == [line.strip() for line in DRAWN]
 
 
 def test_ocr_lines_takes_other_languages(mac):
@@ -1544,9 +1611,9 @@ def test_the_warm_up_image_is_a_small_png_with_something_on_it():
 
 CROP = [210, 113, 400, 400]  # the box around BELOW_BUTTON
 # Lines as Vision would return them for that crop, bottom-left origin: the button's caption
-# is 56 px above the gaze point, the field's text 150 px below it.
+# is 56 px above the gaze point, the field's text 170 px below it.
 CROP_OCR = [
-    ("refund amount 30.00", 1.0, (0.03, 0.105, 0.33, 0.04)),
+    ("refund amount 30.00", 1.0, (0.03, 0.035, 0.33, 0.04)),
     ("Export report", 1.0, (0.42, 0.62, 0.22, 0.04)),
     ("Probe Window - invoice.txt", 1.0, (0.30, 0.81, 0.42, 0.04)),
 ]
@@ -1570,7 +1637,7 @@ def test_collect_puts_the_whole_record_together(mac):
         "gaze_point": [410, 313],
         "app": {"name": "Python", "bundle_id": "org.python.python", "pid": HELPER_PID},
         "window_title": "Probe Window - invoice.txt",
-        "window_rect": [200.0, 172.0, 420.0, 340.0],
+        "window_rect": [200.0, 81.0, 420.0, 478.0],
         "url": None,
         "document": "/Users/me/Documents/invoice.txt",
         "element": {
@@ -1599,9 +1666,11 @@ def test_collect_puts_the_whole_record_together(mac):
     }
     assert set(timing) == {"elements", "ocr"} and all(isinstance(ms, int) and ms >= 0 for ms in timing.values())
     json.dumps(record)
-    # The ring is half the calibration error wide.
+    # The gaze point and three rings around it: half the calibration error out, then on to where
+    # another control would stop being a rival.
     asked = [detail for what, _, detail in ax.log if what == "hit"]
-    assert flat(asked) == pytest.approx(flat(ring_points(BELOW_BUTTON, 60)))
+    assert len(asked) == 25
+    assert flat(asked) == pytest.approx(flat(context.look_points(BELOW_BUTTON, 120)))
 
 
 def test_collect_takes_a_rect_object_and_sizes_the_ring_from_the_box_without_an_error(mac):
@@ -1610,7 +1679,8 @@ def test_collect_takes_a_rect_object_and_sizes_the_ring_from_the_box_without_an_
     record = context.collect(BELOW_BUTTON, rect, None)
     assert record["element"]["label"] == "Export report (button)"
     asked = [detail for what, _, detail in ax.log if what == "hit"]
-    assert flat(asked) == pytest.approx(flat(ring_points(BELOW_BUTTON, 360 / 3 / 2)))  # the box is three errors wide
+    # The box is three errors wide.
+    assert flat(asked) == pytest.approx(flat(context.look_points(BELOW_BUTTON, 360 / 3)))
 
 
 def test_collect_without_an_image_does_no_text_recognition(mac):
@@ -1644,6 +1714,7 @@ def test_collect_on_the_desktop(mac):
     helper_mac(mac)
     record = context.collect((900, 600), [720, 420, 300, 300], None, error_px=100)
     assert record["app"] is None and record["window_title"] is None and record["candidates"] == []
+    assert record["skipped"] == {}  # nothing there to ask is not a lookup cut short
 
 
 def test_collect_asks_each_point_of_the_app_whose_window_is_on_top_there(mac):
@@ -1673,10 +1744,160 @@ def test_collect_asks_each_point_of_the_app_whose_window_is_on_top_there(mac):
             assert target is (right_app if detail[0] >= 500 else left_app)
 
 
+def two_buttons(mac, gap):
+    """Delete and Save side by side, `gap` px between them, in an otherwise empty window."""
+    delete = Element("AXButton", [300, 300, 120, 32], title="Delete")
+    save = Element("AXButton", [420 + gap, 300, 120, 32], title="Save")
+    window = Element("AXWindow", [100, 100, 900, 500], title="Editor", children=[delete, save])
+    ax = mac("ApplicationServices", FakeAX(Element("AXApplication", children=[window], pid=APP_A)))
+    mac("Quartz", **fake_quartz([(APP_A, "Editor", "Editor", 0, [100, 100, 900, 500])]))
+    return ax
+
+
+ON_DELETE = (360.0, 316.0)
+
+
+@pytest.mark.parametrize("gap", [10, 40, 70])
+def test_a_neighbour_beyond_the_first_ring_keeps_a_control_from_winning(mac, gap):
+    """The calibration is 120 px off and Save starts 70 to 130 px from the gaze: Delete is a guess.
+
+    The ring at half the error passes through the gap between the two, so only the rings further out see Save.
+    """
+    two_buttons(mac, gap)
+    record = context.collect(ON_DELETE, [160, 116, 400, 400], None, error_px=120)
+    assert [c["label"] for c in record["candidates"]] == ["Delete (button)", "Save (button)"]
+    assert record["candidates"][1]["score"] > 0.5
+    assert record["element"] is None and record["element_path"] is None
+    assert record["skipped"] == {}
+
+
+def test_a_neighbour_too_far_off_to_be_a_rival_leaves_the_winner_alone(mac):
+    two_buttons(mac, 140)  # Save starts 200 px from the gaze, 1.7 times the error
+    record = context.collect(ON_DELETE, [160, 116, 400, 400], None, error_px=120)
+    assert record["element"]["label"] == "Delete (button)"
+    assert record["skipped"] == {}
+
+
+def test_with_a_fine_calibration_the_same_neighbour_is_no_rival(mac):
+    ax = two_buttons(mac, 10)
+    record = context.collect(ON_DELETE, [300, 256, 120, 120], None, error_px=12)
+    assert record["element"]["label"] == "Delete (button)"
+    asked = [detail for what, _, detail in ax.log if what == "hit"]
+    assert max(x for x, _ in asked) < 420  # and nobody looked as far as Save
+
+
+# ---- collect: a lookup that is cut short ------------------------------------
+
+
+def test_a_lookup_that_runs_out_of_time_says_so_and_names_no_winner(mac, monkeypatch):
+    """The button is found and most of the points around the gaze are still to ask: it only looks alone."""
+    clock = Clock()
+    monkeypatch.setattr(context, "_now", clock)
+    ax = mac("ApplicationServices", FakeAX(helper_app(), clock=clock, cost=0.03))  # an app that takes 30 ms a message
+    mac("Quartz", **fake_quartz(HELPER_SCREEN))
+    record = context.collect(BELOW_BUTTON, CROP, None, error_px=120)
+    assert len(ax.log) == 9 and ax.count("hit") == 7  # what 0.25 s buys, of 25 points to ask
+    assert record["skipped"] == {"elements": context._OUT_OF_TIME}
+    assert record["element"] is None and record["element_path"] is None
+    assert [c["label"] for c in record["candidates"]] == ["Export report (button)"]  # what was found is kept
+    assert record["window_title"] == "Probe Window - invoice.txt"
+
+
+def test_a_deadline_of_nothing_asks_nothing_and_says_so(mac, monkeypatch):
+    app, ax = helper_mac(mac)
+    monkeypatch.setattr(context, "_GRACE_S", 1.0)  # the lookup ends at once; a busy machine may be slow to start it
+    record = context.collect(ON_BUTTON, [210, 57, 400, 400], None, 0, error_px=120)
+    assert ax.log == []
+    assert record["skipped"] == {"elements": context._OUT_OF_TIME}
+    assert record["element"] is None and record["candidates"] == []
+    assert record["window_title"] == "Probe Window - invoice.txt"  # the window list needs no messages
+
+
+def test_an_app_that_does_not_answer_is_given_as_the_reason(mac):
+    app, ax = helper_mac(mac)
+    ax.errors[HELPER_PID] = -25204  # kAXErrorCannotComplete: every hit-test times out
+    record = context.collect(BELOW_BUTTON, CROP, None, error_px=120)
+    assert ax.count("hit") == 2  # asked twice, then left alone
+    assert record["skipped"] == {"elements": context._NO_ANSWER}
+    assert record["element"] is None and record["candidates"] == []
+    assert record["window_title"] == "Probe Window - invoice.txt"
+
+
+def test_one_point_without_an_answer_is_enough_to_name_no_winner(mac):
+    """The first message to an app is the slow one. When it times out, the point not seen is the gaze point itself."""
+    app, ax = helper_mac(mac)
+    answer, asked = ax.AXUIElementCopyElementAtPosition, []
+
+    def first_one_times_out(target, x, y, out):
+        asked.append((x, y))
+        return (-25204, None) if len(asked) == 1 else answer(target, x, y, out)
+
+    ax.AXUIElementCopyElementAtPosition = first_one_times_out
+    record = context.collect(ON_BUTTON, [210, 57, 400, 400], None, error_px=120)
+    assert len(asked) == 25  # one timeout does not end the lookup
+    assert record["skipped"] == {"elements": context._NO_ANSWER}
+    assert record["element"] is None
+    assert [c["label"] for c in record["candidates"]] == ["Export report (button)"]
+
+
+def test_an_element_that_does_not_answer_is_a_reason_too(mac):
+    app, ax = helper_mac(mac)
+    read = ax.AXUIElementCopyMultipleAttributeValues
+
+    def window_times_out(target, names, options, out):
+        if target is app.window:
+            ax._sent("read", target)
+            return -25204, None
+        return read(target, names, options, out)
+
+    ax.AXUIElementCopyMultipleAttributeValues = window_times_out
+    record = context.collect(BELOW_BUTTON, CROP, None, error_px=120)
+    assert record["skipped"] == {"elements": context._NO_ANSWER}
+    assert record["element"] is None
+    assert [c["label"] for c in record["candidates"]] == ["Export report (button)"]
+
+
+def test_a_lookup_that_breaks_part_way_says_so(mac):
+    app, ax = helper_mac(mac)
+    answer = ax.AXUIElementCopyElementAtPosition
+
+    def breaks_after_the_first_ring(target, x, y, out):
+        if math.hypot(x - BELOW_BUTTON[0], y - BELOW_BUTTON[1]) > 61:
+            raise RuntimeError("the connection to the app went away")
+        return answer(target, x, y, out)
+
+    ax.AXUIElementCopyElementAtPosition = breaks_after_the_first_ring
+    record = context.collect(BELOW_BUTTON, CROP, None, error_px=120)
+    assert record["skipped"] == {"elements": context._LOOKUP_FAILED}
+    assert record["element"] is None
+    assert [c["label"] for c in record["candidates"]] == ["Export report (button)"]
+
+
+def test_no_winner_is_named_from_what_a_stuck_lookup_left_behind(mac):
+    """The call that hangs is a late one: the button is already found when collect stops waiting."""
+    app, ax = helper_mac(mac)
+    answer, asked, hold = ax.AXUIElementCopyElementAtPosition, [], threading.Event()
+
+    def ninth_one_hangs(target, x, y, out):
+        asked.append((x, y))
+        if len(asked) == 9:
+            hold.wait(5)
+        return answer(target, x, y, out)
+
+    ax.AXUIElementCopyElementAtPosition = ninth_one_hangs
+    try:
+        record = context.collect(BELOW_BUTTON, CROP, None, 0.3, error_px=120)
+        assert record["skipped"] == {"elements": "Timed out."}
+        assert record["element"] is None and record["element_path"] is None
+        assert [c["label"] for c in record["candidates"]] == ["Export report (button)"]
+    finally:
+        hold.set()
+
+
 def test_collect_leaves_text_out_when_the_gaze_is_on_a_password_field(mac):
     vision = FakeVision([("hunter2", 1.0, (0.4, 0.5, 0.2, 0.05))])
     app, ax = helper_mac(mac, vision)
-    record = context.collect((410, 492), [210, 292, 400, 400], b"\x89PNG", error_px=8)
+    record = context.collect(ON_SECRET, [210, 316, 400, 400], b"\x89PNG", error_px=8)
     assert record["element"]["label"] == "password field"
     assert record["element"]["value"] is None
     assert record["text_lines"] == []
