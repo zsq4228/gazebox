@@ -156,13 +156,12 @@ def test_collect_reads_the_text_in_the_box():
     assert caption < field, explain(record)
 
 
-def test_collect_reads_no_text_when_the_gaze_is_on_a_password_field():
+def test_collect_names_a_password_field_and_never_carries_what_was_typed():
     scene = report("gaze_context")
     record = answer(scene["collect_on_secret"])
-    assert record["text_lines"] == [], explain(record)
-    assert "password" in record["skipped"].get("ocr", ""), explain(record)
     assert record["candidates"] and "password field" in record["candidates"][0]["label"], explain(record)
     assert record["candidates"][0]["value"] is None, explain(record)
+    assert SECRET not in json.dumps(record, ensure_ascii=False), explain(record)
 
 
 def test_the_document_path_comes_from_the_window():

@@ -94,6 +94,7 @@ _OUT_OF_TIME = "There was no time to look all around the gaze, so no single elem
 _LOOKUP_FAILED = "The lookup broke off part-way, so no single element is named."
 
 _AX_ATTRIBUTES = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXPosition", "AXSize", "AXURL", "AXDocument"]
+_MASK_CHARS = frozenset("\u2022\u25cf\u2219\u00b7*")  # what toolkits draw in place of each typed character
 SECURE_FIELD = "AXSecureTextField"  # AppKit reports it as the subrole of an AXTextField, some toolkits as the role
 
 # Roles whose value is short and says what the element is. A text area is not
@@ -274,9 +275,19 @@ def pick_window(windows, x: float, y: float, own_pid: int | None = None) -> dict
 # ---- elements -------------------------------------------------------------
 
 
+def is_masked(value) -> bool:
+    """Whether a field's value is only masking characters, as a password field shows it."""
+    return isinstance(value, str) and bool(value) and set(value) <= _MASK_CHARS
+
+
 def is_secure(element) -> bool:
-    """Whether an element is a password field."""
-    return SECURE_FIELD in (element.get("role"), element.get("subrole"))
+    """Whether an element is a password field.
+
+    AppKit says so in the role or subrole. Qt does not: its password field is a
+    plain AXTextField whose value is a row of bullets, so a value that is
+    nothing but masking characters also counts.
+    """
+    return SECURE_FIELD in (element.get("role"), element.get("subrole")) or bool(element.get("masked"))
 
 
 def _spelled_out(ax_name: str) -> str:
@@ -286,6 +297,8 @@ def _spelled_out(ax_name: str) -> str:
 
 def _kind(element) -> str:
     subrole, role = element.get("subrole"), element.get("role")
+    if element.get("masked"):
+        return _ROLE_NAMES[SECURE_FIELD]
     if subrole in _SUBROLE_NAMES:
         return _SUBROLE_NAMES[subrole]
     if role in _ROLE_NAMES:
@@ -554,8 +567,6 @@ def assemble(
     winner, shortlist = pick(rank_elements(elements, (x, y), sigma_px, box), margin)
     if not complete:
         winner = None
-    if any(is_secure(element) for chain in chains for element in chain):
-        lines = []  # do not put text from around a password field into the record
     if box and box[2] > 0 and box[3] > 0:
         near = nearest_lines(lines, (x - box[0], y - box[1]), size=(box[2], box[3]))
     else:
@@ -797,7 +808,11 @@ class _Lookup:
             # The value is asked for on its own, after the role is known, so a
             # password field is never asked for it at all.
             if item["role"] in _VALUE_ROLES and not is_secure(item):
-                item["value"] = self._value(element)
+                value = self._value(element)
+                if is_masked(value):
+                    item["masked"] = True  # a password field that does not say so in its role
+                else:
+                    item["value"] = value
         self._items[key] = item
         return item
 
@@ -1154,9 +1169,7 @@ def _gather(points, png_bytes, deadline_s: float, ocr_deadline_s: float):
     # What the lookup has found so far, whether or not it is still going.
     found = {"window": live["window"], "centre": list(live["centre"]), "chains": list(live["chains"])}
     if reader is not None:
-        if any(is_secure(element) for chain in found["chains"] for element in chain):
-            skipped["ocr"] = "A password field is in reach of the gaze."
-        elif reader.wait(ocr_deadline_s - (time.monotonic() - start)):
+        if reader.wait(ocr_deadline_s - (time.monotonic() - start)):
             lines = reader.result or []
             timing["ocr"] = _ms(reader.seconds)
         else:

@@ -786,15 +786,24 @@ def test_assemble_takes_url_and_document_from_the_chain_under_the_gaze():
     assert record["document"] == "/Users/me/site/pricing.html"
 
 
-def test_assemble_keeps_text_out_when_a_password_field_is_in_reach():
+def test_text_drawn_beside_a_password_field_is_still_read():
+    # Text recognition reads what is drawn, and a password field draws bullets.
+    # Leaving out all text near one would empty every sign-in page and hide nothing.
     secure = element("AXTextField", [450, 390, 100, 30], "Password", subrole="AXSecureTextField")
-    lines = [{"text": "hunter2", "box": [0.4, 0.5, 0.2, 0.05]}]
+    lines = [{"text": "Sign in to Acme", "box": [0.4, 0.5, 0.2, 0.05]}]
     record = context.assemble(
         GAZE, BOX, None, [], [[element("AXButton", [450, 300, 100, 30], "Sign in")], [secure]], lines, 100
     )
-    assert record["text_lines"] == []
-    assert "hunter2" not in json.dumps(record)
-    assert context.assemble(GAZE, BOX, None, [], [], lines, 100)["text_lines"] == ["hunter2"]
+    assert record["text_lines"] == ["Sign in to Acme"]
+
+
+def test_a_value_that_is_only_masking_characters_marks_a_password_field():
+    assert context.is_masked("\u2022" * 8) and context.is_masked("*****") and context.is_masked("\u25cf\u25cf")
+    assert not context.is_masked("") and not context.is_masked(None) and not context.is_masked("pa**word")
+    qt_style = {"role": "AXTextField", "subrole": None, "title": None, "value": None, "masked": True}
+    assert context.is_secure(qt_style)
+    assert describe(qt_style) == "password field"
+    assert not context.is_secure({"role": "AXTextField", "value": "refund amount 30.00"})
 
 
 def test_assemble_orders_text_by_distance_from_the_gaze_in_the_box():
@@ -1894,14 +1903,14 @@ def test_no_winner_is_named_from_what_a_stuck_lookup_left_behind(mac):
         hold.set()
 
 
-def test_collect_leaves_text_out_when_the_gaze_is_on_a_password_field(mac):
-    vision = FakeVision([("hunter2", 1.0, (0.4, 0.5, 0.2, 0.05))])
+def test_collect_never_reads_the_value_of_a_password_field(mac):
+    vision = FakeVision([("Password", 1.0, (0.4, 0.5, 0.2, 0.05))])
     app, ax = helper_mac(mac, vision)
     record = context.collect(ON_SECRET, [210, 316, 400, 400], b"\x89PNG", error_px=8)
     assert record["element"]["label"] == "password field"
     assert record["element"]["value"] is None
-    assert record["text_lines"] == []
-    assert record["skipped"] == {"ocr": "A password field is in reach of the gaze."}
+    assert record["text_lines"] == ["Password"]  # what is drawn is read as anywhere else
+    assert record["skipped"] == {}
     assert "hunter2" not in json.dumps(record)
     assert ax.count("AXValue", app.secret) == 0
 

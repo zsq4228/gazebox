@@ -5,6 +5,7 @@ test that reaches the real system fails there, and nothing here would have
 said so beforehand.
 """
 
+import re
 import os
 import subprocess
 import sys
@@ -50,5 +51,6 @@ def test_a_test_that_reaches_the_real_system_is_caught(tmp_path):
     done = run_pytest("-rE", str(careless))
     assert done.returncode != 0, done.stdout
     assert "IOKit.IOHIDCheckAccess" in done.stdout and "Quartz.CGWarpMouseCursorPosition" in done.stdout, done.stdout
-    blamed = [line.rsplit("::", 1)[1] for line in done.stdout.splitlines() if line.startswith("ERROR ")]
+    # pytest's summary lines read "ERROR path::test_name" with or without " - reason" after them.
+    blamed = re.findall(r"^ERROR \S*::(\w+)", done.stdout, re.M)
     assert blamed == ["test_asks_the_real_iokit", "test_moves_the_real_pointer"], done.stdout
