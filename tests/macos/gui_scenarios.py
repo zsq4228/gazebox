@@ -393,7 +393,7 @@ def gaze_context(out_dir: Path) -> dict:
             return x + w / 2, y + h / 2
 
         def box(point):
-            return box_around(point, BOX_PX, screen.width(), screen.height())
+            return box_around(point, (BOX_PX, BOX_PX), screen.width(), screen.height())
 
         gaze = gaze_point(widgets)
         out["gaze"], out["box"], out["room"] = list(gaze), box(gaze).as_list(), room_around_gaze(widgets)
