@@ -62,9 +62,12 @@ def save_context_image(frame, rect, scale: float) -> dict:
       context_rect   [x, y, w, h] of the box in that image's pixels
       context_scale  that image's pixels per logical pixel
 
-    Call it just before `save_selection`, on the same thread, and pass the
-    fields in with the rest of the metadata: pruning removes a context image
-    that no saved selection points at.
+    Where the app calls it: in `GazeboxApp._capture` (app.py), with the frame
+    that `grab_primary()` has just returned and the scale worked out from it.
+    The fields go into the metadata of the `save_selection` call that follows.
+    No other `save_selection` may run between the two: its pruning removes a
+    context image that no saved selection points at. In `_capture` none can,
+    because every selection is saved on the Qt thread.
 
     Returns {} when the image cannot be written. A full disk then costs the
     context, not the selection.
@@ -92,6 +95,10 @@ def reuse_context(record: dict | None, rect) -> dict:
     A target picked inside a region has no screenshot of its own. It points at
     the region's context image and carries its own box. Returns {} when
     `record` has no context image.
+
+    Where the app calls it: in `GazeboxApp._commit` (app.py), when a target is
+    saved for the first time, with the region's record (`self.region_record`)
+    and the target's rect. The fields go into the target's metadata.
     """
     if not record:
         return {}

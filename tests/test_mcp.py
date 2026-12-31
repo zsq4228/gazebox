@@ -12,8 +12,8 @@ import cv2
 import numpy as np
 import pytest
 
-from gazebox import context_image, mcp_server, selection
-from gazebox.capture import encode_png
+from gazebox import config, context_image, mcp_server, selection
+from gazebox.capture import crop, encode_png
 from gazebox.mcp_server import INSTRUCTIONS, build_server, describe, png_size, summarize
 from gazebox.selection import Rect, make_latest, save_selection
 
@@ -98,6 +98,15 @@ def test_the_main_tool_says_when_to_call_it_and_when_not():
         assert phrase in tool.description, phrase
     assert set(tool.input_schema["properties"]) == {"max_age_seconds", "selection_id", "include_image"}
     assert tool.input_schema["properties"]["max_age_seconds"]["default"] == 300
+
+
+def test_the_main_tool_says_which_fields_name_the_target_and_which_list_what_else_was_there():
+    """A shortlist of several is what gazebox writes even when it named the target."""
+    (tool,) = [t for t in asyncio.run(build_server().list_tools()) if t.name == "get_gaze_selection"]
+    said = " ".join(tool.description.split())
+    assert "`element` or `label` names the thing gazebox took them to mean" in said
+    assert "`candidates` is its shortlist, likeliest first, with that element in it" in said
+    assert "`other_candidates` lists targets it offered that were not taken" in said
 
 
 def test_starting_the_server_loads_none_of_the_heavy_modules(gazebox_home):
@@ -207,18 +216,49 @@ def test_what_gazebox_recorded_about_the_selection_is_passed_through():
 
 
 def test_fields_nobody_recorded_are_left_out():
-    recorded = ["app", "window_title", "url", "document", "element", "element_path", "text", "candidates"]
-    save(label=None, **{**dict.fromkeys(recorded), "window_title": "", "candidates": [], "text": []})
+    recorded = [
+        "app", "window_title", "url", "document", "element", "element_path", "text", "candidates", "other_candidates",
+    ]  # fmt: skip
+    empty = {"window_title": "", "candidates": [], "other_candidates": [], "text": []}
+    save(label=None, **{**dict.fromkeys(recorded), **empty})
     info = info_of(call(build_server()))
     assert not {"label", *recorded} & set(info)
     assert "expected_coverage" not in info and "calibration_error_px" not in info
 
 
-def test_fields_saved_under_their_other_names_are_found():
-    save(kind="target", label="Run button", other_candidates=["Stop button"], text_lines=["Run", "Stop"])
+def test_text_saved_as_lines_is_sent_as_text():
+    save(text_lines=["Run", "Stop"])
     info = info_of(call(build_server()))
-    assert info["candidates"] == ["Stop button"] and info["text"] == ["Run", "Stop"]
-    assert "other_candidates" not in info and "text_lines" not in info
+    assert info["text"] == ["Run", "Stop"] and "text_lines" not in info
+
+
+def test_the_element_gazebox_named_comes_with_the_shortlist_it_led():
+    """What gazebox writes when it reads the screen: the winner is `element`, and it is first in `candidates`."""
+    save_button = {"label": "Save (button)", "role": "AXButton", "title": "Save", "score": 0.91}
+    cancel_button = {"label": "Cancel (button)", "role": "AXButton", "title": "Cancel", "score": 0.22}
+    save(element=save_button, element_path=["Editor", "Save (button)"], candidates=[save_button, cancel_button])
+    info = info_of(call(build_server()))
+    assert info["element"] == save_button and info["candidates"] == [save_button, cancel_button]
+    assert "other_candidates" not in info
+
+
+def test_the_targets_a_snap_did_not_take_keep_their_own_name():
+    """`candidates` has the named element in it and `other_candidates` leaves the taken target out.
+
+    Sent under one name, an agent could not tell which of the two it was reading.
+    """
+    save(kind="target", label="Run button", other_candidates=["Stop button"])
+    info = info_of(call(build_server()))
+    assert info["label"] == "Run button" and info["other_candidates"] == ["Stop button"]
+    assert "candidates" not in info
+
+
+def test_a_record_with_both_lists_sends_both():
+    run, stop = {"label": "Run (button)"}, {"label": "Stop (button)"}
+    save(kind="target", label="Run button", other_candidates=["Stop button"], element=run, candidates=[run, stop])
+    info = info_of(call(build_server()))
+    assert info["element"] == run and info["candidates"] == [run, stop]
+    assert info["other_candidates"] == ["Stop button"]
 
 
 def test_paths_on_disk_stay_out_of_the_text_block():
@@ -420,6 +460,42 @@ def test_context_does_not_count_as_handing_over_the_selection():
     save_with_context()
     call(server, "get_gaze_context")
     assert info_of(call(server))["returned_before"] is False
+
+
+def test_the_two_calls_the_app_makes_give_a_region_and_its_target_the_same_screen():
+    """What `GazeboxApp._capture` and `_commit` are to do: one stored screen, and a box in it for each selection."""
+    frame = np.full((1800, 2880, 3), 200, dtype=np.uint8)  # what grab_primary returns for a 1440 x 900 screen
+    scale = frame.shape[1] / 1440
+    region = Rect(400, 300, 300, 200)
+    # _capture: the screen is kept with the region it was grabbed for.
+    region_record = save_selection(
+        encode_png(crop(frame, region, scale)),
+        {"kind": "region", "rect": region.as_list(), **context_image.save_context_image(frame, region, scale)},
+    )
+    # _commit: a target picked inside that region points at the same picture and carries its own box.
+    target = Rect(450, 350, 80, 40)
+    target_record = save_selection(
+        encode_png(crop(frame, target, scale)),
+        {
+            "kind": "target",
+            "rect": target.as_list(),
+            "label": "Save button",
+            "region_rect": region.as_list(),
+            "region_image": region_record["image"],
+            **context_image.reuse_context(region_record, target),
+        },
+    )
+    server = build_server()
+    of_target = info_of(call(server, "get_gaze_context"))
+    of_region = info_of(call(server, "get_gaze_context", selection_id=region_record["id"]))
+    assert of_target["id"] == target_record["id"] and of_region["id"] == region_record["id"]
+    assert "whole screen" in of_target["shows"] and of_target["shows"] == of_region["shows"]
+    assert of_target["image_wh"] == of_region["image_wh"] == [1568, 980]
+    assert of_region["box_xywh"] == region_record["context_rect"]
+    assert of_target["box_xywh"] == target_record["context_rect"]
+    (x, y, w, h), (tx, ty, tw, th) = of_region["box_xywh"], of_target["box_xywh"]
+    assert x < tx and y < ty and tx + tw < x + w and ty + th < y + h  # the target's box lies inside the region's
+    assert len(list(config.selections_dir().glob("*" + context_image.SUFFIX))) == 1
 
 
 def test_a_snap_target_returns_its_crop_alone_and_its_wider_region_through_the_context_tool():

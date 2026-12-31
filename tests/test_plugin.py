@@ -167,6 +167,22 @@ def test_selection_skill_states_its_trigger_and_keeps_the_procedure_short():
         assert step in flat, step
 
 
+def test_selection_skill_asks_only_when_neither_gazebox_nor_the_user_settles_the_target():
+    """gazebox's shortlist has several entries even when it named the target, so its length is no reason to ask."""
+    _, body = skill(SELECTION_SKILL)
+    flat = " ".join(body.split())
+    assert "`candidates` lists more than one" not in flat
+    for rule in (
+        "`element` or `label` is present: gazebox named the target. Use it",
+        "`candidates` is gazebox's shortlist, likeliest first, with the `element` in it",
+        "`other_candidates` are targets it offered that were not taken",
+        "not a reason to ask",
+        "Neither `element` nor `label`",
+        "When two things still fit and their words do not settle it, ask which",
+    ):
+        assert rule in flat, rule
+
+
 def test_setup_skill_covers_the_way_from_nothing_to_a_working_gazebox():
     front, body = skill(SETUP_SKILL)
     commands = ("pip install", "`gazebox doctor`", "`gazebox calibrate`", "`gazebox run`", "`gazebox skydive`")
@@ -206,7 +222,7 @@ def test_selection_skill_names_only_fields_the_server_sends():
     sent = set(describe(record)) | {"selection_id"}  # the last is the argument that takes an id
     _, body = skill(SELECTION_SKILL)
     named = set(re.findall(r"`([a-z]+(?:_[a-z]+)*)`", body)) - set(TOOLS) - {"gazebox"}
-    assert {"returned_before", "age_seconds", "text", "candidates"} <= named
+    assert {"returned_before", "age_seconds", "text", "element", "label", "candidates", "other_candidates"} <= named
     assert named <= sent, named - sent
 
 

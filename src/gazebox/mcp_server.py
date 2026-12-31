@@ -63,10 +63,17 @@ MAX_LIST = 50
 LIST_TEXT_CHARS = 80
 
 # Fields that gazebox may have recorded with a selection and that go to the
-# agent as they are. Add a key here when the record gains one. A field is also
-# read under the older or longer name some records use for it.
-PASS_THROUGH = ("app", "window_title", "url", "document", "element", "element_path", "text", "candidates")
-ALSO_SAVED_AS = {"text": "text_lines", "candidates": "other_candidates"}
+# agent as they are. Add a key here when the record gains one.
+#
+# `candidates` and `other_candidates` are two lists and keep their two names.
+# The first is the shortlist of what is around the gaze, likeliest first, and
+# the `element` gazebox named is in it. The second is what a snap offered
+# beside the target that was taken, which is `label`, and leaves that one out.
+PASS_THROUGH = (
+    "app", "window_title", "url", "document", "element", "element_path", "text", "candidates", "other_candidates"
+)
+# A field that some records hold under another name, with the same meaning.
+ALSO_SAVED_AS = {"text": "text_lines"}
 
 NOTE = (
     "Approximate: the box comes from webcam eye tracking, so the thing the user means is inside it or "
@@ -101,7 +108,10 @@ GET_DESCRIPTION = (
     '"here", "这个") or asks about what they are looking at. It returns the screen region they last '
     "selected with gazebox, by looking at it while holding a key: first what is known about it as text "
     "(app, window, URL or file, the element and the visible text, when gazebox recorded them), then a "
-    "screenshot crop. Call it before asking the user to describe or paste the thing. "
+    "screenshot crop. In that text, `element` or `label` names the thing gazebox took them to mean, when it "
+    "could tell; `candidates` is its shortlist, likeliest first, with that element in it; `other_candidates` "
+    "lists targets it offered that were not taken. "
+    "Call it before asking the user to describe or paste the thing. "
     "Do not use it when you want a general screenshot of the screen, or when the user already named the "
     "file, symbol or URL they mean."
 )

@@ -24,9 +24,18 @@ they mean is inside the box or right next to it.
 3. Read the text fields before the image. `app`, `window_title`, `url`,
    `document`, `element`, `label` and `text` often name the thing outright.
    Fields gazebox could not record are left out. Use the crop for the rest.
-4. Work out what the user means from their words and the selection together.
-   The box is larger than the target. When two things in it fit what they
-   said, or `candidates` lists more than one, ask which. Do not guess.
+4. Work out which thing in the box the user means, from their words and the
+   selection together. The box is larger than the target.
+   - `element` or `label` is present: gazebox named the target. Use it,
+     unless their words plainly fit something else in the box.
+   - `candidates` is gazebox's shortlist, likeliest first, with the `element`
+     in it. `other_candidates` are targets it offered that were not taken.
+     Several entries in either is normal and not a reason to ask.
+   - Neither `element` nor `label`: take the candidate, or the thing in the
+     crop, that their words fit.
+
+   When two things still fit and their words do not settle it, ask which. Do
+   not guess.
 5. Before editing anything, find it in the workspace: search for a distinctive
    string from `text`, or one you read in the crop, to get the file and line.
    Never edit from the picture alone.
