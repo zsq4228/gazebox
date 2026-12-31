@@ -6,6 +6,10 @@
 #   1. $GAZEBOX_BIN, if you set it
 #   2. the Python that gazebox last ran under (gazebox writes it to ~/.gazebox/python)
 #   3. `gazebox` on PATH, then the usual install locations
+#
+# Codex starts a server with HOME, PATH and little else from its own
+# environment. GAZEBOX_BIN and GAZEBOX_HOME get here because .mcp.json lists
+# them under env_vars.
 set -u
 
 home="${GAZEBOX_HOME:-$HOME/.gazebox}"

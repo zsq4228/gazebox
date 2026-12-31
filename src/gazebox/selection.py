@@ -13,7 +13,9 @@ from typing import Iterable
 import numpy as np
 
 from gazebox import config
+from gazebox.context_image import drop_unused_context_images
 from gazebox.filters import StickyBox
+from gazebox.store import latest_selection  # noqa: F401  (reading lives in store.py; the name stays importable here)
 
 KEEP_SELECTIONS = 50
 # A median over fewer samples than this is too easily one stray frame.
@@ -376,16 +378,4 @@ def _prune(folder: Path) -> None:
     for old in records[:-KEEP_SELECTIONS]:
         old.unlink(missing_ok=True)
         old.with_suffix(".png").unlink(missing_ok=True)
-
-
-def latest_selection() -> dict | None:
-    path = config.latest_path()
-    if not path.exists():
-        return None
-    try:
-        record = json.loads(path.read_text())
-    except json.JSONDecodeError:
-        return None
-    if not Path(record.get("image", "")).exists():
-        return None
-    return record
+    drop_unused_context_images(folder)
