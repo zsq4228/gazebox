@@ -25,6 +25,9 @@ dependencies = [
     "PySide6>=6.6",
     "mss>=10.2",
     "pynput>=1.8",
+    # Reads the camera permission without opening the camera (permissions.py).
+    # Quartz, AppKit and ApplicationServices already come with pynput on macOS.
+    "pyobjc-framework-AVFoundation; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]
