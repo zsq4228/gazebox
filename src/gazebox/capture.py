@@ -40,6 +40,16 @@ def encode_png(rgb: np.ndarray) -> bytes:
     return buf.tobytes()
 
 
+def encode_jpeg(rgb: np.ndarray, quality: int = 80) -> bytes:
+    """JPEG bytes: a fraction of a PNG's size, for images kept to be looked at and not to be exact."""
+    import cv2
+
+    ok, buf = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        raise RuntimeError("JPEG encoding failed")
+    return buf.tobytes()
+
+
 def resize_to_fit(rgb: np.ndarray, max_edge: int) -> tuple[np.ndarray, float]:
     """Downscale so the long edge is at most max_edge. Returns (image, factor <= 1)."""
     h, w = rgb.shape[:2]

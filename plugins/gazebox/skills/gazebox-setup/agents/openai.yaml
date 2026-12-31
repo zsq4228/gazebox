@@ -1,0 +1,4 @@
+interface:
+  display_name: "Set up gazebox"
+  short_description: "Install, permit, calibrate and test gazebox on this Mac"
+  default_prompt: "Use $gazebox-setup to get gazebox installed, calibrated and running on this Mac."

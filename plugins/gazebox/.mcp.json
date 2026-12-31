@@ -3,7 +3,8 @@
     "gazebox": {
       "command": "./scripts/launch-gazebox-mcp",
       "args": [],
-      "cwd": "."
+      "cwd": ".",
+      "env_vars": ["GAZEBOX_BIN", "GAZEBOX_HOME"]
     }
   }
 }

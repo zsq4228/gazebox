@@ -1,0 +1,4 @@
+interface:
+  display_name: "What I'm looking at"
+  short_description: "Fetch the screen region you selected by looking at it"
+  default_prompt: "Use $gazebox-find-what-this-refers-to to see what I just selected with my eyes, then explain it."
