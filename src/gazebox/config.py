@@ -1,15 +1,26 @@
-"""Paths and runtime settings."""
+"""Paths, runtime settings and the config file."""
 
 from __future__ import annotations
 
+import difflib
+import json
+import math
 import os
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 FACE_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
     "face_landmarker/float16/1/face_landmarker.task"
 )
+# The file at that URL. The "/1/" in the URL is its version, and it has not
+# changed since May 2023, so a download of any other size or content is a
+# broken one.
+FACE_MODEL_BYTES = 3_758_596
+FACE_MODEL_SHA256 = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
+# Set this to a face_landmarker.task that is already on disk and nothing is downloaded.
+FACE_MODEL_ENV = "GAZEBOX_FACE_MODEL"
 
 
 # The marker left on a selection. Skydive's custom instructions (skydive.py)
@@ -41,6 +52,18 @@ def face_model_path() -> Path:
     return home() / "models" / "face_landmarker.task"
 
 
+def config_path() -> Path:
+    return home() / "config.toml"
+
+
+def traces_dir() -> Path:
+    return home() / "traces"
+
+
+def recordings_dir() -> Path:
+    return home() / "recordings"
+
+
 def python_path_file() -> Path:
     """Where gazebox records which Python it runs under (see record_python)."""
     return home() / "python"
@@ -66,7 +89,9 @@ def record_python() -> None:
 @dataclass
 class Settings:
     camera_index: int = 0
-    # pynput key name (alt_r = right Option on a Mac keyboard) or a single character.
+    # The key to hold: a pynput key name (alt_r is right Option on a Mac
+    # keyboard), a plainer name such as right_option, or a single character.
+    # hotkey.resolve_key lists them.
     hotkey: str = "alt_r"
     # A press shorter than this is a tap, not a selection.
     min_hold_s: float = 0.18
@@ -154,3 +179,281 @@ class Settings:
     pin_s: float = 0.0
     # Skydive preset: pin the marker and print Skydive hints.
     skydive: bool = False
+    # Write a small file about every selection to traces_dir(): gaze points,
+    # key timing and the box, no pixels (see trace.py).
+    trace: bool = False
+
+
+# ---- the config file --------------------------------------------------------------
+#
+# config.toml holds the settings a user wants on every run, so that `gazebox`
+# alone starts the way they set it up. The order is: the defaults above, then
+# the file, then flags on the command line (cli.py builds its flag defaults
+# from what is loaded here).
+
+MODES = ("plain", "skydive")
+EFFORTS = ("low", "medium", "high")
+RECENTER_MODES = ("start", "off")
+BOX_FOLLOW_MODES = ("steady", "drag")
+
+
+class ConfigError(ValueError):
+    """The config file cannot be used. The message names the file and every key that is wrong."""
+
+
+def default_pin_s(skydive: bool) -> float:
+    """How long the marker stays when nobody said: Skydive needs one to see, plain use has none."""
+    return SKYDIVE_PIN_S if skydive else 0.0
+
+
+def _is_number(value) -> bool:
+    # TOML's true and false arrive as bool, which Python counts as an int, and
+    # TOML also has inf and nan.
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _flag(value):
+    if isinstance(value, bool):
+        return value
+    raise ValueError("true or false")
+
+
+def _text(what: str) -> Callable:
+    def check(value):
+        if isinstance(value, str) and value.strip():
+            return value
+        raise ValueError(what)
+
+    return check
+
+
+def _choice(choices: tuple[str, ...]) -> Callable:
+    def check(value):
+        if isinstance(value, str) and value in choices:
+            return value
+        raise ValueError(" or ".join(f'"{c}"' for c in choices))
+
+    return check
+
+
+def _camera(value):
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    raise ValueError("a camera number (0 is the first camera)")
+
+
+def _seconds(value):
+    if _is_number(value) and value >= 0:
+        return float(value)
+    raise ValueError("a number of seconds, 0 or more")
+
+
+def _share(value):
+    if _is_number(value) and 0.0 < value < 1.0:
+        return float(value)
+    raise ValueError("a share between 0 and 1, such as 0.95")
+
+
+@dataclass(frozen=True)
+class ConfigKey:
+    name: str  # as it is written in config.toml
+    field: str  # the Settings field it sets
+    check: Callable  # returns the value to use, or raises ValueError("what it must be")
+    doc: str  # the comment above it in the template
+    example: object = None  # shown in the template when the built-in value would mislead
+
+
+CONFIG_KEYS = (
+    ConfigKey(
+        "hotkey",
+        "hotkey",
+        _text('the name of a key in quotes, such as "right_option"'),
+        "The key to hold while you look. alt_r is right Option, and right_option\n"
+        "means the same. Others: right_command, right_control, right_shift, f13 to\n"
+        "f19, or one character.",
+    ),
+    ConfigKey("camera", "camera_index", _camera, "Which camera to use, as a number. 0 is the first one."),
+    ConfigKey(
+        "mode",
+        "skydive",
+        _choice(MODES),
+        '"plain", or "skydive" to work with OpenAI Skydive: each selection stays\n'
+        "marked so that Skydive can see it, and gazebox prints Skydive hints when\n"
+        "it starts.",
+    ),
+    ConfigKey(
+        "pin_seconds",
+        "pin_s",
+        _seconds,
+        "How long the marker stays on a selection, in seconds. 0 means no marker.\n"
+        f"Leave this out to get {SKYDIVE_PIN_S:.0f} in skydive mode and no marker in plain mode.",
+        example=SKYDIVE_PIN_S,
+    ),
+    ConfigKey(
+        "snap",
+        "snap",
+        _flag,
+        "Ask Claude to pick the most likely target inside the box. This needs\n"
+        "Claude credentials, for example ANTHROPIC_API_KEY.",
+    ),
+    ConfigKey("model", "model", _text("a model name in quotes"), "The Claude model that snap asks."),
+    ConfigKey("effort", "effort", _choice(EFFORTS), 'How hard that model thinks: "low", "medium" or "high".'),
+    ConfigKey("warp", "warp", _flag, "Move the mouse pointer to each selection."),
+    ConfigKey(
+        "recenter",
+        "recenter",
+        _choice(RECENTER_MODES),
+        '"start" shows a dot when gazebox starts: look at it and tap the key, and\n'
+        'gazebox lines itself up with how you sit today. "off" skips the dot; a\n'
+        "double tap of the key still re-centres.",
+    ),
+    ConfigKey(
+        "box_follow",
+        "box_follow",
+        _choice(BOX_FOLLOW_MODES),
+        '"steady": the box waits for your gaze to settle and then jumps there, and\n'
+        'you get the box you saw. "drag": the box follows at once and trails behind.',
+    ),
+    ConfigKey(
+        "box_coverage",
+        "box_coverage",
+        _share,
+        "How often the box should contain what you look at, between 0 and 1. A\n"
+        "lower figure gives a tighter box that misses more often.",
+    ),
+    ConfigKey(
+        "trace",
+        "trace",
+        _flag,
+        "Write a small file about every selection to the traces folder next to\n"
+        "this file: gaze points, key timing and the box. No pixels and no key\n"
+        "names. It is for working out why a selection missed.",
+    ),
+)
+_KEYS = {key.name: key for key in CONFIG_KEYS}
+
+
+def toml_value(value) -> str:
+    """`value` as it is written in a TOML file."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float) and math.isfinite(value) and value == int(value):
+        return str(int(value))
+    if isinstance(value, (int, float)):
+        return repr(value)
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _tomllib():
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10, where the same parser is the tomli package
+        import tomli as tomllib
+    return tomllib
+
+
+def _unknown_key(name: str, value) -> str:
+    if isinstance(value, dict):
+        return f"[{name}]: gazebox uses no sections; write the keys at the top of the file"
+    close = difflib.get_close_matches(name, _KEYS, n=1)
+    if close:
+        return f'unknown key "{name}" (did you mean "{close[0]}"?)'
+    return f'unknown key "{name}"; the keys are {", ".join(_KEYS)}'
+
+
+def read_config(path: Path | None = None) -> dict:
+    """What the config file sets, as {key: value} with every value checked.
+
+    Empty when there is no file. A file that cannot be read, is not TOML, or
+    has a key gazebox does not know or a value of the wrong kind raises
+    ConfigError with one message that names the file and every such key, so
+    that a typing mistake is not silently ignored.
+    """
+    path = path or config_path()
+    fix = "Correct the file (`gazebox config --edit` opens it) and run gazebox again."
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError) as e:
+        raise ConfigError(f"cannot read {path}: {e}") from None
+    try:
+        toml = _tomllib()
+    except ModuleNotFoundError:
+        # Python 3.10 has no tomllib, and tomli is missing when gazebox's code
+        # was brought up to date without its dependencies.
+        raise ConfigError(
+            f"cannot read {path}: on this Python that needs the tomli package.\n"
+            "Install it where gazebox is installed (pip install tomli) and run gazebox again."
+        ) from None
+    try:
+        raw = toml.loads(text)
+    except toml.TOMLDecodeError as e:
+        raise ConfigError(f"{path} is not valid TOML: {e}.\n{fix}") from None
+
+    values, problems = {}, []
+    for name, value in raw.items():
+        key = _KEYS.get(name)
+        if key is None:
+            problems.append(_unknown_key(name, value))
+            continue
+        try:
+            values[name] = key.check(value)
+        except ValueError as e:
+            problems.append(f"{name} must be {e}, not {toml_value(value)}")
+    if len(problems) == 1:
+        raise ConfigError(f"{path}: {problems[0]}.\n{fix}")
+    if problems:
+        listed = "\n".join(f"  {p}" for p in problems)
+        raise ConfigError(f"{path} has {len(problems)} mistakes:\n{listed}\n{fix}")
+    return values
+
+
+def settings_from(values: dict) -> Settings:
+    """The built-in defaults with `values` (what read_config returned) on top."""
+    changes = {}
+    for name, value in values.items():
+        if name == "mode":
+            changes["skydive"] = value == "skydive"
+        else:
+            changes[_KEYS[name].field] = value
+    settings = replace(Settings(), **changes)
+    if "pin_seconds" not in values:
+        settings.pin_s = default_pin_s(settings.skydive)
+    return settings
+
+
+def load_settings(path: Path | None = None) -> Settings:
+    """The settings to run with before any command-line flag: the defaults, then the config file."""
+    return settings_from(read_config(path))
+
+
+def effective(values: dict) -> list[tuple[str, object, str]]:
+    """Every config key as (name, value in effect, where it came from), for `gazebox config`."""
+    settings = settings_from(values)
+    rows = []
+    for key in CONFIG_KEYS:
+        value = ("skydive" if settings.skydive else "plain") if key.name == "mode" else getattr(settings, key.field)
+        source = "file" if key.name in values else "default"
+        if key.name == "pin_seconds" and source == "default" and settings.skydive:
+            source = "default in skydive mode"
+        rows.append((key.name, value, source))
+    return rows
+
+
+def config_template() -> str:
+    """A config file that sets nothing: every key is there as a comment, with what it does."""
+    defaults = {name: value for name, value, _ in effective({})}
+    lines = [
+        "# gazebox settings.",
+        "#",
+        "# Every setting below is commented out, so gazebox uses its built-in value:",
+        "# the one shown, unless the comment above it says otherwise. To change a",
+        '# setting, remove the "# " in front of it and edit the value. A flag on the',
+        "# command line overrides this file for one run. `gazebox config` lists what",
+        "# is in effect.",
+    ]
+    for key in CONFIG_KEYS:
+        shown = defaults[key.name] if key.example is None else key.example
+        lines += ["", *(f"# {line}" for line in key.doc.split("\n")), f"# {key.name} = {toml_value(shown)}"]
+    return "\n".join(lines) + "\n"

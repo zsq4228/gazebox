@@ -159,14 +159,53 @@ class HoldTapMachine:
         return []
 
 
+# Names a person would write for the keys on the right of a Mac keyboard, and
+# what pynput calls them.
+FRIENDLY_KEYS = {
+    "right_option": "alt_r",
+    "right_alt": "alt_r",
+    "right_command": "cmd_r",
+    "right_cmd": "cmd_r",
+    "right_control": "ctrl_r",
+    "right_ctrl": "ctrl_r",
+    "right_shift": "shift_r",
+}
+
+
+class UnknownKeyError(ValueError):
+    """The hotkey setting names no key."""
+
+
+def pynput_name(name: str) -> str:
+    """The pynput name for a key as a person writes it: "Right-Option" gives alt_r, "F13" gives f13.
+
+    One character is that character's key and is left as it is.
+    """
+    if len(name) == 1:
+        return name
+    plain = name.strip().lower().replace("-", "_").replace(" ", "_")
+    return FRIENDLY_KEYS.get(plain, plain)
+
+
 def resolve_key(name: str):
+    """The pynput key for `name`.
+
+    `name` is right_option, right_command, right_control or right_shift, a
+    pynput Key name (f13 to f19 are free on most keyboards; alt_r is right
+    Option), or one character.
+    """
     from pynput import keyboard
 
-    if hasattr(keyboard.Key, name):
-        return getattr(keyboard.Key, name)
     if len(name) == 1:
         return keyboard.KeyCode.from_char(name)
-    raise ValueError(f"unknown key {name!r}; use a pynput Key name like alt_r, f13, or one character")
+    # Only the keys themselves: getattr would also find the methods of the enum.
+    key = keyboard.Key.__members__.get(pynput_name(name))
+    if key is None:
+        raise UnknownKeyError(
+            f"unknown key {name!r}. Use right_option, right_command, right_control, right_shift, "
+            "f13 to f19, another pynput key name such as alt_r, or one character"
+        )
+    return key
 
 
 class KeyListener:

@@ -16,13 +16,13 @@ QtWidgets = pytest.importorskip("PySide6.QtWidgets")
 N_DOTS = len(cal.CALIBRATION_POINTS)
 
 
-def run_window(monkeypatch, face_visible):
+def run_window(monkeypatch, face_visible, record=False):
     """`gazebox calibrate` from Space to the key that closes the window.
 
     `face_visible(slot, dot)` says whether the camera sees the face while dot
     number `dot` is up in time slot `slot`. When it does, the eyes are on the
-    dot. Returns the exit code, the message the window ended on, the session
-    and the fake camera.
+    dot. With `record` it is `gazebox calibrate --record`. Returns the exit
+    code, the message the window ended on, the session and the fake camera.
     """
     from PySide6.QtCore import Qt, QTimer
     from PySide6.QtGui import QKeyEvent
@@ -44,11 +44,13 @@ def run_window(monkeypatch, face_visible):
     class Camera:
         """Thirty frames for every second of the test's clock, of the face looking at the dot that is up."""
 
-        def __init__(self, camera_index=0):
+        def __init__(self, camera_index=0, record=False):
             self.error = None
             self.face_visible = True
             self.stopped = False
+            self.record = record
             self._last = None
+            self._raw = []
             cameras.append(self)
 
         def start(self):
@@ -75,6 +77,13 @@ def run_window(monkeypatch, face_visible):
                     x, y = s.points[dot]
                     on_the_dot = synthetic_features(x / s.screen[0] * SCREEN[0], y / s.screen[1] * SCREEN[1], rng, 0.003)
                     out.append((self._last, on_the_dot))
+                    if self.record:
+                        landmarks = np.full((478, 3), self._last, dtype=np.float32)
+                        self._raw.append((self._last, landmarks, np.eye(4, dtype=np.float32), (1280, 720)))
+            return out
+
+        def drain_raw(self):
+            out, self._raw = self._raw, []
             return out
 
     import gazebox.tracker
@@ -109,7 +118,7 @@ def run_window(monkeypatch, face_visible):
     guard.timeout.connect(app.quit)  # a window that never finishes must not hang the suite
     guard.start(30000)
     try:
-        code = cal.run_calibration_window(0)
+        code = cal.run_calibration_window(0, record=True) if record else cal.run_calibration_window(0)
     finally:
         guard.stop()
     assert "Press Space to start" in seen["before"]
@@ -144,3 +153,53 @@ def test_the_window_says_why_when_the_camera_saw_no_face(monkeypatch):
     assert message.startswith("Calibration failed: only 0 of 17 dots got enough face samples.")
     assert "Check lighting" in message and message.endswith("Press any key to close.")
     assert not config.calibration_path().exists()
+
+
+def test_calibrate_record_saves_what_the_camera_measured_and_says_where(monkeypatch, capsys):
+    code, message, session, camera = run_window(monkeypatch, lambda slot, dot: True, record=True)
+    assert code == 0 and camera.record
+    [path] = config.recordings_dir().iterdir()
+    assert path.suffix == ".npz" and len(path.stem) == len("20261231-235959")
+
+    out = capsys.readouterr().out
+    said_first = out.splitlines()[0]
+    assert said_first.startswith("Recording is on:") and str(config.recordings_dir()) in said_first
+    assert "never an image" in said_first
+    # The window and the terminal both say where it went, between the result and the last line.
+    assert f"Recording saved to {path}" in message and "`gazebox eval`" in message
+    assert message.startswith(f"Saved to {config.calibration_path()}")
+    assert message.endswith("The selection box is sized from this error. Press any key to close.")
+    assert message in out
+
+    rec = cal.load_recording(path)
+    assert len(rec.t) > 17 * 1.7 * 30 and rec.screen == session.screen
+    assert rec.landmarks.shape == (len(rec.t), 478, 3) and rec.matrix.shape == (len(rec.t), 4, 4)
+    assert np.allclose(rec.landmarks[:, 0, 0], rec.t)  # each frame has its own measurements
+    for dot in range(N_DOTS):
+        assert np.array_equal(rec.features[(rec.dot == dot) & rec.collect], np.array(session.samples[dot]))
+    # Fitting the recording again gives the calibration that was saved.
+    model = GazeModel.load(config.calibration_path())
+    again, report = cal.refit(rec)
+    assert report.error_px == pytest.approx(model.error_px) and np.allclose(again.weights, model.weights)
+
+
+def test_a_failed_calibration_is_recorded_too_and_an_empty_one_is_not(monkeypatch, capsys):
+    # The face is in view for the first five dots only, repeats included.
+    code, message, session, camera = run_window(monkeypatch, lambda slot, dot: dot < 5, record=True)
+    assert code == 1 and message.startswith("Calibration failed: only 5 of 17 dots")
+    [path] = config.recordings_dir().iterdir()
+    assert f"Recording saved to {path}" in message and message.endswith("Press any key to close.")
+    assert f"Recording saved to {path}" in capsys.readouterr().out
+    assert set(cal.load_recording(path).dot) == set(range(5))
+    path.unlink()
+
+    code, message, session, camera = run_window(monkeypatch, lambda slot, dot: False, record=True)
+    assert code == 1 and "Nothing was recorded: the camera saw no face while the dots were up." in message
+    assert list(config.recordings_dir().iterdir()) == []
+
+
+def test_nothing_is_recorded_unless_asked_for(monkeypatch, capsys):
+    code, message, session, camera = run_window(monkeypatch, lambda slot, dot: True)
+    assert code == 0 and not camera.record
+    assert not config.recordings_dir().exists()
+    assert "Recording" not in message and "Recording" not in capsys.readouterr().out

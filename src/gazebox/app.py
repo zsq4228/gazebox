@@ -10,7 +10,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 
-from gazebox import config
+from gazebox import config, trace
 from gazebox.calibration import RecenterSession, recenter_look
 from gazebox.capture import crop, encode_png, grab_primary
 from gazebox.features import FEATURE_NAMES, HEAD_FEATURES
@@ -19,17 +19,7 @@ from gazebox.hotkey import Action, HoldTapMachine, KeyListener
 from gazebox.model import GazeModel
 from gazebox.pointer import warp_cursor
 from gazebox.posture import PostureMonitor
-from gazebox.selection import (
-    LiveBox,
-    Rect,
-    box_around,
-    box_dims,
-    dead_zone_px,
-    expected_coverage,
-    make_latest,
-    save_selection,
-    widen,
-)
+from gazebox.selection import HoldEstimator, Rect, make_latest, save_selection
 
 FLASH_S = 0.9
 # A message that asks the user to do something stays up long enough to be read.
@@ -39,7 +29,7 @@ CAPTURE_DELAY_MS = 120  # let the overlay disappear before the screenshot
 # Sooner, and the hint would blink at the start of every hold.
 NO_GAZE_HINT_S = 0.5
 REVIEW_TEXT = "tap = next · Esc = whole region"
-RECENTER_MODES = ("start", "off")
+RECENTER_MODES = config.RECENTER_MODES
 # A dot that waits for a tap goes away by itself after this long, so that it
 # is never left sitting on the user's work.
 RECENTER_INVITE_S = 20.0
@@ -113,28 +103,22 @@ class GazeboxApp:
         self.raw_history: deque[tuple[float, float, float]] = deque(maxlen=600)
         self.filter = OneEuroFilter()
         self.smoothed: tuple[float, float] | None = None
-        # The box (width, height) for this calibration: sized per axis from the
-        # error it measured, each side at most box_cap.
-        self.box_cap = max(1, round(settings.box_max_frac * self.screen_h))
-        self.rms = model.axis_rms()
-        if self.rms is None:
-            side = min(settings.box_default, self.box_cap)
-            self.box_wh = (side, side)
-        else:
-            self.box_wh = box_dims(*self.rms, settings.box_coverage, settings.box_min, self.box_cap, self.box_cap)
-        self.coverage = self._coverage(self.box_wh)
-        # The box of the current (or latest) hold. It is settled when the hold
-        # starts and is wider than box_wh while the user sits somewhere else.
-        self.hold_wh = self.box_wh
-        self.hold_coverage = self.coverage
-        self.moved_hint = ""
-        self.live = LiveBox(
-            self._dead_zone(self.box_wh),
-            settings.settle_window_s,
-            settings.settle_skip_s,
-            settings.settle_lead_s,
-            settings.box_follow,
+        # Which box a hold shows and what a release captures. The box for this
+        # calibration, its cap and how often it contains what is looked at are
+        # fixed from here on, so they are kept at hand.
+        self.estimator = HoldEstimator(settings, (self.screen_w, self.screen_h), model.axis_rms(), model.jitter_px)
+        self.box_wh, self.box_cap, self.coverage = (
+            self.estimator.box_wh,
+            self.estimator.box_cap,
+            self.estimator.coverage,
         )
+        self.live = self.estimator.live
+        self.moved_hint = ""
+        # With --trace, what every selection needs to be run again later (see trace.py).
+        self.tracer = (
+            trace.Recorder(settings, (self.screen_w, self.screen_h), model.error_figures()) if settings.trace else None
+        )
+        self._trace_failed = False
         # What the last re-centre measured. It is added to every prediction and
         # lasts until gazebox quits: tomorrow the user sits differently again.
         self.offset = (0.0, 0.0)
@@ -201,6 +185,12 @@ class GazeboxApp:
             )
             + ("The pointer moves to each selection (--warp).\n" if self.settings.warp else "")
             + (
+                f"Tracing is on: every selection writes a small file to {config.traces_dir()} "
+                "(gaze points and key timing, no pixels).\n"
+                if self.settings.trace
+                else ""
+            )
+            + (
                 f"Each selection stays marked for {self.settings.pin_s:.0f} s "
                 f'({config.MARKER_COLOR_NAME} box tagged "{config.MARKER_TAG}"). '
                 "Tap the key or press Esc to clear it.\n"
@@ -234,6 +224,8 @@ class GazeboxApp:
                 self.recentering.feed(t, f)
             x, y = self.model.predict_point(f, self.offset)
             self.raw_history.append((t, float(x), float(y)))
+            if self.tracer is not None:
+                self.tracer.sample(now, t, x, y, f[HEAD_FEATURES])
             if self.settings.show_gaze or self.settings.box_follow == "drag":
                 sx, sy = self.filter(t, (x, y))
                 self.smoothed = (float(sx), float(sy))
@@ -271,9 +263,11 @@ class GazeboxApp:
         self._poll_recenter(now)
 
         if self.machine.selecting:
-            centre = self.live.frame(now, self.raw_history, self.smoothed)
+            centre = self.estimator.frame(now, self.raw_history, self.smoothed)
+            if self.tracer is not None:
+                self.tracer.frame(now, centre)
             if centre is not None:
-                self.state.box = box_around(centre, self.hold_wh, self.screen_w, self.screen_h)
+                self.state.box = self.estimator.rect(centre)
                 self.state.status = self.moved_hint
             elif now - self.machine.press_t >= NO_GAZE_HINT_S:
                 self.state.status = "No gaze yet: is your face in view?"
@@ -306,22 +300,31 @@ class GazeboxApp:
             self.pin_until = 0.0
             # A selection comes first: the dot goes, and the offset stays as it was.
             self.recentering, self.invite_until, self.unconfirmed = None, 0.0, None
-            self._size_box_for_hold()
-            self.live.press(self.machine.press_t, self._dead_zone(self.hold_wh))
+            # Once the user has moved, the hold gets a wider box (see
+            # HoldEstimator.press) and says what to do about it.
+            moved = self.posture.moved
+            self.estimator.press(self.machine.press_t, moved)
+            remedy = MOVED_REMEDY if self.settings.double_tap_s > 0 else ""
+            self.moved_hint = (MOVED_TEXT + remedy) if moved else ""
+            if self.tracer is not None:
+                self.tracer.press(self.machine.press_t, moved, self.posture.shift, self.offset)
             self.state = self._State()
             self._dirty = True
         elif action is Action.SELECT_END:
-            centre = self.live.release(t, self.raw_history)
+            centre = self.estimator.release(t, self.raw_history)
             if centre is None:
+                self._write_trace(t, None, None)
                 self._flash(None, "No gaze data: check camera and lighting")
                 return
-            rect = box_around(centre, self.hold_wh, self.screen_w, self.screen_h)
+            rect = self.estimator.rect(centre)
             self.overlay.clear_now()
             self.state = self._State()
             gen = self.generation
             from PySide6.QtCore import QTimer
 
             QTimer.singleShot(CAPTURE_DELAY_MS, lambda: self._capture(rect, centre, gen))
+            # After the screenshot is on its way, so that writing a file cannot hold it up.
+            self._write_trace(t, centre, rect)
         elif action is Action.NEXT:
             if self.candidates:
                 self._commit((self.active + 1) % len(self.candidates))
@@ -338,6 +341,8 @@ class GazeboxApp:
             self.generation += 1
             self.candidates = []
             self.pin_until = 0.0
+            if self.tracer is not None:
+                self.tracer.cancel()  # a hold that was dropped is not a selection
             self.state = self._State()
             self._dirty = True
         elif action is Action.DISMISS:
@@ -358,49 +363,12 @@ class GazeboxApp:
 
     # ---- box size, posture, re-centre ------------------------------------
 
-    def _dead_zone(self, size: tuple[int, int]) -> float:
-        """The dead zone for a box of `size`.
-
-        A steady box gets a wider one when the calibration found the gaze
-        jittery, so that it does not hop about under a still gaze. A dragged
-        box trails the gaze by its dead zone, so that one stays as it is.
-        """
-        steady = self.settings.box_follow == "steady"
-        return dead_zone_px(
-            min(size),
-            self.settings.sticky_ratio,
-            self.model.jitter_px if steady else None,
-            self.settings.sticky_jitter,
-        )
-
-    def _coverage(self, size: tuple[int, int], grown: float = 1.0) -> float | None:
-        """How often a box of `size` contains what is looked at, when the error is `grown` times the calibrated one."""
-        if self.rms is None:
-            return None
-        return expected_coverage(size[0], size[1], self.rms[0] * grown, self.rms[1] * grown)
-
-    def _size_box_for_hold(self) -> None:
-        """Settle the box for the hold that is starting.
-
-        Once the user has moved, the error is larger than the calibration
-        measured, so the box is widened to keep containing the target, and the
-        hold says what to do about it. The coverage that is reported assumes
-        the error grew as much as the box was meant to: it stays what it was
-        unless the cap kept the box smaller.
-        """
-        if not self.posture.moved:
-            self.hold_wh, self.hold_coverage, self.moved_hint = self.box_wh, self.coverage, ""
-            return
-        grown = max(1.0, self.settings.posture_widen)
-        self.hold_wh = widen(self.box_wh, grown, self.box_cap, self.box_cap)
-        self.hold_coverage = self._coverage(self.hold_wh, grown)
-        self.moved_hint = MOVED_TEXT + (MOVED_REMEDY if self.settings.double_tap_s > 0 else "")
-
     def _box_meta(self) -> dict:
         """What is saved with a selection about the box it was made with."""
+        coverage = self.estimator.hold_coverage
         return {
-            "box_wh": list(self.hold_wh),
-            "expected_coverage": None if self.hold_coverage is None else round(self.hold_coverage, 3),
+            "box_wh": list(self.estimator.hold_wh),
+            "expected_coverage": None if coverage is None else round(coverage, 3),
         }
 
     def _dot_target(self) -> tuple[float, float]:
@@ -484,6 +452,8 @@ class GazeboxApp:
         # The gaze recorded so far carries the offset from before. A hold that
         # starts now must not take its median over both.
         self.raw_history.clear()
+        if self.tracer is not None:
+            self.tracer.clear()
         self.filter.reset()
         self.smoothed = None
         self._flash(None, recentered_text(moved_px))
@@ -615,6 +585,17 @@ class GazeboxApp:
         self._flash(self.region, self._done_text("Region copied"), pin=True)
 
     # ---- helpers ---------------------------------------------------------
+
+    def _write_trace(self, key_up: float, centre: tuple[float, float] | None, rect: Rect | None) -> None:
+        """With --trace, write the trace of the hold that just ended. A trace must never cost a selection."""
+        if self.tracer is None:
+            return
+        try:
+            trace.save(self.tracer.release(key_up, centre, rect, self.estimator.hold_wh))
+        except Exception as e:
+            if not self._trace_failed:  # once is enough; the selections go on
+                print(f"Could not write a trace to {config.traces_dir()}: {e}")
+                self._trace_failed = True
 
     def _point_at(self, rect: Rect | None) -> None:
         """Move the system pointer to the selection (--warp)."""

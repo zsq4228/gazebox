@@ -3,21 +3,27 @@ import pytest
 
 import gaze_sim
 from conftest import SCREEN, synthetic_features
+from gazebox import __version__, config
 from gazebox.calibration import (
     CALIBRATION_POINTS,
     COLLECT_S,
     MIN_FIT_POINTS,
     SETTLE_S,
     CalibrationError,
+    CalibrationRecorder,
     CalibrationReport,
     CalibrationSession,
     RecenterSession,
+    RecordingError,
     clean_samples,
     fit_dots,
     leave_one_dot_out,
+    load_recording,
     px_to_cm_and_deg,
     recenter_look,
     recenter_offset,
+    recording_text,
+    refit,
     report_text,
 )
 from gazebox.features import HEAD_FEATURES
@@ -653,3 +659,167 @@ def test_a_shift_the_head_features_do_not_show_takes_a_second_look(sim_models):
     assert 2 <= len(held_back) <= 20
     seconds = [look_with_the_head_checked(m, gaze_sim.CENTRE, pose, rng, earlier=look.measured) for look in held_back]
     assert np.mean([look.offset is not None for look in seconds]) >= 0.7
+
+
+# ---- recordings (gazebox calibrate --record, gazebox eval) ---------------------------
+
+CAMERA = (1280, 720)
+
+
+def raw_for(t):
+    """What the tracker would queue for the frame taken at `t`: landmarks and a head matrix that can be told apart."""
+    return (t, np.full((478, 3), t, dtype=np.float32), np.eye(4, dtype=np.float32) * t, CAMERA)
+
+
+def record_session(raw=raw_for, face_visible=lambda t: True, seed=0):
+    """A whole session at 30 fps, fed the way the calibration window feeds it, with a recorder listening.
+
+    The camera is already running for a second before the first dot. Returns
+    the session, the recorder and how many frames the camera gave while a dot
+    was up.
+    """
+    rng = np.random.default_rng(seed)
+    s = CalibrationSession(*SCREEN)
+    r = CalibrationRecorder()
+    t, under_a_dot = T0 - 1.0, 0
+    while not s.done:
+        if not s.started and t >= T0:
+            s.start(T0)
+        frames = []
+        if face_visible(t):
+            target = s.current_target() if s.started else None
+            on_the_dot = target is not None and s.phase(t)[0] == "collect"
+            frames = [(t, synthetic_features(*(target if on_the_dot else (0.0, 0.0)), rng, 0.003))]
+            under_a_dot += s.frame_slot(t) is not None
+        r.take(s, frames, [raw(t) for t, _ in frames] if raw else [])
+        for stamp, f in frames:
+            s.feed(stamp, f)
+        t += 1 / 30
+        s.tick(t)
+    return s, r, under_a_dot
+
+
+def test_a_recording_holds_every_frame_under_a_dot_with_its_dot_and_whether_it_counted():
+    s, r, under_a_dot = record_session()
+    rec = r.recording(s, screen_mm=(288.0, 180.0))
+    n = len(rec.t)
+    assert n == under_a_dot == round(N_DOTS * SLOT_S * 30)
+    assert rec.t.min() >= T0 and np.all(np.diff(rec.t) > 0)  # nothing from before the first dot
+    assert rec.features.shape == (n, 8) and rec.target.shape == (n, 2)
+    assert rec.screen == SCREEN and rec.screen_mm == (288.0, 180.0) and rec.image_size == CAMERA
+    assert rec.gazebox == __version__ and list(rec.slots) == list(range(N_DOTS))
+    # A frame is filed under the dot that was up when it was taken ...
+    assert all(tuple(rec.target[i]) == s.points[int((rec.t[i] - T0) // SLOT_S)] for i in range(n))
+    # ... and the ones that count are exactly the ones the calibration was fitted on.
+    for dot in range(N_DOTS):
+        used = rec.features[(rec.dot == dot) & rec.collect]
+        assert np.array_equal(used, np.array(s.samples[dot]))
+    assert 0.4 < np.mean(~rec.collect) < 0.5  # the frames from while the eyes were travelling are there too
+    # What MediaPipe measured is filed with the frame it was measured on.
+    assert rec.landmarks.shape == (n, 478, 3) and rec.landmarks.dtype == np.float32
+    assert rec.matrix.shape == (n, 4, 4) and rec.matrix.dtype == np.float32
+    assert np.allclose(rec.landmarks[:, 0, 0], rec.t) and np.allclose(rec.matrix[:, 3, 3], rec.t)
+    assert len(r._pending) == 0  # nothing piles up while the camera runs before the first dot
+
+
+def test_raw_measurements_are_matched_to_their_frame_even_when_they_arrive_a_turn_early():
+    s = CalibrationSession(*SCREEN)
+    s.start(T0)
+    r = CalibrationRecorder()
+    f = synthetic_features(100.0, 100.0)
+    r.take(s, [], [raw_for(T0 + 0.9)])  # the tracker had queued these, and not yet the features
+    r.take(s, [(T0 + 0.9, f)], [])
+    # Measurements whose frame never comes (it gave no features) are not kept.
+    r.take(s, [], [raw_for(T0 + 0.93)])
+    r.take(s, [(T0 + 0.96, f)], [raw_for(T0 + 0.96), raw_for(T0 + 1.0)])
+    assert [row[0] for row in r.rows] == [T0 + 0.9, T0 + 0.96]
+    assert [float(row[4][0][0, 0]) for row in r.rows] == pytest.approx([T0 + 0.9, T0 + 0.96])
+    assert list(r._pending) == [T0 + 1.0]
+    assert [row[3] for row in r.rows] == [True, True] and [row[2] for row in r.rows] == [0, 0]
+
+
+def test_a_recording_goes_through_a_file_and_fits_to_the_same_error(tmp_path):
+    s, r, _ = record_session()
+    model, report = s.finish()
+    made = r.recording(s, screen_mm=(288.0, 180.0))
+    path = made.save(tmp_path / "recordings" / "one.npz")
+    assert [p.name for p in path.parent.iterdir()] == ["one.npz"]
+
+    with np.load(path, allow_pickle=False) as z:  # plain arrays: no pickles, and no image among them
+        assert set(z.files) == {
+            "recording_version", "gazebox", "created", "feature_names", "screen", "screen_mm", "image_size",
+            "points", "slots", "t", "features", "target", "dot", "collect", "landmarks", "matrix",
+        }  # fmt: skip
+        assert z["target"].shape == (len(made.t), 2) and int(z["recording_version"]) == 1
+
+    loaded = load_recording(path)
+    for name in ("points", "slots", "t", "features", "dot", "collect", "landmarks", "matrix", "target"):
+        assert np.array_equal(getattr(loaded, name), getattr(made, name)), name
+    assert (loaded.screen, loaded.screen_mm, loaded.image_size) == (SCREEN, (288.0, 180.0), CAMERA)
+    assert loaded.gazebox == __version__ and loaded.created == made.created
+
+    again_model, again = refit(loaded)
+    assert again == report  # the same frames through the same fit
+    assert np.allclose(again_model.weights, model.weights) and again_model.error_px == model.error_px
+
+    text = recording_text(loaded, again)
+    assert f"{len(made.t)} frames, 17 dots, screen 1440 x 900 px" in text
+    assert f"Face landmarks: in {len(made.t)} of {len(made.t)} frames." in text and "Head pose: in " in text
+    assert f"Fitted again with gazebox {__version__}:" in text
+    assert report_text(report, 288.0 / 1440) in text and "each dot tested with a fit that left it out" in text
+
+
+def test_a_recording_without_what_the_tracker_could_not_give(tmp_path):
+    s, r, _ = record_session(raw=None)
+    rec = load_recording(r.recording(s).save(tmp_path / "bare.npz"))
+    assert rec.landmarks is None and rec.matrix is None and rec.image_size == (0, 0)
+    assert refit(rec)[1] == s.finish()[1]
+    text = recording_text(rec, refit(rec)[1])
+    assert "Face landmarks: none." in text and "Head pose: none." in text
+
+    # MediaPipe gave landmarks on every frame and a head matrix on none but the early ones.
+    def no_matrix_later(t):
+        stamp, landmarks, matrix, size = raw_for(t)
+        return (stamp, landmarks, matrix if t < T0 + 10 else None, size)
+
+    s, r, _ = record_session(raw=no_matrix_later)
+    rec = load_recording(r.recording(s).save(tmp_path / "partial.npz"))
+    early = rec.t < T0 + 10
+    assert not np.isnan(rec.landmarks).any()
+    assert not np.isnan(rec.matrix[early]).any() and np.isnan(rec.matrix[~early]).all()
+    assert f"Head pose: in {early.sum()} of {len(rec.t)} frames." in recording_text(rec, refit(rec)[1])
+
+
+def test_a_recording_of_a_calibration_that_failed_can_still_be_looked_into(tmp_path):
+    visible_for = 5 * SLOT_S  # the face left after five dots
+    s, r, _ = record_session(face_visible=lambda t: t < T0 + visible_for)
+    with pytest.raises(CalibrationError):
+        s.finish()
+    rec = load_recording(r.recording(s).save(tmp_path / "failed.npz"))
+    assert set(rec.dot) == set(range(5)) and len(rec.slots) > N_DOTS  # the dots that got nothing were shown again
+    with pytest.raises(CalibrationError, match="only 5 of 17 dots"):
+        refit(rec)
+
+
+def test_a_file_that_is_not_a_recording_is_refused_by_name(tmp_path):
+    with pytest.raises(RecordingError, match="there is no file .*nowhere.npz"):
+        load_recording(tmp_path / "nowhere.npz")
+    for name, content in (("notes.npz", b"just some text"), ("calibration.json", b"{}")):
+        (tmp_path / name).write_bytes(content)
+        with pytest.raises(RecordingError, match=f"{name} is not a gazebox recording"):
+            load_recording(tmp_path / name)
+    np.save(tmp_path / "array.npy", np.zeros(3))
+    np.savez(tmp_path / "other.npz", something=np.zeros(3))
+    for name in ("array.npy", "other.npz"):
+        with pytest.raises(RecordingError, match=f"{name} is not a gazebox recording"):
+            load_recording(tmp_path / name)
+
+    s, r, _ = record_session()
+    path = r.recording(s).save(tmp_path / "newer.npz")
+    with np.load(path) as z:
+        arrays = dict(z)
+    arrays["recording_version"] = np.array(2)
+    np.savez(path, **arrays)
+    with pytest.raises(RecordingError, match="newer.npz is a recording of format 2"):
+        load_recording(path)
+    assert config.recordings_dir().name == "recordings"

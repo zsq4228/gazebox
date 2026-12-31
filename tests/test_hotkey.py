@@ -1,5 +1,8 @@
 import queue
 
+import pytest
+
+from conftest import pynput_mac_key_names
 from gazebox import hotkey
 from gazebox.hotkey import Action, HoldTapMachine, KeyListener, State
 
@@ -344,3 +347,47 @@ def test_escape_or_a_chord_between_two_taps_breaks_the_pair():
     assert m.other_key(20.13) == []  # Option+E typed quickly: not a tap at all
     assert m.key_up(20.17) == []
     assert tap_at(m, 20.3) == [Action.DISMISS]
+
+
+# ---- key names --------------------------------------------------------------------
+
+
+def test_the_keys_on_the_right_of_a_mac_keyboard_go_by_their_plain_names(fake_pynput):
+    Key = fake_pynput.Key
+    assert hotkey.resolve_key("right_option") is Key.alt_r
+    assert hotkey.resolve_key("right_command") is Key.cmd_r
+    assert hotkey.resolve_key("right_control") is Key.ctrl_r
+    assert hotkey.resolve_key("right_shift") is Key.shift_r
+    for n in range(13, 20):
+        assert hotkey.resolve_key(f"f{n}") is Key[f"f{n}"]
+    # pynput's own names work too, and so does one character.
+    assert hotkey.resolve_key("alt_r") is Key.alt_r and hotkey.resolve_key("esc") is Key.esc
+    assert hotkey.resolve_key("a") == ("char", "a") and hotkey.resolve_key("-") == ("char", "-")
+
+
+def test_key_names_are_read_the_way_people_write_them(fake_pynput):
+    Key = fake_pynput.Key
+    for written in ("Right_Option", "right-option", "right option", " right_option ", "RIGHT_ALT"):
+        assert hotkey.resolve_key(written) is Key.alt_r
+    assert hotkey.resolve_key("F13") is Key.f13 and hotkey.resolve_key("right_cmd") is Key.cmd_r
+    assert hotkey.resolve_key("Right-Ctrl") is Key.ctrl_r
+    assert hotkey.pynput_name("Right-Option") == "alt_r" and hotkey.pynput_name("A") == "A"
+
+
+def test_every_plain_name_stands_for_a_key_pynput_has_on_a_mac():
+    names = pynput_mac_key_names()
+    assert {"alt_r", "cmd_r", "ctrl_r", "shift_r", "f13", "f19"} <= set(names)
+    assert set(hotkey.FRIENDLY_KEYS.values()) <= set(names)
+
+
+@pytest.mark.parametrize("name", ["right_optoin", "hyper", "", "mro", "name", "__class__"])
+def test_an_unknown_key_name_is_refused_with_the_names_that_work(fake_pynput, name):
+    with pytest.raises(hotkey.UnknownKeyError) as e:
+        hotkey.resolve_key(name)
+    assert isinstance(e.value, ValueError)  # which is what a caller of resolve_key catches
+    assert repr(name) in str(e.value) and "right_option" in str(e.value) and "f13 to f19" in str(e.value)
+
+
+def test_the_listener_takes_a_plain_key_name(fake_pynput):
+    k = KeyListener("right_option", queue.SimpleQueue())
+    assert k._target is fake_pynput.Key.alt_r

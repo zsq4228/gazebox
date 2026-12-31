@@ -1,4 +1,10 @@
+import enum
 import os
+import re
+import sys
+import types
+from importlib.util import find_spec
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -9,7 +15,34 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 @pytest.fixture(autouse=True)
 def gazebox_home(tmp_path, monkeypatch):
     monkeypatch.setenv("GAZEBOX_HOME", str(tmp_path / "gazebox-home"))
+    monkeypatch.delenv("GAZEBOX_FACE_MODEL", raising=False)
     return tmp_path / "gazebox-home"
+
+
+def pynput_mac_key_names() -> list[str]:
+    """The key names pynput has on macOS, read from its source: the module itself only imports on a Mac."""
+    source = Path(find_spec("pynput").origin).parent / "keyboard" / "_darwin.py"
+    body = source.read_text().split("class Key(enum.Enum):")[1].split("\nclass ")[0]
+    return re.findall(r"^    (\w+) = KeyCode\.", body, flags=re.MULTILINE)
+
+
+@pytest.fixture
+def fake_pynput(monkeypatch):
+    """A pynput.keyboard with the keys of the macOS one, for a machine with no keyboard to listen to."""
+    Key = enum.Enum("Key", {name: f"<{name}>" for name in pynput_mac_key_names()})
+
+    class KeyCode:
+        @staticmethod
+        def from_char(char):
+            return ("char", char)
+
+    keyboard = types.ModuleType("pynput.keyboard")
+    keyboard.Key, keyboard.KeyCode = Key, KeyCode
+    package = types.ModuleType("pynput")
+    package.keyboard = keyboard
+    monkeypatch.setitem(sys.modules, "pynput", package)
+    monkeypatch.setitem(sys.modules, "pynput.keyboard", keyboard)
+    return keyboard
 
 
 SCREEN = (1440, 900)

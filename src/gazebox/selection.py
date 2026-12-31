@@ -243,6 +243,105 @@ def box_around(center: tuple[float, float], size: tuple[int, int], screen_w: int
     return Rect(x, y, w, h)
 
 
+class HoldEstimator:
+    """Which rectangle a hold of the key shows and which one a release captures.
+
+    Everything that decides it is here: how large the box is for this
+    calibration, how wide its dead zone is, how the box moves while the key is
+    down, and what a release takes. It is pure. The settings, the error the
+    calibration measured and the screen size go in once; after that, times and
+    gaze samples go in and centres and rectangles come out.
+
+    The app drives one of these from its loop, and `trace.replay` drives one
+    from a recorded hold, so a replay shows what this very code captures.
+    """
+
+    def __init__(
+        self,
+        settings: config.Settings,
+        screen: tuple[int, int],
+        rms: tuple[float, float] | None,
+        jitter_px: float | None = None,
+    ):
+        """`rms` is the calibration's error on each axis (GazeModel.axis_rms), `jitter_px` its frame-to-frame jitter."""
+        self.settings = settings
+        self.screen = (int(screen[0]), int(screen[1]))
+        self.rms = rms
+        self.jitter_px = jitter_px
+        # The box (width, height) for this calibration: sized per axis from the
+        # error it measured, each side at most box_cap.
+        self.box_cap = max(1, round(settings.box_max_frac * self.screen[1]))
+        if rms is None:
+            side = min(settings.box_default, self.box_cap)
+            self.box_wh = (side, side)
+        else:
+            self.box_wh = box_dims(*rms, settings.box_coverage, settings.box_min, self.box_cap, self.box_cap)
+        self.coverage = self.coverage_of(self.box_wh)
+        # The box of the current (or latest) hold. It is settled when the hold
+        # starts and is wider than box_wh while the user sits somewhere else.
+        self.hold_wh = self.box_wh
+        self.hold_coverage = self.coverage
+        self.live = LiveBox(
+            self.dead_zone(self.box_wh),
+            settings.settle_window_s,
+            settings.settle_skip_s,
+            settings.settle_lead_s,
+            settings.box_follow,
+        )
+
+    def dead_zone(self, size: tuple[int, int]) -> float:
+        """The dead zone for a box of `size`.
+
+        A steady box gets a wider one when the calibration found the gaze
+        jittery, so that it does not hop about under a still gaze. A dragged
+        box trails the gaze by its dead zone, so that one stays as it is.
+        """
+        steady = self.settings.box_follow == "steady"
+        return dead_zone_px(
+            min(size), self.settings.sticky_ratio, self.jitter_px if steady else None, self.settings.sticky_jitter
+        )
+
+    def coverage_of(self, size: tuple[int, int], grown: float = 1.0) -> float | None:
+        """How often a box of `size` contains what is looked at, when the error is `grown` times the calibrated one."""
+        if self.rms is None:
+            return None
+        return expected_coverage(size[0], size[1], self.rms[0] * grown, self.rms[1] * grown)
+
+    def press(self, press_t: float, moved: bool = False) -> None:
+        """Start the hold whose key went down at `press_t`, and settle its box.
+
+        `moved` says that the user no longer sits the way they sat during
+        calibration. The error is then larger than the calibration measured,
+        so the box is widened to keep containing the target. The coverage
+        that is reported assumes the error grew as much as the box was meant
+        to: it stays what it was unless the cap kept the box smaller.
+        """
+        if moved:
+            grown = max(1.0, self.settings.posture_widen)
+            self.hold_wh = widen(self.box_wh, grown, self.box_cap, self.box_cap)
+            self.hold_coverage = self.coverage_of(self.hold_wh, grown)
+        else:
+            self.hold_wh, self.hold_coverage = self.box_wh, self.coverage
+        self.live.press(press_t, self.dead_zone(self.hold_wh))
+
+    def frame(
+        self,
+        now: float,
+        raw: Iterable[tuple[float, float, float]],
+        smoothed: tuple[float, float] | None = None,
+    ) -> tuple[float, float] | None:
+        """The centre of the box to paint at `now`, or None while there is no estimate (see LiveBox.frame)."""
+        return self.live.frame(now, raw, smoothed)
+
+    def release(self, t: float, raw: Iterable[tuple[float, float, float]]) -> tuple[float, float] | None:
+        """The centre to capture when the key comes up at `t`, or None with no gaze from inside the hold."""
+        return self.live.release(t, raw)
+
+    def rect(self, centre: tuple[float, float]) -> Rect:
+        """This hold's box around `centre`, kept on the screen."""
+        return box_around(centre, self.hold_wh, *self.screen)
+
+
 def save_selection(png: bytes, meta: dict) -> dict:
     """Write the image and its metadata, point latest.json at it, prune old ones."""
     folder = config.selections_dir()

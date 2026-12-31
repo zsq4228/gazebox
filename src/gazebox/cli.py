@@ -1,30 +1,70 @@
-"""Command line: gazebox calibrate | run | skydive | mcp | doctor."""
+"""Command line: gazebox [run] | calibrate | config | eval | skydive | mcp | doctor."""
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import os
 import platform
 import sys
 
 from gazebox import __version__, config
 
+DESCRIPTION = (
+    "Look at something on screen, hold a key and let go: that region is selected. "
+    "`gazebox` alone starts with the settings in the config file (see `gazebox config`)."
+)
+# What the config file can set and the flag that overrides it, for `gazebox config`.
+FLAGS = {
+    "hotkey": "--key",
+    "camera": "--camera",
+    "mode": "--mode",
+    "pin_seconds": "--pin",
+    "snap": "--snap / --no-snap",
+    "model": "--model",
+    "effort": "--effort",
+    "warp": "--warp / --no-warp",
+    "recenter": "--recenter",
+    "box_follow": "--box-follow",
+    "box_coverage": "--box-coverage",
+    "trace": "--trace / --no-trace",
+}
 
-def main(argv: list[str] | None = None) -> int:
-    defaults = config.Settings()
-    parser = argparse.ArgumentParser(prog="gazebox", description=__doc__)
+
+def build_parser(defaults: config.Settings, in_file: dict) -> argparse.ArgumentParser:
+    """The parser, with `defaults` as the value of every flag that is not given.
+
+    `defaults` is the built-in settings with the config file on top, so a flag
+    that is left out does not undo what the file says. `in_file` is what the
+    file itself sets: the marker time has no fixed default (it follows the
+    mode), so only a figure from the file may stand in for --pin.
+    """
+    switch = argparse.BooleanOptionalAction
+    mode = "skydive" if defaults.skydive else "plain"
+    parser = argparse.ArgumentParser(prog="gazebox", description=DESCRIPTION)
     parser.add_argument("--version", action="version", version=f"gazebox {__version__}")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub = parser.add_subparsers(dest="cmd")
 
     cal = sub.add_parser("calibrate", help="look at dots to fit your gaze model (about 30 s)")
     cal.add_argument("--camera", type=int, default=defaults.camera_index)
+    cal.add_argument(
+        "--record",
+        action="store_true",
+        help="also save what the camera measured on every frame of this calibration (gaze features, face "
+        "landmarks, head pose; never an image) to the recordings folder, for `gazebox eval`",
+    )
 
     run = sub.add_parser("run", help="start the overlay; hold the key and look to select")
     run.add_argument("--camera", type=int, default=defaults.camera_index)
-    run.add_argument("--key", default=defaults.hotkey, help="pynput key name (default alt_r = right Option)")
-    run.add_argument("--snap", action="store_true", help="ask Claude to pick the target inside the box")
+    run.add_argument(
+        "--key",
+        default=defaults.hotkey,
+        help="the key to hold: right_option, right_command, right_control, right_shift, f13 to f19, "
+        f"another pynput key name, or one character (default {defaults.hotkey}; alt_r is right Option)",
+    )
+    run.add_argument("--snap", action=switch, default=defaults.snap, help="ask Claude to pick the target inside the box")
     run.add_argument("--model", default=defaults.model, help="Claude model for --snap")
-    run.add_argument("--effort", default=defaults.effort, choices=["low", "medium", "high"])
+    run.add_argument("--effort", default=defaults.effort, choices=config.EFFORTS)
     run.add_argument(
         "--review-timeout",
         type=float,
@@ -35,10 +75,10 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument(
         "--box-follow",
         default=defaults.box_follow,
-        choices=["steady", "drag"],
-        help="how the box moves while you hold. steady (default): it waits for your gaze to settle, "
-        "then jumps there, and you get the box you saw. drag: it follows at once and trails behind, "
-        "and you get the spot your gaze settled on, a little ahead of that box",
+        choices=config.BOX_FOLLOW_MODES,
+        help=f"how the box moves while you hold (default {defaults.box_follow}). steady: it waits for your "
+        "gaze to settle, then jumps there, and you get the box you saw. drag: it follows at once and trails "
+        "behind, and you get the spot your gaze settled on, a little ahead of that box",
     )
     run.add_argument(
         "--no-chord-cancel",
@@ -47,10 +87,20 @@ def main(argv: list[str] | None = None) -> int:
         "so that typing with the key is not taken for a selection)",
     )
     run.add_argument(
+        "--recenter",
+        default=defaults.recenter,
+        choices=config.RECENTER_MODES,
+        help="start: show a dot at start-up; look at it and tap the key, and it lines the gaze estimate up "
+        "with how you sit today. off: skip the dot; a double tap of the key still re-centres "
+        f"(default {defaults.recenter})",
+    )
+    run.add_argument(
         "--no-recenter",
-        action="store_true",
-        help="skip the dot shown at start-up: look at it and tap the key, and it lines the gaze estimate up "
-        "with how you sit today (a double tap of the key still re-centres)",
+        dest="recenter",
+        action="store_const",
+        const="off",
+        default=defaults.recenter,
+        help="the same as --recenter off",
     )
     run.add_argument(
         "--double-tap",
@@ -88,60 +138,115 @@ def main(argv: list[str] | None = None) -> int:
         "when your head has not moved",
     )
     run.add_argument("--show-gaze", action="store_true", help="draw a debug dot at the gaze point")
-    run.add_argument("--warp", action="store_true", help="move the mouse pointer to each selection")
+    run.add_argument("--warp", action=switch, default=defaults.warp, help="move the mouse pointer to each selection")
+    pin_in_file = in_file.get("pin_seconds")
     run.add_argument(
         "--pin",
         type=float,
-        default=None,
+        default=pin_in_file,
         metavar="SECONDS",
-        help="keep a marker on each selection this long, for agents that watch the screen",
+        help="keep a marker on each selection this long, for agents that watch the screen "
+        + (
+            f"(when left out: {config.SKYDIVE_PIN_S:.0f} in skydive mode, no marker otherwise)"
+            if pin_in_file is None
+            else f"(default {pin_in_file:g}, from the config file)"
+        ),
     )
     run.add_argument(
-        "--skydive",
-        action="store_true",
-        help=f"work with OpenAI Skydive: same as --pin {config.SKYDIVE_PIN_S:.0f}, plus hints",
+        "--mode",
+        default=mode,
+        choices=config.MODES,
+        help=f"skydive: work with OpenAI Skydive. Each selection stays marked for {config.SKYDIVE_PIN_S:.0f} s "
+        f"so that Skydive can see it, and gazebox prints Skydive hints. plain: neither (default {mode})",
     )
+    run.add_argument(
+        "--skydive", dest="mode", action="store_const", const="skydive", default=mode, help="the same as --mode skydive"
+    )
+    run.add_argument(
+        "--trace",
+        action=switch,
+        default=defaults.trace,
+        help="write a small file about every selection to the traces folder: gaze points, key timing and "
+        "the box, no pixels and no key names. It lets a selection that missed be replayed later",
+    )
+
+    cfg = sub.add_parser("config", help="show the settings in effect and where the config file is")
+    cfg.add_argument(
+        "--edit", action="store_true", help="create the config file if there is none, and open it in a text editor"
+    )
+
+    ev = sub.add_parser("eval", help="refit a recording from `gazebox calibrate --record` and print its error")
+    ev.add_argument("file", help="a .npz file from the recordings folder")
 
     sky = sub.add_parser("skydive", help="print the custom instructions to paste into Skydive")
     sky.add_argument("--raw", action="store_true", help="print only the instruction text")
 
     sub.add_parser("mcp", help="run the MCP server (stdio) for Codex, ChatGPT and Claude Code")
     sub.add_parser("doctor", help="check camera, model, calibration and permissions")
+    return parser
 
-    args = parser.parse_args(argv)
+
+def run_settings(parser: argparse.ArgumentParser, args: argparse.Namespace, defaults: config.Settings) -> config.Settings:
+    """The settings for a run: `defaults` with the flags of `gazebox run` on top."""
+    if not 0.0 < args.box_coverage < 1.0:
+        parser.error("--box-coverage must be between 0 and 1, for example 0.95")
+    if not 0.0 < args.box_max_frac <= 1.0:
+        parser.error("--box-max-frac must be above 0 and at most 1, for example 0.6")
+    skydive = args.mode == "skydive"
+    return dataclasses.replace(
+        defaults,
+        camera_index=args.camera,
+        hotkey=args.key,
+        snap=args.snap,
+        model=args.model,
+        effort=args.effort,
+        review_timeout_s=args.review_timeout,
+        box_follow=args.box_follow,
+        box_coverage=args.box_coverage,
+        box_max_frac=args.box_max_frac,
+        recenter=args.recenter,
+        double_tap_s=max(0.0, args.double_tap),
+        posture_threshold=max(0.0, args.posture_threshold),
+        chord_cancel=not args.no_chord_cancel,
+        show_gaze=args.show_gaze,
+        warp=args.warp,
+        pin_s=max(0.0, args.pin) if args.pin is not None else config.default_pin_s(skydive),
+        skydive=skydive,
+        trace=args.trace,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    # A config file with a mistake in it must not stop the commands that do
+    # not use it, least of all the one that opens it for editing.
+    try:
+        in_file, broken = config.read_config(), None
+    except config.ConfigError as e:
+        in_file, broken = {}, e
+    defaults = config.settings_from(in_file)
+    parser = build_parser(defaults, in_file)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        hint = "" if args.cmd else ". Flags go after a command, as in `gazebox run --snap`"
+        parser.error(f"unrecognized arguments: {' '.join(unknown)}{hint}")
     config.record_python()
 
+    if args.cmd == "config":
+        return show_config(in_file, broken, edit=args.edit)
+    if args.cmd in (None, "run", "calibrate") and broken is not None:
+        print(f"gazebox: {broken}", file=sys.stderr)
+        return 2
+    if args.cmd is None:
+        # No flags were given, so these are the settings from the config file.
+        return start(run_settings(parser, parser.parse_args(["run"]), defaults))
+    if args.cmd == "run":
+        return run(run_settings(parser, args, defaults))
     if args.cmd == "calibrate":
         from gazebox.calibration import run_calibration_window
 
-        return run_calibration_window(args.camera)
-    if args.cmd == "run":
-        from gazebox.app import run_app
-
-        if not 0.0 < args.box_coverage < 1.0:
-            parser.error("--box-coverage must be between 0 and 1, for example 0.95")
-        if not 0.0 < args.box_max_frac <= 1.0:
-            parser.error("--box-max-frac must be above 0 and at most 1, for example 0.6")
-        settings = config.Settings(
-            camera_index=args.camera,
-            hotkey=args.key,
-            snap=args.snap,
-            model=args.model,
-            effort=args.effort,
-            review_timeout_s=args.review_timeout,
-            box_follow=args.box_follow,
-            box_coverage=args.box_coverage,
-            box_max_frac=args.box_max_frac,
-            recenter="off" if args.no_recenter else defaults.recenter,
-            double_tap_s=max(0.0, args.double_tap),
-            posture_threshold=max(0.0, args.posture_threshold),
-            chord_cancel=not args.no_chord_cancel,
-            show_gaze=args.show_gaze,
-            warp=args.warp,
-            pin_s=max(0.0, args.pin) if args.pin is not None else (config.SKYDIVE_PIN_S if args.skydive else 0.0),
-            skydive=args.skydive,
-        )
-        return run_app(settings)
+        return _plainly(lambda: run_calibration_window(args.camera, record=args.record))
+    if args.cmd == "eval":
+        return evaluate(args.file)
     if args.cmd == "skydive":
         from gazebox.skydive import main as skydive_main
 
@@ -151,6 +256,98 @@ def main(argv: list[str] | None = None) -> int:
 
         return mcp_main()
     return doctor()
+
+
+def start(settings: config.Settings) -> int:
+    """What `gazebox` with no command does: start selecting.
+
+    This is the one place for anything that has to be looked at before a
+    first run (a permission, the face model, a calibration for this screen):
+    it goes here, in front of the run.
+    """
+    return run(settings)
+
+
+def run(settings: config.Settings) -> int:
+    from gazebox.app import run_app
+
+    return _plainly(lambda: run_app(settings))
+
+
+def _plainly(action) -> int:
+    """Run `action`. A mistake the user can put right ends with its message and no traceback."""
+    from gazebox.hotkey import UnknownKeyError
+    from gazebox.tracker import FaceModelError
+
+    try:
+        return action()
+    except UnknownKeyError as e:
+        print(f"gazebox: {e}.\nSet the key with --key, or as hotkey in {config.config_path()}.", file=sys.stderr)
+    except FaceModelError as e:
+        print(f"gazebox: {e}", file=sys.stderr)
+    return 1
+
+
+def show_config(in_file: dict, broken: config.ConfigError | None, edit: bool = False) -> int:
+    """`gazebox config`: where the file is and what is in effect. With `edit`, open the file."""
+    path = config.config_path()
+    if edit:
+        return edit_config(path)
+    if broken is not None:
+        print(f"gazebox: {broken}", file=sys.stderr)
+        return 2
+    there = "" if path.exists() else "  (not there yet; `gazebox config --edit` creates it)"
+    print(f"Config file: {path}{there}\n")
+    rows = [(name, config.toml_value(value), source) for name, value, source in config.effective(in_file)]
+    name_w = max(len(name) for name, _, _ in rows)
+    value_w = max(len(value) for _, value, _ in rows)
+    source_w = max(len(source) for _, _, source in rows)
+    for name, value, source in rows:
+        print(f"  {name:<{name_w}} = {value:<{value_w}}   {source:<{source_w}}   {FLAGS[name]}")
+    print("\nA flag given to `gazebox run` overrides the file for that run.")
+    return 0
+
+
+def edit_config(path) -> int:
+    """Make sure the config file exists, then open it in the user's text editor (macOS) or say where it is."""
+    if not path.exists():
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(config.config_template(), encoding="utf-8")
+        except OSError as e:
+            print(f"gazebox: cannot create {path}: {e}", file=sys.stderr)
+            return 1
+        print(f"Created {path}. Every setting in it is commented out; remove the # in front of one to set it.")
+    opened = False
+    if platform.system() == "Darwin":
+        import subprocess
+
+        try:
+            opened = subprocess.run(["open", "-t", str(path)], check=False).returncode == 0
+        except OSError:
+            opened = False
+    if opened:
+        print(f"Opened {path} in your text editor. Save it, then start gazebox again.")
+    else:
+        print(f"Edit {path} in a text editor, then start gazebox again.")
+    return 0
+
+
+def evaluate(file: str) -> int:
+    """`gazebox eval`: fit a recorded calibration again with this version and print how good the fit is."""
+    from gazebox.calibration import CalibrationError, RecordingError, load_recording, recording_text, refit
+
+    try:
+        recording = load_recording(file)
+        _, report = refit(recording)
+    except RecordingError as e:
+        print(f"gazebox: {e}", file=sys.stderr)
+        return 1
+    except CalibrationError as e:
+        print(f"gazebox: {file} cannot be fitted: {e}", file=sys.stderr)
+        return 1
+    print(recording_text(recording, report))
+    return 0
 
 
 def doctor() -> int:
@@ -165,11 +362,20 @@ def doctor() -> int:
     print(f"data dir: {config.home()}")
 
     try:
+        in_file = config.read_config()
+        if config.config_path().exists():
+            line(True, f"config: {config.config_path()} sets {', '.join(in_file) or 'nothing'}")
+        else:
+            print("  info no config file; `gazebox config --edit` creates one")
+    except config.ConfigError as e:
+        line(False, f"config: {e}")
+
+    try:
         from gazebox.tracker import ensure_face_model
 
         line(True, f"face model: {ensure_face_model()}")
     except Exception as e:
-        line(False, f"face model download failed: {e}")
+        line(False, f"face model: {e}")
 
     try:
         import cv2

@@ -1,5 +1,6 @@
 """Drive the whole app loop headlessly: fake camera features, fake keys, fake screenshot."""
 
+import dataclasses
 import queue
 import re
 
@@ -7,9 +8,9 @@ import numpy as np
 import pytest
 
 from conftest import SCREEN, synthetic_features
-from gaze_scenarios import KEY_DOWN, LEAVE_300, SCENARIOS, STEP_S
+from gaze_scenarios import KEY_DOWN, KEY_FIRST, LEAVE_300, SCENARIOS, STEP_S
 from gazebox import app as app_mod
-from gazebox import config
+from gazebox import config, trace
 from gazebox.model import GazeModel
 from gazebox.selection import Rect, latest_selection
 from gazebox.snap import Candidate
@@ -1769,3 +1770,199 @@ def test_after_sitting_down_differently_selections_still_contain_the_target(monk
     as_shipped = hits()
     assert neither <= 27
     assert as_shipped >= 30 and as_shipped >= neither + 6
+
+
+# ---- traces ----------------------------------------------------------------------
+
+
+def traces():
+    """Every trace on disk, oldest first, read back from its file."""
+    return [trace.load(path) for path in sorted(config.traces_dir().glob("*.json"))]
+
+
+def test_no_trace_is_written_unless_asked_for(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model)
+    start_app(a, monkeypatch)
+    assert "Tracing" not in capsys.readouterr().out
+    select_region(a, monkeypatch)
+    assert a.tracer is None and not config.traces_dir().exists()
+
+
+def test_start_up_says_where_the_traces_go(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, trace=True)
+    start_app(a, monkeypatch)
+    out = capsys.readouterr().out
+    assert f"Tracing is on: every selection writes a small file to {config.traces_dir()}" in out
+    assert "no pixels" in out
+
+
+@pytest.mark.parametrize("follow", ["steady", "drag"])
+@pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda s: s.name)
+def test_every_selection_leaves_a_trace_that_replays_to_what_was_captured(monkeypatch, qt_app, model, scenario, follow):
+    model.rms_x_px = model.rms_y_px = 80.5
+    model.jitter_px = 30.0
+    a = make_app(monkeypatch, qt_app, model, trace=True, box_follow=follow)
+    a.machine.min_hold = 0.18
+    rng = np.random.default_rng(11)
+    for trial in range(4):
+        base = 100.0 * (trial + 1)
+        painted, saved = run_scenario(a, monkeypatch, scenario, rng, base)
+        assert len(traces()) == trial + 1
+        made = traces()[-1]
+        assert made.rect == saved and saved == Rect(*latest_selection()["rect"])
+        assert made.key_down == base + KEY_DOWN and made.key_up == base + scenario.release
+        assert made.screen == (a.screen_w, a.screen_h) and made.box_wh == a.box_wh
+        assert made.model == model.error_figures() and made.settings["box_follow"] == follow
+        # Every box the user saw is in it ...
+        assert [(t, a.estimator.rect((x, y))) for t, x, y in made.frames if x is not None] == painted
+        # ... and the gaze the loop had by the release, stamped with when it got there.
+        assert [tuple(row[:3]) for row in made.samples] == [s for s in a.raw_history if s[0] >= made.samples[0][0]]
+        assert made.samples[0][0] >= made.key_up - trace.KEEP_S and made.samples[0][0] < made.key_down
+        assert all(row[3] >= row[0] for row in made.samples)
+
+        # Run through the estimator again, the hold gives the rect that was captured ...
+        assert trace.replay(made) == saved
+        again = trace.replay_hold(made)
+        assert again.centre == made.centre
+        if follow == "steady":  # ... and every box on the way to it
+            assert again.painted == [(t, None if x is None else (x, y)) for t, x, y in made.frames]
+        # The app ran with the built-in settings, so those give the same again.
+        assert trace.replay(made, config.Settings(box_follow=follow)) == saved
+
+
+def test_a_trace_knows_which_gaze_the_loop_had_on_each_frame_when_the_camera_runs_behind(monkeypatch, qt_app, model):
+    """The face tracker takes a while with every frame, so the loop gets a frame some time after it was taken.
+
+    Where the box sits on a frame depends on the gaze that had arrived by
+    then, so the trace has to say when each sample arrived, and the replay has
+    to go by it.
+    """
+    model.rms_x_px = model.rms_y_px = 80.5
+    a = make_app(monkeypatch, qt_app, model, trace=True)
+    a.machine.min_hold = 0.18
+    rng, base, behind = np.random.default_rng(12), 100.0, 0.045
+    camera = [(base + t, synthetic_features(x, y)) for t, x, y in KEY_FIRST.samples(rng, START, TARGET, AFTER)]
+    keys = [("down", base + KEY_DOWN), ("up", base + KEY_FIRST.release)]
+    shot = {}
+    monkeypatch.setattr("PySide6.QtCore.QTimer.singleShot", lambda ms, fn: shot.setdefault("fn", fn))
+    now, painted = base, []
+    while "fn" not in shot:
+        while camera and camera[0][0] + behind <= now:
+            a.tracker.q.put(camera.pop(0))
+        while keys and keys[0][1] <= now:
+            a.keys.put(keys.pop(0))
+        a.clock.t = now
+        a.step()
+        if a.state.box is not None:
+            painted.append((now, a.state.box))
+        now += STEP_S
+    shot["fn"]()
+
+    [made] = traces()
+    assert all(behind <= row[3] - row[0] < behind + STEP_S for row in made.samples)
+    assert trace.replay(made) == Rect(*latest_selection()["rect"])
+    recorded = [(t, None if x is None else (x, y)) for t, x, y in made.frames]
+    assert trace.replay_hold(made).painted == recorded
+    assert [(t, a.estimator.rect(c)) for t, c in recorded if c is not None] == painted and len(painted) > 5
+    # A replay that took every frame to have arrived the moment it was taken
+    # would put the first boxes somewhere else.
+    on_time = dataclasses.replace(made, samples=[[t, x, y, t, *head] for t, x, y, _, *head in made.samples])
+    assert trace.replay_hold(on_time).painted != recorded
+
+
+def test_a_trace_says_that_the_user_had_moved_and_replays_to_the_wider_box(monkeypatch, qt_app, model):
+    model.rms_x_px, model.rms_y_px = 50.0, 80.0
+    a = make_app(monkeypatch, qt_app, model, trace=True)
+    watch(a, synthetic_features(400.0, 400.0, head=MOVED_HEAD), 8.0)
+    assert a.posture.moved
+    t0 = a.clock.t
+    a.keys.put(("down", t0))
+    for i in range(31):
+        a.tracker.q.put((t0 + i / 30, synthetic_features(400.0, 400.0, head=MOVED_HEAD)))
+    a.clock.t = t0 + 1.0
+    a.step()
+    release(a, monkeypatch)
+
+    [made] = traces()
+    assert made.moved and made.posture_shift > 1.0 and made.box_wh == (336, 480)
+    assert made.samples[-1][4:] == pytest.approx(MOVED_HEAD)  # the head features of every frame are in it
+    assert trace.replay(made) == Rect(*latest_selection()["rect"]) and trace.replay(made).w == 336
+    assert trace.replay(made, config.Settings(posture_widen=1.0)).w == 224
+
+
+def test_a_hold_with_no_gaze_is_traced_too(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, trace=True)
+    t0 = a.clock.t
+    a.keys.put(("down", t0))
+    for now in (t0 + 0.2, t0 + 0.6):
+        a.clock.t = now
+        a.step()
+    a.clock.t = t0 + 1.0
+    a.keys.put(("up", a.clock.t))
+    a.step()
+    assert a.state.status == "No gaze data: check camera and lighting"
+    [made] = traces()
+    assert made.rect is None and made.centre is None and made.samples == []
+    assert made.frames == [[t0 + 0.2, None, None], [t0 + 0.6, None, None]]
+    assert trace.replay(made) is None
+
+
+@pytest.mark.parametrize("how", ["other", "esc", "held too long"])
+def test_a_dropped_hold_writes_no_trace_and_leaves_nothing_in_the_next_one(monkeypatch, qt_app, model, how):
+    a = make_app(monkeypatch, qt_app, model, trace=True)
+    look_and_hold(a, 400.0, 400.0)
+    if how == "held too long":
+        a.clock.t += a.settings.max_hold_s
+    else:
+        a.keys.put((how, a.clock.t))
+    a.step()
+    assert not a.machine.selecting and a.tracer.press_t is None and a.tracer.frames == []
+    a.keys.put(("up", a.clock.t + 0.1))
+    a.clock.t += 0.2
+    a.step()
+    assert traces() == []
+
+    a.clock.t += 3.0
+    down = a.clock.t
+    select_region(a, monkeypatch, 0.6, 0.6)
+    [made] = traces()
+    assert made.key_down == down and all(t >= down for t, _, _ in made.frames)
+    assert trace.replay(made) == Rect(*latest_selection()["rect"])
+
+
+def test_a_trace_that_cannot_be_written_costs_no_selection_and_is_reported_once(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, trace=True)
+
+    def full(made, folder=None):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(trace, "save", full)
+    first = select_region(a, monkeypatch, 0.3, 0.3)
+    a.clock.t += 2.0
+    second = select_region(a, monkeypatch, 0.7, 0.6)
+    assert first != second and latest_selection()["rect"] == second
+    out = capsys.readouterr().out
+    assert out.count("Could not write a trace") == 1 and "No space left on device" in out
+    assert str(config.traces_dir()) in out
+
+
+def test_a_trace_after_a_recenter_holds_only_gaze_estimated_with_the_new_offset(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, trace=True)
+    watch(a, seen(500.0, 500.0), 1.0)
+    double_tap(a)
+    while a.recentering is not None:
+        watch(a, seen(*dot_of(a)), 1 / 30)
+    assert a.state.status.startswith("Re-centred: moved") and a.offset != (0.0, 0.0)
+    lined_up = a.clock.t
+
+    t0 = a.clock.t
+    a.keys.put(("down", t0))
+    for i in range(1, 31):
+        a.tracker.q.put((t0 + i / 30, seen(600.0, 400.0)))
+    a.clock.t = t0 + 1.0
+    a.step()
+    release(a, monkeypatch)
+    [made] = traces()
+    assert made.offset == a.offset and all(row[0] > lined_up for row in made.samples)
+    assert trace.replay(made) == Rect(*latest_selection()["rect"])
+    assert np.hypot(*np.subtract(made.rect.center, (600.0, 400.0))) < 60

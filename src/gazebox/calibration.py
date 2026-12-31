@@ -1,17 +1,21 @@
 """Calibration: look at dots, fit the gaze model, measure its error on each dot in turn.
 
 Also the one-dot re-centre that `gazebox run` uses when the user sits differently
-from how they sat during calibration.
+from how they sat during calibration, and the recording that `gazebox calibrate
+--record` saves so that a calibration can be fitted again later (`gazebox eval`).
 """
 
 from __future__ import annotations
 
 import math
 import time
+import zipfile
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
+from gazebox import __version__, config
 from gazebox.features import FEATURE_NAMES, HEAD_FEATURES
 from gazebox.model import GazeModel, design
 
@@ -201,12 +205,23 @@ class CalibrationSession:
             return "settle", elapsed / self.settle
         return "collect", min(1.0, (elapsed - self.settle) / self.collect)
 
-    def feed(self, t: float, features: np.ndarray) -> None:
+    def frame_slot(self, t: float) -> tuple[int, bool] | None:
+        """Which dot was up when a frame stamped `t` was taken, and whether the frame counts.
+
+        A frame counts once the eyes have had time to settle on the dot. None
+        when no dot was up at `t`.
+        """
         if not self.started:
-            return
+            return None
         i = self._slot_at(t)
-        if 0 <= i < len(self.slots) and t - self._slot_start(i) >= self.settle:
-            self.samples[self.slots[i]].append(features)
+        if not 0 <= i < len(self.slots):
+            return None
+        return self.slots[i], t - self._slot_start(i) >= self.settle
+
+    def feed(self, t: float, features: np.ndarray) -> None:
+        where = self.frame_slot(t)
+        if where is not None and where[1]:
+            self.samples[where[0]].append(features)
 
     def tick(self, t: float) -> None:
         if not self.started:
@@ -281,6 +296,204 @@ def report_text(report: CalibrationReport, mm_per_px: float) -> str:
             f"{unused} {'dot' if unused == 1 else 'dots'} gave too few samples. "
             "For a better fit, check the lighting and calibrate again."
         )
+    return "\n".join(lines)
+
+
+# ---- recordings ------------------------------------------------------------------
+#
+# Nobody who writes gazebox can run it on a Mac. A recording of one calibration
+# from a real camera lets every later change to the features or the model be
+# scored on real data. It holds numbers only: what the tracker measured on each
+# frame and which dot was up. No camera image is ever stored.
+
+RECORDING_VERSION = 1
+
+
+class RecordingError(RuntimeError):
+    pass
+
+
+@dataclass
+class Recording:
+    """One calibration as the camera measured it, frame by frame. `n` frames, in the order they were taken."""
+
+    screen: tuple[int, int]  # logical px
+    screen_mm: tuple[float, float]  # the panel's physical size; 0 when the system did not say
+    points: np.ndarray  # (dots, 2) where the dots were, px
+    slots: np.ndarray  # the order the dots were shown in; a dot shown twice is there twice
+    t: np.ndarray  # (n,) when each frame was taken, seconds on that run's monotonic clock
+    features: np.ndarray  # (n, 8) the gaze features (features.FEATURE_NAMES)
+    dot: np.ndarray  # (n,) which of `points` was up
+    collect: np.ndarray  # (n,) bool: False while the eyes were still on their way to the dot
+    # What MediaPipe itself measured, for trying other features later; None
+    # when the tracker gave none, and NaN for a single frame without it.
+    landmarks: np.ndarray | None = None  # (n, 478, 3) float32: x, y as shares of the camera image, z on the scale of x
+    matrix: np.ndarray | None = None  # (n, 4, 4) float32: MediaPipe's facial transformation matrix (head pose)
+    image_size: tuple[int, int] = (0, 0)  # the camera image, px
+    gazebox: str = __version__
+    created: str = ""
+
+    @property
+    def target(self) -> np.ndarray:
+        """(n, 2): the dot each frame was taken under."""
+        return self.points[self.dot]
+
+    def save(self, path: Path) -> Path:
+        arrays = {
+            "recording_version": np.array(RECORDING_VERSION),
+            "gazebox": np.array(self.gazebox),
+            "created": np.array(self.created),
+            "feature_names": np.array(FEATURE_NAMES),
+            "screen": np.array(self.screen, dtype=int),
+            "screen_mm": np.array(self.screen_mm, dtype=float),
+            "image_size": np.array(self.image_size, dtype=int),
+            "points": np.asarray(self.points, dtype=float),
+            "slots": np.asarray(self.slots, dtype=int),
+            "t": np.asarray(self.t, dtype=float),
+            "features": np.asarray(self.features, dtype=float),
+            "target": np.asarray(self.target, dtype=float),
+            "dot": np.asarray(self.dot, dtype=int),
+            "collect": np.asarray(self.collect, dtype=bool),
+        }
+        if self.landmarks is not None:
+            arrays["landmarks"] = np.asarray(self.landmarks, dtype=np.float32)
+        if self.matrix is not None:
+            arrays["matrix"] = np.asarray(self.matrix, dtype=np.float32)
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Through a file object, so that NumPy keeps the name as it is given.
+        tmp = path.with_name(path.name + ".part")
+        with open(tmp, "wb") as out:
+            np.savez_compressed(out, **arrays)
+        tmp.replace(path)
+        return path
+
+
+def load_recording(path) -> Recording:
+    """Read a recording made by `gazebox calibrate --record`. RecordingError when the file is not one."""
+    try:
+        with np.load(Path(path), allow_pickle=False) as z:
+            if int(z["recording_version"]) != RECORDING_VERSION:
+                raise RecordingError(
+                    f"{path} is a recording of format {int(z['recording_version'])}; "
+                    f"this gazebox reads format {RECORDING_VERSION}"
+                )
+            if tuple(str(name) for name in z["feature_names"]) != FEATURE_NAMES:
+                raise RecordingError(f"{path} was recorded with other gaze features than this gazebox uses")
+            return Recording(
+                screen=(int(z["screen"][0]), int(z["screen"][1])),
+                screen_mm=(float(z["screen_mm"][0]), float(z["screen_mm"][1])),
+                points=z["points"],
+                slots=z["slots"],
+                t=z["t"],
+                features=z["features"].reshape(-1, len(FEATURE_NAMES)),
+                dot=z["dot"],
+                collect=z["collect"],
+                landmarks=z["landmarks"] if "landmarks" in z else None,
+                matrix=z["matrix"] if "matrix" in z else None,
+                image_size=(int(z["image_size"][0]), int(z["image_size"][1])),
+                gazebox=str(z["gazebox"]),
+                created=str(z["created"]),
+            )
+    except FileNotFoundError:
+        raise RecordingError(f"there is no file {path}") from None
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, zipfile.BadZipFile) as e:
+        # Whatever NumPy makes of a file that is no .npz, or of one without these arrays.
+        raise RecordingError(
+            f"{path} is not a gazebox recording ({e}). `gazebox calibrate --record` makes one."
+        ) from None
+
+
+class CalibrationRecorder:
+    """Collects what `gazebox calibrate --record` saves: every frame the camera gave while a dot was up."""
+
+    def __init__(self):
+        self.rows: list[tuple] = []  # (t, features, dot, collect, raw measurements or None)
+        self._pending: dict[float, tuple] = {}
+
+    def take(self, session: CalibrationSession, samples, raw=()) -> None:
+        """Take what the tracker delivered since the last call.
+
+        `samples` are its (t, features), before they are fed to `session`.
+        `raw` is what GazeTracker.drain_raw gave: (t, landmarks, matrix, image
+        size) for the same frames. The tracker queues a frame's raw
+        measurements before its features, so they are here by the time the
+        features are, and any that are left over belong to frames still to come.
+        """
+        for t, landmarks, matrix, image_size in raw:
+            self._pending[t] = (landmarks, matrix, image_size)
+        for t, features in samples:
+            measured = self._pending.pop(t, None)
+            where = session.frame_slot(t)
+            if where is not None:
+                self.rows.append((t, np.asarray(features, dtype=float), where[0], where[1], measured))
+        if samples:
+            newest = samples[-1][0]
+            self._pending = {t: m for t, m in self._pending.items() if t > newest}
+
+    def recording(self, session: CalibrationSession, screen_mm: tuple[float, float] = (0.0, 0.0)) -> Recording:
+        n = len(self.rows)
+        measured = [row[4] for row in self.rows]
+        return Recording(
+            screen=session.screen,
+            screen_mm=(float(screen_mm[0]), float(screen_mm[1])),
+            points=np.array(session.points, dtype=float).reshape(-1, 2),
+            slots=np.array(session.slots, dtype=int),
+            t=np.array([row[0] for row in self.rows], dtype=float),
+            features=np.array([row[1] for row in self.rows], dtype=float).reshape(n, len(FEATURE_NAMES)),
+            dot=np.array([row[2] for row in self.rows], dtype=int),
+            collect=np.array([row[3] for row in self.rows], dtype=bool),
+            landmarks=_stacked([None if m is None else m[0] for m in measured]),
+            matrix=_stacked([None if m is None else m[1] for m in measured]),
+            image_size=next(((int(m[2][0]), int(m[2][1])) for m in measured if m is not None), (0, 0)),
+            created=time.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+
+
+def _stacked(arrays: list) -> np.ndarray | None:
+    """One float32 array of the per-frame `arrays`, NaN where a frame has none; None when no frame has one."""
+    shape = next((np.shape(a) for a in arrays if a is not None), None)
+    if shape is None:
+        return None
+    out = np.full((len(arrays), *shape), np.nan, dtype=np.float32)
+    for i, a in enumerate(arrays):
+        if a is not None and np.shape(a) == shape:
+            out[i] = a
+    return out
+
+
+def refit(recording: Recording) -> tuple[GazeModel, CalibrationReport]:
+    """Fit a recorded calibration again, exactly as the calibration window does at the end.
+
+    The frames go back to their dots and through CalibrationSession.finish,
+    so the error is the same leave-one-dot-out figure, worked out by this
+    version of gazebox. CalibrationError when too few dots have enough frames.
+    """
+    session = CalibrationSession(*recording.screen)
+    session.points = [(float(x), float(y)) for x, y in recording.points]
+    session.slots = [int(i) for i in recording.slots]
+    session.samples = [[] for _ in session.points]
+    for features, dot, collect in zip(recording.features, recording.dot, recording.collect):
+        if collect:
+            session.samples[int(dot)].append(features)
+    return session.finish()
+
+
+def recording_text(recording: Recording, report: CalibrationReport) -> str:
+    """What `gazebox eval` prints: what the recording holds and how well this gazebox fits it."""
+    n = len(recording.t)
+    mm_per_px = recording.screen_mm[0] / max(1, recording.screen[0])
+    lines = [
+        f"Recording made {recording.created or 'at an unknown time'} with gazebox {recording.gazebox}: {n} frames, "
+        f"{len(recording.points)} dots, screen {recording.screen[0]} x {recording.screen[1]} px.",
+    ]
+    for name, array in (("Face landmarks", recording.landmarks), ("Head pose", recording.matrix)):
+        if array is None:
+            lines.append(f"{name}: none.")
+        else:
+            have = int(np.sum(~np.isnan(array.reshape(n, -1)).any(axis=1)))
+            lines.append(f"{name}: in {have} of {n} frames.")
+    lines += ["", f"Fitted again with gazebox {__version__}:", report_text(report, mm_per_px)]
     return "\n".join(lines)
 
 
@@ -426,13 +639,16 @@ def px_to_cm_and_deg(px: float, mm_per_px: float, distance_mm: float = 600.0) ->
     return mm / 10, math.degrees(math.atan2(mm, distance_mm))
 
 
-def run_calibration_window(camera_index: int = 0) -> int:
-    """Full-screen calibration UI. Returns a process exit code."""
+def run_calibration_window(camera_index: int = 0, record: bool = False) -> int:
+    """Full-screen calibration UI. Returns a process exit code.
+
+    With `record`, what the camera measured on every frame is also saved to
+    the recordings folder when the dots are over, whether the fit worked or not.
+    """
     from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
     from PySide6.QtGui import QColor, QFont, QPainter
     from PySide6.QtWidgets import QApplication, QWidget
 
-    from gazebox import config
     from gazebox.tracker import GazeTracker
 
     app = QApplication.instance() or QApplication([])
@@ -440,9 +656,29 @@ def run_calibration_window(camera_index: int = 0) -> int:
     geo = screen.geometry()
     mm_per_px = screen.physicalSize().width() / max(1, geo.width())
 
-    tracker = GazeTracker(camera_index)
+    recorder = CalibrationRecorder() if record else None
+    if record:
+        print(
+            f"Recording is on: what the camera measures on every frame of this calibration is saved to "
+            f"{config.recordings_dir()} (gaze features, face landmarks and head pose; never an image)."
+        )
+    tracker = GazeTracker(camera_index, record=True) if record else GazeTracker(camera_index)
     tracker.start()
     session = CalibrationSession(geo.width(), geo.height())
+
+    def save_recording() -> str:
+        """Save what was recorded. Returns a line about it for the window, or "" when nothing is being recorded."""
+        if recorder is None:
+            return ""
+        if not recorder.rows:
+            return "Nothing was recorded: the camera saw no face while the dots were up.\n\n"
+        path = config.recordings_dir() / (time.strftime("%Y%m%d-%H%M%S") + ".npz")
+        try:
+            size = screen.physicalSize()
+            recorder.recording(session, (size.width(), size.height())).save(path)
+        except OSError as e:
+            return f"The recording could not be saved: {e}\n\n"
+        return f"Recording saved to {path}\n`gazebox eval` with that file fits it again.\n\n"
 
     class Window(QWidget):
         def __init__(self):
@@ -460,7 +696,10 @@ def run_calibration_window(camera_index: int = 0) -> int:
 
         def step(self):
             now = time.monotonic()
-            for t, f in tracker.drain():
+            frames = tracker.drain()
+            if recorder is not None:
+                recorder.take(session, frames, tracker.drain_raw())
+            for t, f in frames:
                 session.feed(t, f)
             if tracker.error and not self.finished:
                 self.message = tracker.error + "\n\nPress any key to close."
@@ -473,10 +712,13 @@ def run_calibration_window(camera_index: int = 0) -> int:
 
         def finish(self):
             self.finished = True
+            recorded = save_recording()
             try:
                 model, report = session.finish()
             except CalibrationError as e:
-                self.message = f"Calibration failed: {e}\n\nPress any key to close."
+                self.message = f"Calibration failed: {e}\n\n{recorded}Press any key to close."
+                if recorded:
+                    print(recorded.strip())  # a calibration that failed is the one worth looking into
                 return
             model.meta = {"camera_index": camera_index, "created": time.strftime("%Y-%m-%d %H:%M:%S")}
             model.save(config.calibration_path())
@@ -484,6 +726,7 @@ def run_calibration_window(camera_index: int = 0) -> int:
             self.message = (
                 f"Saved to {config.calibration_path()}\n\n"
                 f"{report_text(report, mm_per_px)}\n\n"
+                f"{recorded}"
                 "The selection box is sized from this error. Press any key to close."
             )
             print(self.message)
