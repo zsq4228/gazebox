@@ -25,7 +25,26 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--snap", action="store_true", help="ask Claude to pick the target inside the box")
     run.add_argument("--model", default=defaults.model, help="Claude model for --snap")
     run.add_argument("--effort", default=defaults.effort, choices=["low", "medium", "high"])
-    run.add_argument("--review-timeout", type=float, default=defaults.review_timeout_s)
+    run.add_argument(
+        "--review-timeout",
+        type=float,
+        default=defaults.review_timeout_s,
+        metavar="SECONDS",
+        help="with --snap: how long the other candidates stay on screen after the last tap",
+    )
+    run.add_argument(
+        "--box-follow",
+        default=defaults.box_follow,
+        choices=["steady", "drag"],
+        help="how the box moves while you hold: steady (default) waits for your gaze to settle, "
+        "then jumps there; drag follows at once and trails behind",
+    )
+    run.add_argument(
+        "--no-chord-cancel",
+        action="store_true",
+        help="keep a hold going when another key is pressed (normally it is dropped, "
+        "so that typing with the key is not taken for a selection)",
+    )
     run.add_argument("--show-gaze", action="store_true", help="draw a debug dot at the gaze point")
     run.add_argument("--warp", action="store_true", help="move the mouse pointer to each selection")
     run.add_argument(
@@ -64,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
             model=args.model,
             effort=args.effort,
             review_timeout_s=args.review_timeout,
+            box_follow=args.box_follow,
+            chord_cancel=not args.no_chord_cancel,
             show_gaze=args.show_gaze,
             warp=args.warp,
             pin_s=max(0.0, args.pin) if args.pin is not None else (config.SKYDIVE_PIN_S if args.skydive else 0.0),

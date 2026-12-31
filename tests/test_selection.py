@@ -1,19 +1,43 @@
 import json
 from pathlib import Path
 
+import numpy as np
+import pytest
+
+from gaze_scenarios import (
+    GLANCE_AND_GRAB,
+    KEY_DOWN,
+    KEY_FIRST,
+    LEAVE_150,
+    LEAVE_300,
+    LOOK_THEN_RELEASE,
+    hold_with_live_box,
+)
 from gazebox import config
 from gazebox.capture import crop
 from gazebox.selection import (
     KEEP_SELECTIONS,
+    LiveBox,
     Rect,
     box_around,
     box_size,
     latest_selection,
+    make_latest,
     save_selection,
     settle_point,
 )
 
-import numpy as np
+# The simulated user: eyes rest on START, the target is TARGET, and AFTER is
+# where they go next. The box is 360 px, so a capture centred within 180 px of
+# the target contains it.
+START, TARGET, AFTER = (400.0, 400.0), (1000.0, 500.0), (300.0, 800.0)
+BOX = 360
+WINDOW, SKIP, LEAD = 0.35, 0.08, 0.14
+TRIALS = 120
+
+
+def off_target(point) -> float:
+    return float(np.hypot(point[0] - TARGET[0], point[1] - TARGET[1]))
 
 
 def test_settle_point_uses_median_and_skips_the_release_moment():
@@ -27,6 +51,173 @@ def test_settle_point_falls_back_to_recent_samples():
     history = [(0.0, 10.0, 20.0)]
     assert settle_point(history, release_t=5.0, window=0.3, skip=0.1) == (10.0, 20.0)
     assert settle_point([], release_t=5.0, window=0.3, skip=0.1) is None
+
+
+def test_settle_point_never_reads_gaze_from_before_the_hold():
+    # A quick look, press, release: the key goes down at 1.0 and comes up at
+    # 1.25. The eyes move from (100, 100) to (900, 500) as the key goes down,
+    # which the camera shows from the frame stamped 1.07 on.
+    history = [(i / 30, 100.0, 100.0) for i in range(32)]
+    history += [(i / 30, 900.0, 500.0) for i in range(32, 39)]
+    assert settle_point(history, release_t=1.25, window=0.35, skip=0.08) == (100.0, 100.0)  # unbounded
+    assert settle_point(history, 1.25, 0.35, 0.08, not_before=1.0 + LEAD) == (900.0, 500.0)
+
+    # The window proper is empty here (it would start after it ends), so the
+    # last few frames are used, from two frames before `not_before` at most.
+    assert settle_point(history, 1.19, 0.35, 0.08, not_before=1.0 + LEAD) == (900.0, 500.0)
+    early = [(t, x, y) for t, x, y in history if t < 1.07]
+    assert settle_point(early, 1.25, 0.35, 0.08, not_before=1.0 + LEAD) is None  # nothing from inside the hold
+    assert settle_point(early, 1.25, 0.35, 0.08, not_before=1.0 + LEAD, fallback=False) is None
+    assert settle_point(history, 1.19, 0.35, 0.08, not_before=1.0 + LEAD, fallback=False) is None
+
+
+def test_settle_point_ignores_frames_that_arrive_after_the_release():
+    history = [(1.0 + t / 30, 900.0, 500.0) for t in range(7)]  # up to 1.2
+    history += [(1.22 + t / 30, 50.0, 50.0) for t in range(4)]  # the eyes have gone
+    assert settle_point(history, 1.21, 0.35, 0.08, not_before=1.0 + LEAD) == (900.0, 500.0)
+
+
+def test_settle_point_does_not_average_two_fixations():
+    # Two frames on the old place and two on the new one. The plain median of
+    # these is the point half way between, which nobody looked at.
+    history = [(1.00, 100.0, 100.0), (1.03, 100.0, 100.0), (1.07, 900.0, 500.0), (1.10, 900.0, 500.0)]
+    assert settle_point(history, release_t=1.10, window=0.35, skip=0.0) == (900.0, 500.0)
+
+
+@pytest.mark.parametrize(
+    "scenario", [GLANCE_AND_GRAB, KEY_FIRST, LOOK_THEN_RELEASE, LEAVE_150], ids=lambda s: s.name
+)
+def test_settle_point_inside_the_hold_lands_on_the_target(scenario):
+    rng = np.random.default_rng(7)
+    for _ in range(TRIALS):
+        history = scenario.samples(rng, START, TARGET, AFTER)
+        point = settle_point(history, scenario.release, WINDOW, SKIP, not_before=KEY_DOWN + LEAD)
+        assert off_target(point) < BOX / 2
+
+
+def test_without_the_bound_a_quick_hold_returns_the_previous_fixation():
+    rng = np.random.default_rng(7)
+    history = GLANCE_AND_GRAB.samples(rng, START, TARGET, AFTER)
+    point = settle_point(history, GLANCE_AND_GRAB.release, WINDOW, SKIP)
+    assert off_target(point) > BOX / 2
+
+
+def live_box(follow="steady") -> LiveBox:
+    return LiveBox(BOX * 0.25, WINDOW, SKIP, LEAD, follow)
+
+
+def shown_at_release(painted, release):
+    """The box the capture has to equal: the one on screen SKIP before release,
+    or the one on screen at release if it had only just appeared."""
+    if not painted:
+        return None
+    earlier = [centre for t, centre in painted if t <= release - SKIP]
+    return earlier[-1] if earlier else painted[-1][1]
+
+
+@pytest.mark.parametrize(
+    "scenario", [GLANCE_AND_GRAB, KEY_FIRST, LOOK_THEN_RELEASE, LEAVE_150], ids=lambda s: s.name
+)
+def test_the_capture_is_the_box_that_was_on_screen_and_it_is_on_the_target(scenario):
+    rng = np.random.default_rng(11)
+    for _ in range(TRIALS):
+        live = live_box()
+        samples = scenario.samples(rng, START, TARGET, AFTER)
+        painted, captured = hold_with_live_box(live, scenario, samples, phase=float(rng.uniform(0, 1 / 60)))
+        shown = shown_at_release(painted, scenario.release)
+        if shown is not None:
+            assert captured == shown
+        assert off_target(captured) < BOX / 2
+
+
+def test_eyes_leaving_300_ms_early_still_capture_the_box_from_before_they_left():
+    # This one sits on the edge of what a 0.35 s window and an 80 ms look-back
+    # can do: by release the box has usually followed the eyes away, and what
+    # saves the capture is that it is the box from 80 ms earlier. It holds most
+    # of the time at 60 ms of camera latency, not always. The median alone, read
+    # at release, does worse.
+    rng = np.random.default_rng(11)
+    on_target = median_alone = moved_away = 0
+    for _ in range(TRIALS):
+        samples = LEAVE_300.samples(rng, START, TARGET, AFTER)
+        painted, captured = hold_with_live_box(live_box(), LEAVE_300, samples, phase=float(rng.uniform(0, 1 / 60)))
+        assert captured == shown_at_release(painted, LEAVE_300.release)
+        on_target += off_target(captured) < BOX / 2
+        moved_away += off_target(painted[-1][1]) > BOX / 2
+        alone = settle_point(samples, LEAVE_300.release, WINDOW, SKIP, not_before=KEY_DOWN + LEAD)
+        median_alone += off_target(alone) < BOX / 2
+    assert on_target >= 0.8 * TRIALS
+    assert on_target > median_alone
+    assert moved_away > 0.5 * TRIALS
+
+
+def test_live_box_waits_for_frames_from_inside_the_hold():
+    live = live_box()
+    live.press(1.0)
+    before = [(0.80 + i / 30, 100.0, 100.0) for i in range(11)]  # up to 1.13: before press + lead
+    assert live.frame(1.18, before) is None
+    two = before + [(1.15, 900.0, 500.0), (1.18, 900.0, 500.0)]
+    assert live.frame(1.19, two) is None  # two frames are not enough to say where the eyes are
+    three = two + [(1.21, 900.0, 500.0)]
+    assert live.frame(1.22, three) == (900.0, 500.0)
+
+
+def test_live_box_makes_do_with_a_slow_camera():
+    # Five frames a second never puts three frames in one window. After a full
+    # window has gone by the box appears anyway, and it still follows the eyes.
+    live = live_box()
+    live.press(1.0)
+    history = [(1.1 + i / 5, 900.0, 500.0) for i in range(3)]  # 1.1, 1.3, 1.5
+    assert live.frame(1.35, history[:2]) is None
+    assert live.frame(1.52, history) == (900.0, 500.0)
+    history += [(1.7 + i / 5, 300.0, 200.0) for i in range(4)]  # the eyes move on
+    assert live.frame(2.35, history) == (300.0, 200.0)
+
+
+def test_live_box_stays_put_when_frames_stop_coming():
+    live = live_box()
+    live.press(1.0)
+    history = [(1.14 + i / 30, 900.0, 500.0) for i in range(6)]  # until 1.31, then the face is lost
+    assert live.frame(1.32, history) == (900.0, 500.0)
+    assert live.frame(2.50, history) == (900.0, 500.0)
+    assert live.release(2.60, history) == (900.0, 500.0)
+
+
+def test_release_before_any_box_was_painted_uses_the_median_inside_the_hold():
+    live = live_box()
+    live.press(1.0)
+    history = [(0.5 + i / 30, 100.0, 100.0) for i in range(15)] + [(1.0 + i / 30, 900.0, 500.0) for i in range(7)]
+    assert live.release(1.2, history) == (900.0, 500.0)
+    assert live.release(1.2, history[:15]) is None  # nothing but gaze from before the press
+
+
+def test_a_box_that_has_only_just_appeared_is_captured_as_it_stands():
+    live = live_box()
+    live.press(1.0)
+    history = [(1.14 + i / 30, 900.0, 500.0) for i in range(4)]
+    assert live.frame(1.25, history) == (900.0, 500.0)
+    # 80 ms before this release there was no box yet.
+    assert live.release(1.30, history) == (900.0, 500.0)
+
+
+def test_a_dragged_box_is_also_captured_where_it_was_shown():
+    live = live_box("drag")
+    live.press(1.0)
+    assert live.frame(1.20, [], smoothed=(500.0, 500.0)) == (500.0, 500.0)
+    assert live.frame(1.30, [], smoothed=(700.0, 500.0)) == (610.0, 500.0)  # trails by the dead zone (90)
+    assert live.frame(1.45, [], smoothed=(900.0, 500.0)) == (810.0, 500.0)
+    # Released at 1.50: the box on screen 80 ms earlier is the one painted at 1.30.
+    assert live.release(1.50, []) == (610.0, 500.0)
+
+
+def test_make_latest_points_back_at_an_earlier_selection():
+    first = save_selection(b"one", {"kind": "region", "rect": [1, 2, 3, 4]})
+    second = save_selection(b"two", {"kind": "target", "rect": [5, 6, 7, 8]})
+    assert latest_selection()["id"] == second["id"]
+    make_latest(first)
+    latest = latest_selection()
+    assert latest == first and Path(latest["image"]).read_bytes() == b"one"
+    assert len(list(config.selections_dir().glob("*.json"))) == 2  # nothing new was written
 
 
 def test_box_size_and_clamping():

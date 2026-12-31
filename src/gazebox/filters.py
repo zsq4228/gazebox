@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 
 import numpy as np
 
@@ -48,28 +49,60 @@ class OneEuroFilter:
         return self._x.copy()
 
 
+FOLLOW_MODES = ("steady", "drag")
+# How many (t, centre) entries the box remembers: a few seconds of frames.
+TRACK_LEN = 256
+
+
 class StickyBox:
-    """A box centre that ignores gaze inside a dead zone and is dragged by its edge.
+    """A box centre that stays put while the gaze moves around inside a dead zone.
 
     A box that tracks every tiny eye movement pulls the eyes after it, and the
     eyes pull it further. With a dead zone the box stays still while you look
     around inside it.
+
+    `follow` says what happens once the gaze is outside the dead zone:
+
+      "steady"  the centre jumps to the gaze, so the box re-centres on what is
+                being looked at
+      "drag"    the box is pulled along by its edge and trails the gaze by the
+                dead zone
+
+    Updates that carry a time are remembered, so `at(t)` can say where the box
+    was a moment ago.
     """
 
-    def __init__(self, dead_zone: float):
+    def __init__(self, dead_zone: float, follow: str = "steady"):
+        if follow not in FOLLOW_MODES:
+            raise ValueError(f"box_follow must be one of {', '.join(FOLLOW_MODES)}; got {follow!r}")
         self.dead_zone = dead_zone
+        self.follow = follow
         self.center: np.ndarray | None = None
+        self.track: deque[tuple[float, np.ndarray]] = deque(maxlen=TRACK_LEN)
 
     def reset(self) -> None:
         self.center = None
+        self.track.clear()
 
-    def update(self, p) -> np.ndarray:
+    def update(self, p, t: float | None = None) -> np.ndarray:
         p = np.asarray(p, dtype=float)
         if self.center is None:
             self.center = p.copy()
-            return self.center.copy()
-        d = p - self.center
-        dist = float(np.linalg.norm(d))
-        if dist > self.dead_zone:
-            self.center = self.center + d * (1 - self.dead_zone / dist)
+        else:
+            d = p - self.center
+            dist = float(np.linalg.norm(d))
+            if dist > self.dead_zone:
+                if self.follow == "drag":
+                    self.center = self.center + d * (1 - self.dead_zone / dist)
+                else:
+                    self.center = p.copy()
+        if t is not None:
+            self.track.append((t, self.center.copy()))
         return self.center.copy()
+
+    def at(self, t: float) -> np.ndarray | None:
+        """Where the centre was at time `t`, or None if the box did not exist yet."""
+        for when, center in reversed(self.track):
+            if when <= t:
+                return center.copy()
+        return None

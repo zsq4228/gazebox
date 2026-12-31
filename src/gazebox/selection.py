@@ -11,8 +11,15 @@ from typing import Iterable
 import numpy as np
 
 from gazebox import config
+from gazebox.filters import StickyBox
 
 KEEP_SELECTIONS = 50
+# A median over fewer samples than this is too easily one stray frame.
+MIN_SETTLE_SAMPLES = 3
+# What to read when the window holds too few samples: the last few frames, from
+# no earlier than about two frames (at 30 fps) before the window may start.
+FALLBACK_SAMPLES = 4
+FALLBACK_REACH_S = 0.06
 
 
 @dataclass(frozen=True)
@@ -37,21 +44,107 @@ def settle_point(
     release_t: float,
     window: float,
     skip: float,
+    not_before: float | None = None,
+    fallback: bool = True,
 ) -> tuple[float, float] | None:
     """Median gaze over [release - skip - window, release - skip].
 
-    Falls back to the last few samples if the window is empty (e.g. a dropped
-    camera frame or a blink at the wrong moment).
+    `history` is (t, x, y) in time order. `not_before` keeps the window inside
+    the hold: it never starts earlier, however short the hold was, so a quick
+    look-press-release cannot return where the eyes were before the key went
+    down.
+
+    With too few samples in the window (a short hold, a blink, a dropped frame)
+    the last few samples up to `release_t` are used instead. With `not_before`
+    set these start at most two camera frames before it, and when there are
+    none the answer is None: gaze from before the press is never used. With
+    `fallback` off, too few samples in the window means None straight away.
     """
     history = list(history)
     lo, hi = release_t - skip - window, release_t - skip
+    floor = float("-inf")
+    if not_before is not None:
+        lo = max(lo, not_before)
+        floor = not_before - FALLBACK_REACH_S
     pts = [(x, y) for t, x, y in history if lo <= t <= hi]
-    if not pts:
-        pts = [(x, y) for _, x, y in history[-5:]]
+    if len(pts) < MIN_SETTLE_SAMPLES:
+        if not fallback:
+            return None
+        pts = [(x, y) for t, x, y in history if floor <= t <= release_t][-FALLBACK_SAMPLES:]
     if not pts:
         return None
+    if len(pts) % 2 == 0:
+        # NumPy averages the two middle values of an even count. When the samples
+        # are split between two fixations that average is a place the user never
+        # looked at, so leave out the oldest sample and let the newer side win.
+        pts = pts[1:]
     mx, my = np.median(np.array(pts), axis=0)
     return float(mx), float(my)
+
+
+class LiveBox:
+    """Where the box sits during one hold of the key, and which box a release captures.
+
+    The box on screen and the capture come from the same estimate, so the user
+    gets the box they saw. It is pure: times and gaze samples in, centres out.
+    """
+
+    def __init__(self, dead_zone: float, window: float, skip: float, lead: float, follow: str = "steady"):
+        self.sticky = StickyBox(dead_zone, follow)
+        self.window = window
+        self.skip = skip
+        self.lead = lead
+        self.press_t = 0.0
+
+    def press(self, press_t: float) -> None:
+        """Start a new hold. Gaze from before `press_t + lead` is never read."""
+        self.press_t = press_t
+        self.sticky.reset()
+
+    def frame(
+        self,
+        now: float,
+        raw: Iterable[tuple[float, float, float]],
+        smoothed: tuple[float, float] | None = None,
+    ) -> tuple[float, float] | None:
+        """The centre of the box to paint at `now`, or None while there is no estimate yet.
+
+        `raw` is the unfiltered (t, x, y) history. A "steady" box sits on its
+        windowed median, which already smooths; filtering first would only add
+        lag. The box does not appear before a few frames from inside the hold
+        have arrived: a first guess from the frames around the key press is
+        often where the eyes were on their way from, and a release shortly
+        after would capture that guess. Once a full window has gone by, or a
+        box is up, whatever frames there are will do (a slow camera, a blink).
+
+        A "drag" box follows `smoothed`, the filtered latest sample.
+        """
+        if self.sticky.follow == "drag":
+            estimate = smoothed
+        else:
+            not_before = self.press_t + self.lead
+            sparse_ok = self.sticky.center is not None or now > not_before + self.window
+            estimate = settle_point(raw, now, self.window, 0.0, not_before=not_before, fallback=sparse_ok)
+        if estimate is not None:
+            self.sticky.update(estimate, now)
+        if self.sticky.center is None:
+            return None
+        return float(self.sticky.center[0]), float(self.sticky.center[1])
+
+    def release(self, t: float, raw: Iterable[tuple[float, float, float]]) -> tuple[float, float] | None:
+        """The centre to capture when the key comes up at `t`.
+
+        That is the box that was on screen `skip` seconds earlier, because the
+        eyes often leave just as the key comes up. A box that had been up for
+        less than that is taken as it stands: nobody has reacted to it yet. If
+        no box was painted at all, fall back to the median inside the hold.
+        """
+        centre = self.sticky.at(t - self.skip)
+        if centre is None:
+            centre = self.sticky.center
+        if centre is None:
+            return settle_point(raw, t, self.window, self.skip, not_before=self.press_t + self.lead)
+        return float(centre[0]), float(centre[1])
 
 
 def box_size(error_px: float | None, scale: float, lo: int, hi: int, default: int) -> int:
@@ -87,12 +180,18 @@ def save_selection(png: bytes, meta: dict) -> dict:
         **meta,
     }
     (folder / f"{sel_id}.json").write_text(json.dumps(record, indent=2, ensure_ascii=False))
+    make_latest(record)
+    _prune(folder)
+    return record
+
+
+def make_latest(record: dict) -> None:
+    """Point latest.json at a selection that is already saved."""
     latest = config.latest_path()
+    latest.parent.mkdir(parents=True, exist_ok=True)
     tmp = latest.with_suffix(".tmp")
     tmp.write_text(json.dumps(record, indent=2, ensure_ascii=False))
     tmp.replace(latest)
-    _prune(folder)
-    return record
 
 
 def _prune(folder: Path) -> None:

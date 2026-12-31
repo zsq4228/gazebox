@@ -1,10 +1,11 @@
 """Hold-to-select, tap-to-cycle key handling.
 
   hold the key         a box follows your gaze; release to select the region
-  tap the key          (while reviewing AI candidates) highlight the next one
+  tap the key          (while AI candidates are on screen) take the next one
                        (otherwise) dismiss the marker left by the last selection
-  wait                 (while reviewing) the highlighted candidate is accepted
-  Esc                  cancel
+  Esc                  cancel; while candidates are on screen, back to the whole region
+  another key during   the hold is dropped: right Option plus a letter is typing,
+  a hold               not a selection
 
 The state machine is pure (timestamps in, actions out) so it can be tested
 without a keyboard. KeyListener feeds it from pynput.
@@ -13,15 +14,20 @@ without a keyboard. KeyListener feeds it from pynput.
 from __future__ import annotations
 
 import enum
+import math
 import queue
 import time
+
+# Auto-repeat sends the key-downs of a held key closer together than this. A
+# key-down after a longer silence is a new press.
+REPEAT_GAP_S = 2.0
 
 
 class Action(enum.Enum):
     SELECT_START = "select_start"
     SELECT_END = "select_end"
     NEXT = "next"
-    CONFIRM = "confirm"
+    REVIEW_END = "review_end"
     CANCEL = "cancel"
     DISMISS = "dismiss"
 
@@ -33,32 +39,49 @@ class State(enum.Enum):
 
 
 class HoldTapMachine:
-    def __init__(self, min_hold: float, review_timeout: float):
+    def __init__(self, min_hold: float, review_timeout: float, max_hold: float = 15.0):
         self.min_hold = min_hold
         self.review_timeout = review_timeout
+        # A hold this long is dropped. Key-ups do get lost (pynput reports the
+        # release of right Option as a press while left Option is down), and the
+        # box must not follow the eyes for ever.
+        self.max_hold = max_hold
         self.reset()
 
     def reset(self) -> None:
         self.state = State.IDLE
+        self.press_t = 0.0  # when the key went down for the current (or latest) hold
         self._prev = State.IDLE
-        self._start = 0.0
         self._started = False
         self._deadline = 0.0
+        self._dropped = False  # the hold was dropped while the key was still down
+        self._last_down = -math.inf
+
+    @property
+    def holding(self) -> bool:
+        """The key is down and the press has not been dropped."""
+        return self.state is State.HOLDING
 
     @property
     def selecting(self) -> bool:
         return self.state is State.HOLDING and self._started
 
     def key_down(self, t: float) -> list[Action]:
-        if self.state is State.HOLDING:  # key auto-repeat
+        repeat = t - self._last_down <= REPEAT_GAP_S
+        self._last_down = t
+        if self.state is State.HOLDING:  # key auto-repeat; press_t stays where it was
             return []
+        if self._dropped and repeat:  # still the press that was dropped
+            return []
+        self._dropped = False
         self._prev = self.state
         self.state = State.HOLDING
-        self._start = t
+        self.press_t = t
         self._started = False
         return []
 
     def key_up(self, t: float) -> list[Action]:
+        self._dropped = False
         if self.state is not State.HOLDING:
             return []
         if self._started:
@@ -71,19 +94,30 @@ class HoldTapMachine:
         self.state = State.IDLE
         return [Action.DISMISS]
 
+    def other_key(self, t: float) -> list[Action]:
+        """Another key went down while ours is held: a chord, so not a selection."""
+        if self.state is not State.HOLDING:
+            return []
+        return self._drop()
+
     def escape(self, t: float) -> list[Action]:
         if self.state is State.IDLE:
             return []
+        if self.state is State.HOLDING:
+            self._dropped = True
         self.state = State.IDLE
         return [Action.CANCEL]
 
     def tick(self, t: float) -> list[Action]:
-        if self.state is State.HOLDING and not self._started and t - self._start >= self.min_hold:
-            self._started = True
-            return [Action.SELECT_START]
+        if self.state is State.HOLDING:
+            if t - self.press_t >= self.max_hold:
+                return self._drop()
+            if not self._started and t - self.press_t >= self.min_hold:
+                self._started = True
+                return [Action.SELECT_START]
         if self.state is State.REVIEW and t >= self._deadline:
             self.state = State.IDLE
-            return [Action.CONFIRM]
+            return [Action.REVIEW_END]
         return []
 
     def enter_review(self, t: float) -> None:
@@ -91,6 +125,17 @@ class HoldTapMachine:
         if self.state is State.IDLE:
             self.state = State.REVIEW
             self._deadline = t + self.review_timeout
+
+    def _drop(self) -> list[Action]:
+        """Give up the current hold. The key is still down, so it is ignored until it comes up."""
+        self._dropped = True
+        if self._started:
+            self.state = State.IDLE
+            return [Action.CANCEL]
+        # Nothing had started yet: carry on as if the key had not been pressed,
+        # so the key-up is not taken for a tap.
+        self.state = self._prev
+        return []
 
 
 def resolve_key(name: str):
@@ -104,7 +149,11 @@ def resolve_key(name: str):
 
 
 class KeyListener:
-    """Global key listener. Pushes ("down"|"up"|"esc", monotonic time) onto a queue.
+    """Global key listener. Pushes ("down"|"up"|"esc"|"other", monotonic time) onto a queue.
+
+    "other" says that some other key went down while ours was held, once per
+    press. Which key it was is compared with ours and with Esc and then
+    forgotten: it is never stored, queued or logged.
 
     On macOS the terminal running gazebox needs Accessibility and Input
     Monitoring permission, or no events arrive.
@@ -112,23 +161,32 @@ class KeyListener:
 
     def __init__(self, key_name: str, events: "queue.SimpleQueue[tuple[str, float]]"):
         self._target = resolve_key(key_name)
+        self._esc = None  # set in start(), where pynput is imported
         self._events = events
         self._listener = None
+        self._held = False  # our key is down and no other key has been reported for this press
+
+    def _on_press(self, key) -> None:
+        now = time.monotonic()
+        if key == self._target:
+            self._held = True
+            self._events.put(("down", now))
+        elif self._esc is not None and key == self._esc:
+            self._events.put(("esc", now))
+        elif self._held:
+            self._held = False
+            self._events.put(("other", now))
+
+    def _on_release(self, key) -> None:
+        if key == self._target:
+            self._held = False
+            self._events.put(("up", time.monotonic()))
 
     def start(self) -> None:
         from pynput import keyboard
 
-        def on_press(key):
-            if key == self._target:
-                self._events.put(("down", time.monotonic()))
-            elif key == keyboard.Key.esc:
-                self._events.put(("esc", time.monotonic()))
-
-        def on_release(key):
-            if key == self._target:
-                self._events.put(("up", time.monotonic()))
-
-        self._listener = keyboard.Listener(on_press=on_press, on_release=on_release)
+        self._esc = keyboard.Key.esc
+        self._listener = keyboard.Listener(on_press=self._on_press, on_release=self._on_release)
         self._listener.daemon = True
         self._listener.start()
 

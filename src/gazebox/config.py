@@ -70,7 +70,14 @@ class Settings:
     hotkey: str = "alt_r"
     # A press shorter than this is a tap, not a selection.
     min_hold_s: float = 0.18
-    # In review mode, the highlighted candidate is accepted after this much idle time.
+    # A hold longer than this is dropped. If a key-up gets lost, the box must not
+    # follow the eyes for ever.
+    max_hold_s: float = 15.0
+    # Another key pressed during a hold drops the hold: right Option plus a letter
+    # types an accented character, and that is typing, not a selection.
+    chord_cancel: bool = True
+    # With --snap the first candidate is taken at once. The others stay on screen,
+    # one tap away, until this long after the last tap.
     review_timeout_s: float = 2.0
     # The box side is box_scale x 2 x the calibration error, clamped to [box_min, box_max].
     box_scale: float = 1.5
@@ -80,10 +87,19 @@ class Settings:
     # The box only moves once gaze leaves a dead zone of this fraction of its side.
     # This keeps the eyes from chasing the box.
     sticky_ratio: float = 0.25
-    # At release, take the median gaze over this window, skipping the last few ms
-    # (the eyes often move away just as the key comes up).
+    # How the box moves once gaze has left the dead zone.
+    #   "steady"  it jumps to where the gaze has settled, about 0.2 s after the eyes land
+    #   "drag"    it is pulled along by its edge at once and trails the gaze
+    # Either way, a release captures the box that was on screen.
+    box_follow: str = "steady"
+    # A steady box sits on the median gaze over this window. A release captures
+    # the box that was on screen settle_skip_s earlier, because the eyes often
+    # move away just as the key comes up.
     settle_window_s: float = 0.35
     settle_skip_s: float = 0.08
+    # Gaze from the first moments of a hold is not used: people press before
+    # their eyes have landed (about 80 ms), and the camera is about two frames behind.
+    settle_lead_s: float = 0.14
     # Ask Claude to pick the most likely target inside the box.
     snap: bool = False
     model: str = "claude-opus-5-5"

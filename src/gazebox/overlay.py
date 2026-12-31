@@ -25,7 +25,7 @@ class OverlayState:
     candidates: list[tuple[Rect, str]] = field(default_factory=list)
     active: int = 0
     status: str = ""
-    flash: Rect | None = None  # brief green confirmation
+    flash: Rect | None = None  # green box on what was just captured, or on the AI candidate taken
     pin: Rect | None = None  # marker left on the selection for screen agents (--pin / --skydive)
     gaze: tuple[float, float] | None = None  # debug dot (--show-gaze)
 
@@ -82,21 +82,35 @@ class Overlay(QWidget):
             p.setPen(QPen(QColor(ACCENT.red(), ACCENT.green(), ACCENT.blue(), 150), 1.5))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(r, 6, 6)
+        marked_label = ""
         if s.candidates:
             rect, label = s.candidates[s.active]
             region_offset = s.region or Rect(0, 0, 0, 0)
-            r = self._q(Rect(region_offset.x + rect.x, region_offset.y + rect.y, rect.w, rect.h))
-            self._box(p, r, ACCENT, 3, 45)
-            self._pill(p, r, f"{s.active + 1}/{len(s.candidates)}  {label}")
+            chosen = Rect(region_offset.x + rect.x, region_offset.y + rect.y, rect.w, rect.h)
+            text = f"{s.active + 1}/{len(s.candidates)}  {label}"
+            if chosen == s.pin:
+                # The marker frames this candidate, and its tag sits where the
+                # label would go. The label goes beside the tag instead.
+                marked_label = text
+            else:
+                if chosen != s.flash:  # the green box below already frames it
+                    self._box(p, self._q(chosen), ACCENT, 3, 45)
+                self._pill(p, self._q(chosen), text)
         if s.flash is not None:
             self._box(p, self._q(s.flash), CONFIRM, 3, 40)
         if s.pin is not None:
-            self._marker(p, self._q(s.pin))
+            tag = self._marker(p, self._q(s.pin))
+            if marked_label:
+                self._pill_beside(p, tag, marked_label)
         if s.status:
             anchor = s.region or s.box or s.flash or s.pin
             if anchor is not None:
                 q = self._q(anchor)
                 self._pill(p, QRectF(q.left(), q.bottom() + 36, q.width(), 0), s.status)
+            else:
+                # Nothing to hang the text on (no gaze, so no box): the middle of the screen.
+                text, w, h = self._pill_size(s.status)
+                self._draw_pill(p, (self.width() - w) / 2, (self.height() - h) / 2, w, h, text)
         if s.gaze is not None:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(255, 59, 48, 180))
@@ -111,12 +125,12 @@ class Overlay(QWidget):
         p.setBrush(fill)
         p.drawRoundedRect(r, 10, 10)
 
-    def _marker(self, p: QPainter, r: QRectF) -> None:
+    def _marker(self, p: QPainter, r: QRectF) -> QRectF:
         """A frame and a tag that a model watching the screen can pick out.
 
         No fill, so what is inside stays readable. The white line under the
         coloured one keeps the frame visible on light and dark backgrounds, and
-        the colour is one that app UIs rarely use.
+        the colour is one that app UIs rarely use. Returns where the tag went.
         """
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(QColor(255, 255, 255, 235), 8))
@@ -124,10 +138,25 @@ class Overlay(QWidget):
         p.setPen(QPen(MARK, 4))
         p.drawRoundedRect(r, 10, 10)
 
+        tag = self._tag_rect(r)
+        p.setPen(QPen(QColor(255, 255, 255, 235), 2))
+        p.setBrush(MARK)
+        p.drawRoundedRect(tag, 6, 6)
+        p.setPen(TEXT)
+        p.setFont(self._tag_font())
+        p.drawText(tag, Qt.AlignmentFlag.AlignCenter, MARKER_TAG)
+        return tag
+
+    @staticmethod
+    def _tag_font() -> QFont:
         font = QFont()
         font.setPointSize(13)
         font.setBold(True)
-        fm = QFontMetrics(font)
+        return font
+
+    def _tag_rect(self, r: QRectF) -> QRectF:
+        """Where the marker's tag goes for a frame at `r`."""
+        fm = QFontMetrics(self._tag_font())
         w, h = fm.horizontalAdvance(MARKER_TAG) + 18, fm.height() + 8
         # The tag goes outside the frame so it never covers what was selected:
         # above it, or below when the frame touches the top of the screen.
@@ -137,27 +166,53 @@ class Overlay(QWidget):
         if y + h > self.height() - 2:  # a frame as tall as the screen: inside is all that is left
             x, y = r.left() + 8, r.top() + 8
         x = max(2.0, min(x, self.width() - w - 2.0))
-        tag = QRectF(x, y, w, h)
-        p.setPen(QPen(QColor(255, 255, 255, 235), 2))
-        p.setBrush(MARK)
-        p.drawRoundedRect(tag, 6, 6)
-        p.setPen(TEXT)
-        p.setFont(font)
-        p.drawText(tag, Qt.AlignmentFlag.AlignCenter, MARKER_TAG)
+        return QRectF(x, y, w, h)
 
     def _pill(self, p: QPainter, anchor: QRectF, text: str) -> None:
-        font = QFont()
-        font.setPointSize(13)
-        p.setFont(font)
-        fm = QFontMetrics(font)
-        text = fm.elidedText(text, Qt.TextElideMode.ElideRight, 520)
-        w, h = fm.horizontalAdvance(text) + 20, fm.height() + 10
+        text, w, h = self._pill_size(text)
         x = anchor.left()
         y = anchor.top() - h - 6
         if y < 4:  # no room above: put it below
             y = anchor.bottom() + 6
         x = max(4.0, min(x, self.width() - w - 4.0))
         y = max(4.0, min(y, self.height() - h - 4.0))
+        self._draw_pill(p, x, y, w, h, text)
+
+    def _pill_beside(self, p: QPainter, tag: QRectF, text: str) -> None:
+        """A pill on the same line as the marker's tag, never on top of it.
+
+        A model watching the screen finds the selection by that tag, so it has
+        to stay readable. The pill goes to the right of the tag, or to the left
+        when there is more room there, and is cut short to fit.
+        """
+        gap, edge = 6.0, 4.0
+        right = self.width() - edge - (tag.right() + gap)
+        left = tag.left() - gap - edge
+        text, w, h = self._pill_size(text)
+        if w > right and left > right:
+            text, w, h = self._pill_size(text, max_width=left)
+            x = tag.left() - gap - w
+        else:
+            text, w, h = self._pill_size(text, max_width=right)
+            x = tag.right() + gap
+        if not text or w > max(left, right):
+            return  # no room on either side: the tag matters more than the label
+        self._draw_pill(p, x, tag.center().y() - h / 2, w, h, text)
+
+    @staticmethod
+    def _pill_font() -> QFont:
+        font = QFont()
+        font.setPointSize(13)
+        return font
+
+    def _pill_size(self, text: str, max_width: float = 540.0) -> tuple[str, float, float]:
+        """The text cut to fit a pill at most `max_width` wide, and the pill's size."""
+        fm = QFontMetrics(self._pill_font())
+        text = fm.elidedText(text, Qt.TextElideMode.ElideRight, int(max(0.0, min(max_width, 540.0) - 20)))
+        return text, fm.horizontalAdvance(text) + 20, fm.height() + 10
+
+    def _draw_pill(self, p: QPainter, x: float, y: float, w: float, h: float, text: str) -> None:
+        p.setFont(self._pill_font())
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(PILL)
         p.drawRoundedRect(QRectF(x, y, w, h), h / 2, h / 2)
