@@ -7,7 +7,11 @@ learns how the marker looks by watching the real overlay paint.
 
 from __future__ import annotations
 
+import dataclasses
+import html
 import importlib.util
+import json
+import math
 import re
 import shutil
 import struct
@@ -36,8 +40,14 @@ BUDGET = {
     "social-preview.png": 1_000_000,
 }
 SVGS = [name for name in BUDGET if name.endswith(".svg")]
+RASTERS = [name for name in BUDGET if name.endswith(".png")]
+INPUTS = "raster-inputs.json"  # what the two PNGs were drawn from
 MARK = "#%02x%02x%02x" % tuple(config.MARKER_RGB)
 SCREEN = (1440, 900)  # the reference screen the figures are drawn for
+HERO_SHOWN_AT = 840  # the width the README gives the hero, in CSS pixels
+READABLE_PX = 9.5  # text smaller than this on the page can be guessed at but not read
+LAYERS = {"gaze", "gaze-move", "key-down", "box", "box-move", "mark", "callout", "say", "agent"}
+MOVES = {"gaze-move", "box-move"}  # layers that change place, not opacity
 
 
 def read(name: str) -> str:
@@ -56,6 +66,64 @@ def png_size(path: Path) -> tuple[int, int]:
 
 def run_script(*args: str, script: Path = SCRIPT) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True, timeout=120)
+
+
+def first_sentence_of_description(pyproject: Path = ROOT / "pyproject.toml") -> str:
+    found = re.search(r'(?m)^description\s*=\s*"(.*)"\s*$', pyproject.read_text(encoding="utf-8"))
+    return re.split(r"(?<=[.!?])\s", found.group(1).strip(), maxsplit=1)[0]
+
+
+# ---- reading hero.svg ------------------------------------------------------
+
+
+def hero_layers(root: ET.Element) -> dict[str, ET.Element]:
+    """The animated layers, by the class the CSS finds them with."""
+    return {g.get("class"): g for g in root.iter(SVG + "g") if g.get("class")}
+
+
+def by_id(root: ET.Element, name: str) -> ET.Element:
+    return next(node for node in root.iter() if node.get("id") == name)
+
+
+def box_of(node: ET.Element) -> tuple[float, float, float, float]:
+    return tuple(float(node.get(k)) for k in ("x", "y", "width", "height"))
+
+
+def hero_frame(root: ET.Element) -> tuple[float, float, float, float]:
+    """The marker's frame, in pixels of the sketched screen."""
+    frames = [r for r in root.iter(SVG + "rect") if r.get("stroke") == MARK and r.get("fill") == "none"]
+    assert len(frames) == 1
+    return box_of(frames[0])
+
+
+def hero_gaze(root: ET.Element) -> tuple[float, float]:
+    """Where the eye rests in the still picture, in pixels of the sketched screen."""
+    centres = {(float(c.get("cx")), float(c.get("cy"))) for c in hero_layers(root)["gaze"].iter(SVG + "circle")}
+    assert len(centres) == 1
+    return centres.pop()
+
+
+def scale_on(root: ET.Element, node: ET.Element) -> float:
+    """How much larger than the figure's own units the node is drawn: every scale() above it."""
+    parent = {child: above for above in root.iter() for child in above}
+    k = 1.0
+    while node in parent:
+        node = parent[node]
+        for factor in re.findall(r"scale\(([\d.]+)\)", node.get("transform") or ""):
+            k *= float(factor)
+    return k
+
+
+def sketch_rects(node: ET.Element) -> list[tuple[float, float, float, float]]:
+    """The bars and panels of the sketched screen: every rect outside the animated layers."""
+    out = []
+    for child in node:
+        if child.get("class"):
+            continue
+        if child.tag == SVG + "rect":
+            out.append(box_of(child))
+        out += sketch_rects(child)
+    return out
 
 
 # ---- the files in docs/assets ---------------------------------------------
@@ -93,40 +161,116 @@ def test_raster_figures_have_the_expected_shape():
     assert width == 1440 and height % 2 == 0  # 720 logical pixels at 2x
 
 
+def test_assets_readme_describes_marker_png_as_it_is():
+    row = next(line for line in read("README.md").splitlines() if line.startswith("| `marker.png`"))
+    # The file is 2x and shown at half its width, so the marker is the size it has on screen, not double.
+    assert "twice" not in row and "| 720 px |" in row
+    assert f"{png_size(ASSETS / 'marker.png')[0]} px wide" in row
+
+
 def test_marker_colour_and_tag_come_from_config():
     for name in ("logo.svg", "hero.svg", "box-scale.svg"):
         assert MARK in read(name), f"{name} does not use the marker colour"
     texts = [node.text for node in tree("hero.svg").iter(SVG + "text")]
     assert config.MARKER_TAG in texts
-    # The tag is the only place the name appears in the drawing, so a stale copy would show here.
-    assert [t for t in texts if t and "gazebox" in t] == [config.MARKER_TAG]
+    # The tag is the only thing in the drawing that carries the name, so a stale copy would show here.
+    assert {t for t in texts if t and "gazebox" in t} == {config.MARKER_TAG}
 
 
 def test_hero_shows_the_marker_at_its_true_size_on_the_screen():
     root = tree("hero.svg")
-    frames = [r for r in root.iter(SVG + "rect") if r.get("stroke") == MARK and r.get("fill") == "none"]
-    assert len(frames) == 1
-    w, h = float(frames[0].get("width")), float(frames[0].get("height"))
+    _, _, w, h = hero_frame(root)
     # No bigger than the box can be, no smaller than it can be: not a tight box around one button.
     s = config.Settings()
     assert s.box_min <= w <= SCREEN[0] and s.box_min <= h <= SCREEN[1]
-    # The overlay layers sit inside one group that scales the whole reference screen, sketch included.
-    scaled = [g for g in root.iter(SVG + "g") if "scale(" in (g.get("transform") or "")]
-    assert len(scaled) == 1 and frames[0] in list(scaled[0].iter())
+    # The overlay layers sit inside the one group that scales the whole reference screen, sketch included.
+    screen = by_id(root, "screen")
+    assert re.fullmatch(r"translate\([\d. ]+\) scale\([\d.]+\)", screen.get("transform"))
+    marker = hero_layers(root)["mark"]
+    assert marker in list(screen.iter()) and scale_on(root, marker) == scale_on(root, by_id(root, "target"))
+
+
+def test_hero_shows_where_the_eye_rests():
+    """Without a gaze point the picture is a box that moves by itself. The disc
+    is there in the still picture too, inside the region it chose."""
+    root = tree("hero.svg")
+    gaze = hero_layers(root)["gaze"]
+    assert gaze.get("opacity") is None and gaze in list(by_id(root, "screen").iter())
+    gx, gy = hero_gaze(root)
+    x, y, w, h = hero_frame(root)
+    assert x < gx < x + w and y < gy < y + h
+    # The overlay does not draw it, and the description says so.
+    assert "does not draw" in root.find(SVG + "desc").text
+
+
+def test_hero_box_is_as_far_off_as_the_example_error():
+    """The box is drawn around a webcam's estimate, not around the eye. A frame
+    that sat square on what was looked at would promise more than gazebox does."""
+    script = load_script()
+    root = tree("hero.svg")
+    x, y, w, h = hero_frame(root)
+    gx, gy = hero_gaze(root)
+    # box_around places the box on whole pixels, hence the tolerance.
+    assert math.hypot(x + w / 2 - gx, y + h / 2 - gy) == pytest.approx(script.EXAMPLE_ERROR_PX, abs=1.5)
+
+    block = [box_of(r) for r in by_id(root, "target").iter(SVG + "rect")]
+    left, top = min(b[0] for b in block), min(b[1] for b in block)
+    right, bottom = max(b[0] + b[2] for b in block), max(b[1] + b[3] for b in block)
+    assert left < gx < right and top < gy < bottom  # the eye is on the block
+    clear = min(left - x, x + w - right, top - y, y + h - bottom)
+    assert clear >= 12, "what was looked at must be whole inside the frame"
+    assert math.hypot((left + right) / 2 - (x + w / 2), (top + bottom) / 2 - (y + h / 2)) >= 40
+
+    # The frame is not fitted to anything: it cuts through lines of the text around the block,
+    # leaving part of each inside and part outside.
+    def touches(r):
+        return r[0] < x + w and r[0] + r[2] > x and r[1] < y + h and r[1] + r[3] > y
+
+    def inside(r):
+        return x <= r[0] and r[0] + r[2] <= x + w and y <= r[1] and r[1] + r[3] <= y + h
+
+    cut = [r for r in sketch_rects(by_id(root, "screen")) if r not in block and touches(r) and not inside(r)]
+    assert len(cut) >= 2, "the frame should run through the text around the block"
+
+
+@pytest.mark.parametrize("w, h", [(360, 360), (300, 400), (450, 288), (640, 640), (240, 280)])
+def test_block_stays_inside_a_box_of_any_shape(w, h):
+    """The box is due to stop being square. Whatever its shape, the figures put
+    the eye on the block and the whole block inside the box, off to the side the
+    estimate missed on."""
+    script = load_script()
+    box = script.selection.Rect(500, 300, w, h)
+    (gx, gy), (bx, by) = script.gaze_under(box), script.block_under(box)
+    assert math.hypot(box.x + w / 2 - gx, box.y + h / 2 - gy) == pytest.approx(script.EXAMPLE_ERROR_PX)
+    assert bx <= gx <= bx + script.BLOCK_W and by <= gy <= by + script.BLOCK_H
+    clear = min(bx - box.x, box.x + w - (bx + script.BLOCK_W), by - box.y, box.y + h - (by + script.BLOCK_H))
+    assert clear >= script.BLOCK_CLEAR - 1e-6
+
+
+def test_hero_tag_can_be_read_at_the_width_the_readme_shows_it():
+    root = tree("hero.svg")
+    shown = HERO_SHOWN_AT / float(root.get("viewBox").split()[2])
+    sizes = [
+        float(t.get("font-size")) * scale_on(root, t) * shown
+        for t in root.iter(SVG + "text")
+        if t.text == config.MARKER_TAG
+    ]
+    assert max(sizes) >= READABLE_PX, f"the tag's text is {max(sizes):.1f} px on the page"
 
 
 def test_hero_rests_on_the_marked_state():
     """Without animation (reduced motion, or a renderer that ignores CSS) the
     picture must be the finished selection: marker and spoken phrase visible,
     live box and pressed key hidden."""
-    root = tree("hero.svg")
-    by_class = {g.get("class"): g for g in root.iter(SVG + "g") if g.get("class")}
-    assert set(by_class) == {"key-down", "box", "box-move", "mark", "say", "agent"}
+    by_class = hero_layers(tree("hero.svg"))
+    # The enlarged tag is only drawn while the tag itself is too small to read.
+    assert LAYERS - {"callout"} <= set(by_class) <= LAYERS
     for hidden in ("key-down", "box"):
         assert by_class[hidden].get("opacity") == "0"
-    for shown in ("mark", "say", "agent"):
+    for shown in set(by_class) - {"key-down", "box"}:
         assert by_class[shown].get("opacity") is None
-    assert by_class["box-move"].get("transform") is None  # the box rests where the marker is
+    for moved in MOVES:  # the box rests where the marker is, the eye on what it chose
+        assert by_class[moved].get("transform") is None
 
 
 def test_hero_animation_is_css_only_and_respects_reduced_motion():
@@ -138,13 +282,13 @@ def test_hero_animation_is_css_only_and_respects_reduced_motion():
     assert css.strip().endswith("}")
 
     animated = dict(re.findall(r"\.([\w-]+)\{animation:([\w-]+) 9s linear infinite\}", css))
-    assert set(animated) == {"key-down", "box", "box-move", "mark", "say", "agent"}
+    assert set(animated) == set(hero_layers(root))
     frames = dict(re.findall(r"@keyframes ([\w-]+)\{((?:[^{}]*\{[^{}]*\})+)\}", css))
     assert set(frames) == set(animated.values())
     for name, body in frames.items():
         stops = [float(p) for p in re.findall(r"([\d.]+)%\{", body)]
         assert stops[0] == 0 and stops[-1] == 100 and stops == sorted(stops), name
-        if name != "box-move":  # every layer is invisible where the loop wraps, so the wrap cannot be seen
+        if name not in MOVES:  # every layer is invisible where the loop wraps, so the wrap cannot be seen
             values = re.findall(r"opacity:([\d.]+)", body)
             assert values[0] == "0" and values[-1] == "0", name
 
@@ -173,40 +317,76 @@ def load_script():
 
 
 def test_hero_storyboard_state_by_state():
-    """The animation, read off the same keys the CSS is written from: clean
-    screen, key down, box appears and settles, key up, marker, phrase, agent."""
+    """The animation, read off the same keys the CSS is written from: the eye
+    is somewhere, key down, the box appears and follows the eye, key up, marker,
+    enlarged tag, phrase, agent."""
     script = load_script()
-    start, midway = (-480.0, -160.0), (-230.0, -75.0)
-    tracks = script.hero_tracks([start, midway])
+    look = [(-480.0, -90.0), (-40.0, -180.0)]  # where the eye is before each of its two moves
+    box = [(-482.0, -92.0), (-38.0, -183.0)]  # and the box
+    tracks = script.hero_tracks(look, box)
+    still = (0.0, 0.0)
+    fades = set(tracks) - MOVES
 
     def at(t):
         return {name: script.track_value(track, t) for name, track in tracks.items()}
 
     def visible(state):
-        return {name for name, v in state.items() if name != "box-move" and v == 1.0}
+        return {name for name in fades if state[name] == 1.0}
 
     def hidden(state):
-        return {name for name, v in state.items() if name != "box-move" and v == 0.0}
+        return {name for name in fades if state[name] == 0.0}
 
-    everything = set(tracks) - {"box-move"}
-    assert hidden(at(0.0)) == hidden(at(0.5)) == everything  # a clean screen to begin with
-    assert visible(at(0.8)) == {"key-down"}  # the key goes down before any box shows
-    assert visible(at(1.2)) == {"key-down", "box"} and at(1.2)["box-move"] == start
-    assert at(1.9)["box-move"] == midway  # one step on
-    settled = at(2.6)
-    assert visible(settled) == {"key-down", "box"} and settled["box-move"] == (0.0, 0.0)
-    assert hidden(at(3.15)) == everything  # key up: the box is gone while the region is captured
-    assert visible(at(3.6)) == {"mark"}  # the marker, where the box was
-    assert visible(at(4.8)) == {"mark", "say"}  # the phrase only once the marker is up
+    assert set(tracks) == LAYERS
+    assert hidden(at(0.0)) == fades and hidden(at(script.T_GAZE)) == fades  # a clean screen to begin with
+    assert visible(at(0.5)) == {"gaze"}  # the eye is on the screen before anything is pressed
+    assert visible(at(0.8)) == {"gaze", "key-down"}  # the key goes down before any box shows
+    held = at(1.2)
+    assert visible(held) == {"gaze", "key-down", "box"}
+    assert (held["gaze-move"], held["box-move"]) == (look[0], box[0])
+
+    # Each time, the eye has landed while the box is still where it was: the eye leads.
+    assert script.LOOK_S < script.BOX_LAG_S
+    for i, t in enumerate(script.T_LOOK):
+        landed = at(t + script.LOOK_S)
+        assert landed["gaze-move"] == (look + [still])[i + 1] and landed["box-move"] == box[i]
+        caught_up = at(t + script.BOX_LAG_S + script.BOX_MOVE_S)
+        assert caught_up["box-move"] == (box + [still])[i + 1]
+
+    settled = at(2.8)
+    assert visible(settled) == {"gaze", "key-down", "box"}
+    assert (settled["gaze-move"], settled["box-move"]) == (still, still)
+    assert visible(at(3.15)) == {"gaze"}  # key up: the box is gone while the region is captured
+    assert visible(at(3.5)) == {"gaze", "mark"}  # the marker, where the box was
+    assert visible(at(4.2)) == {"gaze", "mark", "callout"}  # then its tag, enlarged
+    assert visible(at(4.8)) == {"gaze", "mark", "callout", "say"}  # the phrase only once the marker is up
     spoken = at(6.0)
-    assert visible(spoken) == {"mark", "say", "agent"} and spoken["box-move"] == (0.0, 0.0)
-    assert hidden(at(8.9)) == hidden(at(script.LOOP_S)) == everything  # clean again where the loop wraps
+    assert visible(spoken) == fades - {"key-down", "box"}
+    assert (spoken["gaze-move"], spoken["box-move"]) == (still, still)
+    assert hidden(at(8.9)) == hidden(at(script.LOOP_S)) == fades  # clean again where the loop wraps
 
     # The still picture is the marked state.
     assert {name: script.track_value(track, None) for name, track in tracks.items()} == spoken
     for track in tracks.values():
         times = [t for t, _ in track["keys"]]
         assert times[0] == 0.0 and times[-1] == script.LOOP_S and times == sorted(times)
+
+
+def test_enlarged_tag_is_drawn_only_while_the_tag_is_too_small_to_read():
+    """The overlay's tag is due to grow. When its text reaches a readable size
+    at the README's width the callout has nothing left to do and goes away."""
+    pytest.importorskip("PySide6.QtSvg")
+    script = load_script()
+    marker = script.paint_overlay(pin=script.box_at((SCREEN[0] / 2, SCREEN[1] / 2)))
+    tag = next(p for p in marker if p.kind == "text")
+    on_page = script.HERO_SCALE * HERO_SHOWN_AT / script.HERO_W
+    assert script.HERO_SHOWN_AT == HERO_SHOWN_AT and script.READABLE_PX == READABLE_PX
+    assert (tag.size * on_page < READABLE_PX) == bool(script.tag_callout(marker))
+
+    def with_text_of(size: float):
+        return [dataclasses.replace(p, size=size) if p.kind == "text" else p for p in marker]
+
+    assert script.tag_callout(with_text_of(0.9 * READABLE_PX / on_page))
+    assert script.tag_callout(with_text_of(1.1 * READABLE_PX / on_page)) == []
 
 
 @pytest.fixture(scope="module")
@@ -232,6 +412,8 @@ def test_committed_figures_are_up_to_date(generated):
     """If this fails the code changed and the figures did not follow."""
     stale = [name for name in SVGS if (generated[0] / name).read_bytes() != (ASSETS / name).read_bytes()]
     assert not stale, f"{stale} out of date: run `python scripts/make_readme_assets.py --raster` and commit docs/assets"
+    # The PNGs differ from machine to machine with the fonts, so what is compared is what they were drawn from.
+    assert json.loads((generated[0] / INPUTS).read_text(encoding="utf-8")) == json.loads(read(INPUTS))
     assert run_script("--check").returncode == 0
 
 
@@ -240,35 +422,103 @@ def test_check_mode_notices_a_stale_figure(generated, tmp_path):
     shutil.copytree(generated[0], out)
     (out / "logo.svg").write_text(read("logo.svg").replace(MARK, "#000000"), encoding="utf-8")
     result = run_script("--check", "--out", str(out))
-    assert result.returncode == 1 and "logo.svg" in result.stdout and "hero.svg" not in result.stdout
+    assert result.returncode == 1 and "logo.svg" in result.stdout
+    assert not [name for name in BUDGET if name != "logo.svg" and name in result.stdout]
+
+
+def test_social_preview_says_what_the_project_says_of_itself():
+    assert json.loads(read(INPUTS))["social-preview.png"]["tagline"] == first_sentence_of_description()
+
+
+def test_readme_tagline_is_the_one_on_the_social_preview():
+    """The README's header sentence and the card GitHub shows for a shared link
+    are the same sentence. It lives in pyproject.toml; the card is drawn from there."""
+    header = re.search(r"<p><b>(.+?)</b></p>", (ROOT / "README.md").read_text(encoding="utf-8"))
+    if not header:
+        pytest.skip("README.md has no header sentence yet")
+    assert html.unescape(header.group(1)) == first_sentence_of_description(), (
+        "set `description` in pyproject.toml to the README's sentence, then run "
+        "`python scripts/make_readme_assets.py --raster`"
+    )
+
+
+def test_check_mode_notices_a_new_tagline(tmp_path):
+    """The social preview is the one figure that shows text from outside the
+    code. Change that text and the PNG is stale, though no SVG is."""
+    pytest.importorskip("PySide6.QtSvg")
+    for part in ("src", "scripts", "docs/assets"):
+        shutil.copytree(ROOT / part, tmp_path / part, ignore=shutil.ignore_patterns("__pycache__"))
+    script = tmp_path / "scripts" / "make_readme_assets.py"
+    shutil.copy(ROOT / "pyproject.toml", tmp_path)
+    assert run_script("--check", script=script).returncode == 0
+
+    text = (tmp_path / "pyproject.toml").read_text(encoding="utf-8")
+    text, n = re.subn(r'(?m)^description = ".*"$', 'description = "Select with your eyes. And more."', text)
+    assert n == 1
+    (tmp_path / "pyproject.toml").write_text(text, encoding="utf-8")
+    result = run_script("--check", script=script)
+    assert result.returncode == 1 and "social-preview.png" in result.stdout
+    assert not [name for name in BUDGET if name != "social-preview.png" and name in result.stdout]
+
+    assert run_script("--raster", script=script).returncode == 0
+    assert json.loads((tmp_path / "docs" / "assets" / INPUTS).read_text(encoding="utf-8"))["social-preview.png"] == {
+        **json.loads(read(INPUTS))["social-preview.png"],
+        "tagline": "Select with your eyes.",
+    }
+    assert run_script("--check", script=script).returncode == 0
 
 
 def test_generated_rasters_fit_their_budgets(generated):
     out = generated[0]
     assert png_size(out / "social-preview.png") == (1280, 640)
     assert png_size(out / "marker.png")[0] == 1440
-    for name in ("marker.png", "social-preview.png"):
+    for name in RASTERS:
         assert (out / name).stat().st_size <= BUDGET[name]
 
 
-def test_marker_png_is_the_real_overlay_on_both_backgrounds(generated):
+def marker_image(generated):
     from PySide6.QtGui import QImage
 
     image = QImage(str(generated[0] / "marker.png"))
+
+    def rgb(x: int, y: int) -> tuple[int, int, int]:
+        c = image.pixelColor(x, y)
+        return c.red(), c.green(), c.blue()
+
+    return image, rgb
+
+
+def test_marker_png_is_the_real_overlay_on_both_backgrounds(generated):
+    image, rgb = marker_image(generated)
     w, h = image.width(), image.height()
-    rgb = tuple(config.MARKER_RGB)
+    mark = tuple(config.MARKER_RGB)
 
     def marked(x: int) -> int:
         """Rows in column x painted in the exact marker colour."""
-        return sum(
-            (image.pixelColor(x, y).red(), image.pixelColor(x, y).green(), image.pixelColor(x, y).blue()) == rgb
-            for y in range(h)
-        )
+        return sum(rgb(x, y) == mark for y in range(h))
 
-    light, dark = image.pixelColor(4, h // 2), image.pixelColor(w - 5, h // 2)
+    # The sketched page is inset in the card; its top corners are clear of the sketch.
+    light, dark = image.pixelColor(64, 64), image.pixelColor(w - 65, 64)
     assert light.lightness() > 200 and dark.lightness() < 60
     # The frame's top and bottom edges cross both halves.
     assert marked(w // 2 - 100) >= 8 and marked(w // 2 + 100) >= 8
+
+
+def test_marker_png_sits_on_the_card_the_other_figures_use(generated):
+    """A page that ran to the edge of the picture would melt into GitHub's own
+    page: the light half on the light theme, the dark half on the dark one."""
+    script = load_script()
+    image, rgb = marker_image(generated)
+    w, h = image.width(), image.height()
+    card = tuple(int(script.CARD[i : i + 2], 16) for i in (1, 3, 5))
+    for x, y in ((8, h // 2), (w - 9, h // 2), (w // 4, 8), (3 * w // 4, 8), (w // 4, h - 9), (3 * w // 4, h - 9)):
+        assert rgb(x, y) == card, f"({x}, {y}) is not the card"
+    for x, y in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):  # rounded like the others
+        assert image.pixelColor(x, y).alpha() == 0
+    # Cropped to the marker: from the top of its tag to the bottom of its frame, plus the page's margin and the card's.
+    box = script.box_at((SCREEN[0] / 2, SCREEN[1] / 2))
+    marker_h = box.y + box.h - script.extent(script.paint_overlay(pin=box))[0]
+    assert h / 2 <= marker_h + 90
 
 
 def test_figures_follow_the_code(tmp_path):

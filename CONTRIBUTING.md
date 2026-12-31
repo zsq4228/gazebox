@@ -30,7 +30,7 @@ The pictures in the README are drawn from the code by one script:
 python scripts/make_readme_assets.py --raster
 ```
 
-Run it after changing how the box or the marker looks, the calibration dots, or the box size, and commit what it writes to `docs/assets`. The tests fail when the figures no longer match the code. [docs/assets/README.md](docs/assets/README.md) describes each file.
+Run it after changing how the box or the marker looks, the calibration dots, the box size, or the `description` in `pyproject.toml`, and commit what it writes to `docs/assets`. The tests fail when the figures no longer match the code. [docs/assets/README.md](docs/assets/README.md) describes each file.
 
 ## Report an accuracy problem
 

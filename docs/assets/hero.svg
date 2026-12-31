@@ -1,18 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 780" width="1200" height="780" role="img" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
 <title id="title">How gazebox is used</title>
-<desc id="desc">Illustration. On a sketched screen, a blue box follows the gaze while the right option key is held and settles on a block of content. When the key is released the region stays marked with a magenta frame tagged “gazebox: this”. The words “click this” are then spoken to Skydive.</desc>
+<desc id="desc">Illustration. On a sketched screen, a grey disc shows where the eye rests; it is part of the illustration, and gazebox does not draw it. While the right option key is held, a blue box follows the disc in steps, a little to one side of it, because a webcam's estimate of the gaze is that far off. The eye comes to rest on a block of content. When the key is released, the region stays marked with a magenta frame tagged “gazebox: this”: the block is inside the frame, away from its middle, and the frame cuts through the text around it. The tag is shown a second time, enlarged, so that it can be read. The words “click this” are then spoken to Skydive.</desc>
 <style>
 @media (prefers-reduced-motion: no-preference){
+  .gaze{animation:gaze 9s linear infinite}
+  .gaze-move{animation:gaze-move 9s linear infinite}
   .key-down{animation:key-down 9s linear infinite}
   .box{animation:box 9s linear infinite}
   .box-move{animation:box-move 9s linear infinite}
   .mark{animation:mark 9s linear infinite}
+  .callout{animation:callout 9s linear infinite}
   .say{animation:say 9s linear infinite}
   .agent{animation:agent 9s linear infinite}
+  @keyframes gaze{0%{opacity:0} 2.22%{opacity:0} 4.44%{opacity:1} 93.33%{opacity:1} 97.78%{opacity:0} 100%{opacity:0}}
+  @keyframes gaze-move{0%{transform:translate(-482.07px,-82.13px)} 15.56%{transform:translate(-482.07px,-82.13px)} 16.89%{transform:translate(-38.07px,-179.13px)} 23.33%{transform:translate(-38.07px,-179.13px)} 24.67%{transform:translate(0px,0px)} 100%{transform:translate(0px,0px)}}
   @keyframes key-down{0%{opacity:0} 6.67%{opacity:0} 7.78%{opacity:1} 33.33%{opacity:1} 34.44%{opacity:0} 100%{opacity:0}}
   @keyframes box{0%{opacity:0} 10%{opacity:0} 11.67%{opacity:1} 33.33%{opacity:1} 34.44%{opacity:0} 100%{opacity:0}}
-  @keyframes box-move{0%{transform:translate(-482px,-162px)} 16.67%{transform:translate(-482px,-162px)} 18%{transform:translate(-228px,-75px)} 23.33%{transform:translate(-228px,-75px)} 24.67%{transform:translate(0px,0px)} 100%{transform:translate(0px,0px)}}
+  @keyframes box-move{0%{transform:translate(-482px,-82px)} 18.33%{transform:translate(-482px,-82px)} 19.67%{transform:translate(-38px,-179px)} 26.11%{transform:translate(-38px,-179px)} 27.44%{transform:translate(0px,0px)} 100%{transform:translate(0px,0px)}}
   @keyframes mark{0%{opacity:0} 36.11%{opacity:0} 37.78%{opacity:1} 93.33%{opacity:1} 97.78%{opacity:0} 100%{opacity:0}}
+  @keyframes callout{0%{opacity:0} 41.11%{opacity:0} 43.33%{opacity:1} 93.33%{opacity:1} 97.78%{opacity:0} 100%{opacity:0}}
   @keyframes say{0%{opacity:0} 48.89%{opacity:0} 52.22%{opacity:1} 93.33%{opacity:1} 97.78%{opacity:0} 100%{opacity:0}}
   @keyframes agent{0%{opacity:0} 55.56%{opacity:0} 58.89%{opacity:1} 93.33%{opacity:1} 97.78%{opacity:0} 100%{opacity:0}}
 }
@@ -20,7 +26,7 @@
 <rect x="0.5" y="0.5" width="1199" height="779" rx="22" fill="#111114" stroke="#2c2d35"/>
 <rect x="74.6" y="37" width="1050.8" height="662" rx="19" fill="#24252c"/>
 <rect x="81.6" y="44" width="1036.8" height="648" rx="12" fill="#f5f6f8"/>
-<g transform="translate(81.6 44) scale(0.72)">
+<g id="screen" transform="translate(81.6 44) scale(0.72)">
 <rect x="299" y="0" width="2" height="900" fill="#dfe2e7"/>
 <rect x="40" y="48" width="150" height="18" rx="9" fill="#aeb4be"/>
 <rect x="40" y="118" width="18" height="18" rx="5" fill="#d3d7dd"/>
@@ -37,9 +43,9 @@
 <rect x="40" y="378" width="18" height="18" rx="5" fill="#d3d7dd"/>
 <rect x="72" y="380" width="126" height="14" rx="7" fill="#d3d7dd"/>
 <rect x="356" y="46" width="380" height="24" rx="12" fill="#aeb4be"/>
-<rect x="356" y="106" width="980" height="13" rx="6.5" fill="#d3d7dd"/>
-<rect x="356" y="136" width="930" height="13" rx="6.5" fill="#d3d7dd"/>
-<rect x="356" y="166" width="520" height="13" rx="6.5" fill="#d3d7dd"/>
+<rect x="356" y="106" width="520" height="13" rx="6.5" fill="#d3d7dd"/>
+<rect x="356" y="136" width="488" height="13" rx="6.5" fill="#d3d7dd"/>
+<rect x="356" y="166" width="300" height="13" rx="6.5" fill="#d3d7dd"/>
 <rect x="356" y="226" width="480" height="310" rx="16" fill="#e9ebef"/>
 <rect x="404" y="412" width="38" height="84" rx="7" fill="#d3d7dd"/>
 <rect x="470" y="352" width="38" height="144" rx="7" fill="#d3d7dd"/>
@@ -56,33 +62,64 @@
 <rect x="356" y="796" width="360" height="13" rx="6.5" fill="#d3d7dd"/>
 <rect x="884" y="228" width="240" height="18" rx="9" fill="#aeb4be"/>
 <rect x="884" y="268" width="500" height="13" rx="6.5" fill="#d3d7dd"/>
-<rect x="884" y="298" width="452" height="13" rx="6.5" fill="#d3d7dd"/>
-<rect x="930" y="400" width="280" height="150" rx="14" fill="#e9ebef"/>
-<rect x="930" y="576" width="280" height="13" rx="6.5" fill="#d3d7dd"/>
-<rect x="930" y="606" width="208" height="13" rx="6.5" fill="#d3d7dd"/>
-<rect x="930" y="646" width="136" height="48" rx="11" fill="#8b92a0"/>
-<rect x="964" y="664" width="68" height="12" rx="6" fill="#ffffff"/>
+<rect x="884" y="298" width="440" height="13" rx="6.5" fill="#d3d7dd"/>
+<g id="target">
+<rect x="1010" y="350" width="184" height="96" rx="12" fill="#e9ebef"/>
+<rect x="1010" y="464" width="184" height="12" rx="6" fill="#d3d7dd"/>
+<rect x="1010" y="486" width="112" height="12" rx="6" fill="#d3d7dd"/>
+<rect x="1010" y="512" width="104" height="34" rx="9" fill="#8b92a0"/>
+<rect x="1038" y="524" width="48" height="10" rx="5" fill="#ffffff"/>
+</g>
+<rect x="884" y="610" width="500" height="13" rx="6.5" fill="#d3d7dd"/>
+<rect x="884" y="640" width="470" height="13" rx="6.5" fill="#d3d7dd"/>
+<rect x="884" y="670" width="488" height="13" rx="6.5" fill="#d3d7dd"/>
+<rect x="884" y="700" width="260" height="13" rx="6.5" fill="#d3d7dd"/>
 <rect x="884" y="766" width="500" height="13" rx="6.5" fill="#d3d7dd"/>
 <rect x="884" y="796" width="388" height="13" rx="6.5" fill="#d3d7dd"/>
+<g class="gaze">
+<g class="gaze-move">
+<circle cx="1078.07" cy="463.13" r="52.73" fill="#111114" fill-opacity="0.12"/>
+<circle cx="1078.07" cy="463.13" r="26.37" fill="#111114" fill-opacity="0.2"/>
+</g>
+</g>
 <g class="box" opacity="0">
 <g class="box-move">
-<rect x="898" y="363" width="360" height="360" rx="10" fill="#409cff" fill-opacity="0.11" stroke="#409cff" stroke-width="3"/>
+<rect x="990" y="206" width="360" height="360" rx="10" fill="#409cff" fill-opacity="0.11" stroke="#409cff" stroke-width="3"/>
 </g>
 </g>
 <g class="mark">
-<rect x="898" y="363" width="360" height="360" rx="10" fill="none" stroke="#ffffff" stroke-width="8" stroke-opacity="0.92"/>
-<rect x="898" y="363" width="360" height="360" rx="10" fill="none" stroke="#ff00aa" stroke-width="4"/>
-<rect x="896" y="334" width="101" height="24" rx="6" fill="#ff00aa" stroke="#ffffff" stroke-width="2" stroke-opacity="0.92"/>
-<text x="946.5" y="350.68" font-size="13" font-weight="700" text-anchor="middle" fill="#ffffff">gazebox: this</text>
+<rect x="990" y="206" width="360" height="360" rx="10" fill="none" stroke="#ffffff" stroke-width="8" stroke-opacity="0.92"/>
+<rect x="990" y="206" width="360" height="360" rx="10" fill="none" stroke="#ff00aa" stroke-width="4"/>
+<rect x="988" y="177" width="101" height="24" rx="6" fill="#ff00aa" stroke="#ffffff" stroke-width="2" stroke-opacity="0.92"/>
+<text x="1038.5" y="193.68" font-size="13" font-weight="700" text-anchor="middle" fill="#ffffff">gazebox: this</text>
 </g>
 </g>
-<rect x="81.6" y="714" width="155.1" height="44" rx="10" fill="#202127" stroke="#3b3c46" stroke-width="1.5"/>
-<path d="M103.6 730H108.7L112.9 742H118.6M112.9 730H118.6" fill="none" stroke="#e8e8ed" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-<text x="172.65" y="742.12" font-size="17" text-anchor="middle" fill="#e8e8ed">right option</text>
+<g class="callout">
+<path d="M784.32 164.96L746.22 142.96M875.76 164.96L913.86 142.96" fill="none" stroke="#8e909c" stroke-width="1.2"/>
+<rect x="784.32" y="164.96" width="91.44" height="41.04" rx="3" fill="none" stroke="#8e909c" stroke-width="1.2"/>
+<rect x="746.22" y="67.72" width="167.64" height="75.24" rx="7" fill="#f5f6f8"/>
+<g transform="translate(-542.1 -154.04) scale(1.32)">
+<path d="M990 225V216A10 10 0 0 1 1000 206H1103" fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="butt" stroke-opacity="0.92"/>
+<path d="M990 225V216A10 10 0 0 1 1000 206H1103" fill="none" stroke="#ff00aa" stroke-width="4" stroke-linecap="butt"/>
+<rect x="988" y="177" width="101" height="24" rx="6" fill="#ff00aa" stroke="#ffffff" stroke-width="2" stroke-opacity="0.92"/>
+<text x="1038.5" y="193.68" font-size="13" font-weight="700" text-anchor="middle" fill="#ffffff">gazebox: this</text>
+</g>
+<rect x="746.22" y="67.72" width="167.64" height="75.24" rx="7" fill="none" stroke="#8e909c" stroke-width="1.2"/>
+</g>
+<rect x="81.6" y="714" width="104" height="44" rx="22" fill="none" stroke="#3b3c46" stroke-width="1.5"/>
+<path d="M101.6 736Q114.6 725 127.6 736Q114.6 747 101.6 736Z" fill="none" stroke="#8e909c" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="114.6" cy="736" r="3.6" fill="#8e909c"/>
+<g transform="translate(153.6 736) scale(0.2276)">
+<circle cx="0" cy="0" r="52.73" fill="#ffffff" fill-opacity="0.18"/>
+<circle cx="0" cy="0" r="26.37" fill="#ffffff" fill-opacity="0.3"/>
+</g>
+<rect x="197.6" y="714" width="155.1" height="44" rx="10" fill="#202127" stroke="#3b3c46" stroke-width="1.5"/>
+<path d="M219.6 730H224.7L228.9 742H234.6M228.9 730H234.6" fill="none" stroke="#e8e8ed" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="288.65" y="742.12" font-size="17" text-anchor="middle" fill="#e8e8ed">right option</text>
 <g class="key-down" opacity="0">
-<rect x="81.6" y="714" width="155.1" height="44" rx="10" fill="#e8e8ed" stroke="#e8e8ed" stroke-width="1.5"/>
-<path d="M103.6 730H108.7L112.9 742H118.6M112.9 730H118.6" fill="none" stroke="#111114" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-<text x="172.65" y="742.12" font-size="17" text-anchor="middle" fill="#111114">right option</text>
+<rect x="197.6" y="714" width="155.1" height="44" rx="10" fill="#e8e8ed" stroke="#e8e8ed" stroke-width="1.5"/>
+<path d="M219.6 730H224.7L228.9 742H234.6M228.9 730H234.6" fill="none" stroke="#111114" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="288.65" y="742.12" font-size="17" text-anchor="middle" fill="#111114">right option</text>
 </g>
 <g class="say">
 <g transform="translate(791.39 0)">
