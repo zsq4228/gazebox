@@ -4,7 +4,7 @@ import pytest
 import gaze_sim
 from gazebox.features import HEAD_FEATURES
 from gazebox.model import HEAD_SCALE
-from gazebox.posture import PERSIST_S, WINDOW_S, PostureMonitor, head_shift
+from gazebox.posture import PERSIST_S, RETURN_S, WINDOW_S, PostureMonitor, head_shift
 
 REFERENCE = np.array([0.5, 0.45, 0.0, 0.6])  # face_x, face_y, yaw, pitch at calibration
 FPS = 30
@@ -91,15 +91,88 @@ def test_a_look_away_with_the_face_out_of_view_does_not_either():
     assert not m.moved
 
 
-def test_coming_back_clears_it_after_as_long():
+def test_coming_back_is_noticed_within_half_a_second():
     rng = np.random.default_rng(4)
     m = monitor()
     t = sit(m, rng, 0.0, 3.0, REFERENCE)
     t = sit(m, rng, t, 8.0, SHIFTED)
     assert m.moved
-    t = sit(m, rng, t, 2.0, REFERENCE)
-    assert m.moved  # not yet: the median has only just come back
-    sit(m, rng, t, 4.0, REFERENCE)
+    t = sit(m, rng, t, 0.15, REFERENCE)
+    assert m.moved  # a few frames: the head may only be passing
+    sit(m, rng, t, RETURN_S - 0.15, REFERENCE)
+    # The median over two seconds is still where the head was, but the head is plainly back.
+    assert not m.moved and m.shift > 1.0
+
+
+@pytest.mark.parametrize("away_s", [4.5, 5.0, 8.0])
+def test_a_long_look_away_is_over_as_soon_as_the_head_is_back(away_s):
+    # A few seconds on a phone or a second screen, the face still in view. The
+    # user counts as moved while that lasts, and not when they are back and
+    # hold the key half a second later.
+    rng = np.random.default_rng(8)
+    m = monitor()
+    t = sit(m, rng, 0.0, 3.0, REFERENCE)
+    t = sit(m, rng, t, away_s, TURNED_AWAY)
+    assert m.moved
+    t = sit(m, rng, t, 0.5, REFERENCE)
+    assert not m.moved
+    # Nor does it come back while the two-second median catches up.
+    flags = []
+    sit(m, rng, t, 8.0, REFERENCE, on_frame=lambda now: flags.append(m.moved))
+    assert not any(flags)
+
+
+def test_a_user_who_has_settled_somewhere_else_stays_moved():
+    rng = np.random.default_rng(9)
+    m = monitor()
+    t = sit(m, rng, 0.0, 3.0, REFERENCE)
+    t = sit(m, rng, t, 6.0, SHIFTED)
+    assert m.moved
+    flags, nearest = [], np.inf
+    for _ in range(10):
+        # A minute of sitting there, swaying as people do: for a moment at a
+        # time the head is a little inside the threshold again, and now and
+        # then it passes through where it used to be on its way somewhere.
+        for i in range(6 * FPS):
+            now = t + i / FPS
+            sway = np.array([0.014 * np.sin(2.1 * now), 0.005 * np.sin(now / 5 + 1), 0.007 * np.sin(3.3 * now), 0.0])
+            m.feed(now, SHIFTED + sway + rng.normal(0, 0.006, 4))
+            flags.append(m.moved)
+            nearest = min(nearest, head_shift(SHIFTED + sway, REFERENCE))
+        t = sit(m, rng, t + 6.0, 0.1, REFERENCE, on_frame=lambda now: flags.append(m.moved))
+    assert 0.8 < nearest < 0.95
+    assert all(flags)
+
+
+def test_with_a_slow_camera_two_frames_are_not_a_return():
+    rng = np.random.default_rng(11)
+    m = monitor()
+    slow = 0.25  # four frames a second
+    t = 0.0
+    for _ in range(60):
+        m.feed(t, SHIFTED + rng.normal(0, 0.004, 4))
+        t += slow
+    assert m.moved
+    for _ in range(2):  # half a second by the clock, and only two frames to go by
+        m.feed(t, REFERENCE + rng.normal(0, 0.004, 4))
+        t += slow
+    assert m.moved
+    m.feed(t, REFERENCE + rng.normal(0, 0.004, 4))  # most of the last five
+    assert not m.moved
+
+
+def test_coming_most_of_the_way_back_clears_it_after_a_few_seconds():
+    # Not where the head was, but within the threshold of it: no quick verdict
+    # either way, so this takes as long as leaving did.
+    nearly = REFERENCE + np.array([0.03, 0.0, 0.015, 0.0])
+    assert 0.7 < head_shift(nearly, REFERENCE) < 1.0
+    rng = np.random.default_rng(10)
+    m = monitor()
+    t = sit(m, rng, 0.0, 3.0, REFERENCE)
+    t = sit(m, rng, t, 8.0, SHIFTED)
+    t = sit(m, rng, t, 2.5, nearly)
+    assert m.moved
+    sit(m, rng, t, 2.5, nearly)
     assert not m.moved
 
 
@@ -136,6 +209,23 @@ def test_a_threshold_of_zero_switches_it_off():
     m = PostureMonitor(REFERENCE, threshold=0.0)
     sit(m, rng, 0.0, 20.0, TURNED_AWAY)
     assert not m.moved and m.shift == 0.0
+
+
+def test_has_shifted_says_whether_a_head_position_could_explain_a_change_in_the_estimate():
+    m = monitor()
+    assert not m.has_shifted(REFERENCE)
+    assert not m.has_shifted(REFERENCE + [0.02, 0, 0, 0])  # 0.4 units: within ordinary sway
+    assert m.has_shifted(REFERENCE + [0.03, 0, 0, 0])  # 0.6 units: half the threshold is passed
+    assert m.has_shifted(SHIFTED)
+    # It follows the threshold the user set,
+    assert not PostureMonitor(REFERENCE, threshold=2.0).has_shifted(REFERENCE + [0.03, 0, 0, 0])
+    # the room a lively calibration gets,
+    assert not PostureMonitor(REFERENCE, spread=np.array([0.03, 0.01, 0.012, 0.01])).has_shifted(REFERENCE + [0.03, 0, 0, 0])
+    # and the reference in use.
+    m.rebase(SHIFTED)
+    assert not m.has_shifted(SHIFTED) and m.has_shifted(REFERENCE)
+    # Switched off, the monitor cannot rule a move out.
+    assert PostureMonitor(REFERENCE, threshold=0.0).has_shifted(REFERENCE)
 
 
 def test_a_head_that_moved_during_calibration_gets_that_much_room():

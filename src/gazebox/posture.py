@@ -18,9 +18,17 @@ from gazebox.model import HEAD_SCALE
 # The head features over this long are reduced to their median, which takes
 # out the frame noise and a quick look to the side.
 WINDOW_S = 2.0
-# The median has to stay away for this long before the user counts as moved,
-# and back for as long before they count as returned.
+# The median has to stay away for this long before the user counts as moved.
 PERSIST_S = 3.0
+# Coming back is noticed much sooner than leaving. After some seconds turned to
+# a phone or a second screen the user is back and holds the key at once, and
+# that hold must not get the wider box and the hint for a posture they have
+# already left. So the head over just this long is looked at as well, and
+# when it is well inside the threshold (RETURN_SHARE of it) the user is back.
+# Between that and the threshold there is no quick verdict: the two-second
+# median has to stay inside for PERSIST_S, the same as on the way out.
+RETURN_S = 0.5
+RETURN_SHARE = 0.7
 # Frames further apart than this are not one stretch of sitting still: the
 # face was out of view in between, and what came before says nothing about now.
 GAP_S = 1.0
@@ -33,6 +41,13 @@ MIN_FRAMES = 5
 # roughly 1.4 times what it was). Provisional, like the threshold, until
 # traces from a real camera exist.
 WEIGHTS = np.array([1.0, 0.5, 2.0, 2.0])
+# A head this share of the threshold from the reference may have moved the
+# gaze estimate by more than the calibration error. In simulation, sitting
+# still stays under 0.45 of the default threshold, and the sideways shifts and
+# turns that move the estimate far are all beyond 0.5. Leaning back or in
+# hardly shows in these four features, so a re-centre after that may ask for
+# a second look. Provisional with the threshold.
+SHIFTED_SHARE = 0.5
 # A head that moved between the dots during calibration is still within what
 # the calibration covers when it is this many of those spreads away.
 SPREAD_FLOOR = 3.0
@@ -58,9 +73,10 @@ class PostureMonitor:
     """Says whether the user has moved away from the reference posture.
 
     `moved` turns true once the running median of the head features has been
-    more than `threshold` away from the reference for PERSIST_S, and false
-    again once it has been back within it for as long. A threshold of 0 or
-    less switches the monitor off.
+    more than `threshold` away from the reference for PERSIST_S. It turns
+    false again as soon as the head has been well inside the threshold for
+    RETURN_S, or once that median has been within the threshold for
+    PERSIST_S. A threshold of 0 or less switches the monitor off.
     """
 
     def __init__(
@@ -94,7 +110,10 @@ class PostureMonitor:
         if len(self._frames) < MIN_FRAMES:
             return
         self.shift = head_shift(self.current(), self.reference, self.spread)
-        if (self.shift > self.threshold) == self.moved:
+        if self.moved and self._shift_just_now(t) <= RETURN_SHARE * self.threshold:
+            self.moved = False
+            self._changing_since = None
+        elif (self.shift > self.threshold) == self.moved:
             self._changing_since = None
         elif self._changing_since is None:
             self._changing_since = t
@@ -102,11 +121,33 @@ class PostureMonitor:
             self.moved = not self.moved
             self._changing_since = None
 
+    def _shift_just_now(self, t: float) -> float:
+        """The distance from the reference of the median over the last RETURN_S.
+
+        A slow camera gives too few frames in that time for a median, so it is
+        never taken over fewer than MIN_FRAMES.
+        """
+        heads = [head for stamp, head in self._frames if t - stamp <= RETURN_S]
+        if len(heads) < MIN_FRAMES:
+            heads = [head for _, head in list(self._frames)[-MIN_FRAMES:]]
+        return head_shift(np.median(np.array(heads), axis=0), self.reference, self.spread)
+
     def current(self) -> np.ndarray | None:
         """The median head features over the window, or None before any frame."""
         if not self._frames:
             return None
         return np.median(np.array([head for _, head in self._frames]), axis=0)
+
+    def has_shifted(self, head) -> bool:
+        """Whether the head at `head` (the four head features) is far enough from the reference to explain a different gaze estimate.
+
+        The re-centre asks this before it believes one look that would move
+        the estimate a long way. With the monitor switched off there is
+        nothing to rule a move out by, and the answer is yes.
+        """
+        if self.threshold <= 0:
+            return True
+        return head_shift(head, self.reference, self.spread) >= SHIFTED_SHARE * self.threshold
 
     def rebase(self, reference=None) -> None:
         """Make `reference` (or where the head is now) the posture to compare with.

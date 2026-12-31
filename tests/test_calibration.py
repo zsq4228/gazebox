@@ -16,9 +16,12 @@ from gazebox.calibration import (
     fit_dots,
     leave_one_dot_out,
     px_to_cm_and_deg,
+    recenter_look,
     recenter_offset,
     report_text,
 )
+from gazebox.features import HEAD_FEATURES
+from gazebox.posture import PostureMonitor
 
 N_DOTS = len(CALIBRATION_POINTS)
 SLOT_S = SETTLE_S + COLLECT_S
@@ -160,6 +163,19 @@ def test_the_error_of_a_dot_comes_from_a_model_that_never_saw_it():
     in_sample = np.median(fitted_on_all.predict(dots[12][1]), axis=0)[0] - x
     assert in_sample < residuals[12][0] - 20
     assert np.all(scatter > 0)
+
+
+def test_the_error_of_a_dot_is_measured_from_the_median_of_its_frames():
+    rng = np.random.default_rng(6)
+    dots = dots_with_noise(rng)
+    # On the middle dot the eyes were on it for 25 frames and 400 px to the
+    # right for another ten. Where they rested is the median; the mean of
+    # those predictions is a place between the two that nobody looked at.
+    (x, y), frames = dots[4]
+    stray = np.array([synthetic_features(x + 400, y, rng, 0.003) for _ in range(10)])
+    dots[4] = ((x, y), np.vstack([frames, stray]))
+    residuals, _ = leave_one_dot_out(dots, SCREEN)
+    assert abs(residuals[4][0]) < 30  # the mean would say about 115 px
 
 
 def test_leave_one_dot_out_is_a_steadier_error_than_four_held_out_dots():
@@ -416,6 +432,100 @@ def test_recenter_offset_works_with_a_calibration_file_that_has_no_jitter_figure
         model.jitter_px = 20.0
 
 
+# ---- a look that would change a lot needs a reason ------------------------------
+
+
+def test_a_gaze_resting_away_from_the_dot_is_not_taken_for_an_offset_while_the_head_is_where_it_was(model):
+    # Nothing has changed since calibration, and the eyes rest 200 px below the
+    # dot: on something the user is reading, say. To the model that looks the
+    # same as eyes on the dot after a change of posture, so the head decides.
+    resting = looking_at(CENTRE[0], CENTRE[1] + 200)
+    look = recenter_look(resting, CENTRE, model, head_moved=False)
+    assert look.offset is None and look.unsure
+    assert look.measured == pytest.approx((0, -200), abs=8)  # kept, for a second look to be compared with
+
+    moved = recenter_look(resting, CENTRE, model, head_moved=True)
+    assert moved.offset == pytest.approx((0, -200 * (1 - (40 / 200) ** 2)), abs=8) and not moved.unsure
+    assert moved.measured == pytest.approx((0, -200), abs=8)
+    # recenter_offset knows nothing about the head and goes by the frames alone.
+    assert recenter_offset(resting, CENTRE, model) == moved.offset
+
+
+def test_what_the_calibration_error_can_explain_is_taken_from_one_look_whatever_the_head_did(model):
+    assert 1.5 * model.error_px == 120
+    near = recenter_look(looking_at(CENTRE[0] + 105, CENTRE[1]), CENTRE, model, head_moved=False)
+    assert near.offset is not None and not near.unsure and -105 < near.offset[0] < -80
+    far = recenter_look(looking_at(CENTRE[0] + 135, CENTRE[1]), CENTRE, model, head_moved=False)
+    assert far.offset is None and far.unsure
+
+
+def test_the_change_is_counted_from_the_offset_in_use(model):
+    # A re-centre an hour ago found the estimate 190 px to the right. The same
+    # again is no change at all, and the head need not have moved for it.
+    samples = looking_at(CENTRE[0] + 200, CENTRE[1])
+    again = recenter_look(samples, CENTRE, model, current=(-190.0, 0.0), head_moved=False)
+    assert again.offset == pytest.approx((-200 * (1 - (40 / 200) ** 2), 0), abs=8)
+    # With that offset in use, eyes that the model puts on the dot are 190 px from where they should be.
+    back = recenter_look(looking_at(*CENTRE), CENTRE, model, current=(-190.0, 0.0), head_moved=False)
+    assert back.offset is None and back.unsure
+    assert recenter_look(looking_at(*CENTRE), CENTRE, model, current=(-190.0, 0.0), head_moved=True).offset == (0.0, 0.0)
+
+
+def test_a_second_look_that_agrees_with_the_first_is_believed(model):
+    first = recenter_look(looking_at(CENTRE[0] + 200, CENTRE[1] - 20), CENTRE, model, head_moved=False)
+    assert first.unsure
+    second = recenter_look(
+        looking_at(CENTRE[0] + 180, CENTRE[1] + 20, seed=1), CENTRE, model, head_moved=False, earlier=first.measured
+    )
+    assert not second.unsure
+    # Two looks are a better measure than one: the offset is taken from their mean.
+    assert second.measured == pytest.approx((-190, 0), abs=8)
+    assert second.offset == pytest.approx((-190 * (1 - (40 / 190) ** 2), 0), abs=8)
+
+    # A second look somewhere else says only that the eyes were not on the dot both times.
+    other = recenter_look(
+        looking_at(CENTRE[0] - 150, CENTRE[1] + 150, seed=1), CENTRE, model, head_moved=False, earlier=first.measured
+    )
+    assert other.offset is None and other.unsure
+    assert other.measured == pytest.approx((150, -150), abs=8)  # and this is the one a third look is compared with
+
+
+def test_an_accurate_calibration_takes_little_on_trust_and_still_reaches_a_change_of_posture(model):
+    model.error_px, model.jitter_px = 40.0, 12.0
+    try:
+        # Sitting differently moves the estimate by 200 px or so however good
+        # the calibration is, so the reach stays at 0.3 of the screen (270 px).
+        # What is taken from one look with the head where it was is 1.5 x 40 px.
+        assert recenter_look(looking_at(CENTRE[0] + 250, CENTRE[1]), CENTRE, model, head_moved=True).offset is not None
+        assert recenter_look(looking_at(CENTRE[0] + 250, CENTRE[1]), CENTRE, model, head_moved=False).unsure
+        assert recenter_look(looking_at(CENTRE[0] + 75, CENTRE[1]), CENTRE, model, head_moved=False).unsure
+        assert recenter_look(looking_at(CENTRE[0] + 50, CENTRE[1]), CENTRE, model, head_moved=False).offset is not None
+    finally:
+        model.error_px, model.jitter_px = 80.0, 20.0
+
+
+def test_frames_that_cannot_be_used_are_refused_outright_not_asked_about(model):
+    too_far = recenter_look(looking_at(CENTRE[0] + 300, CENTRE[1]), CENTRE, model, head_moved=False)
+    assert too_far.offset is None and not too_far.unsure  # a second look would not make this calibration fit
+    there_and_back = looking_at(600, 400, n=15) + looking_at(900, 500, n=15, seed=1)
+    wandering = recenter_look(there_and_back, CENTRE, model, head_moved=False)
+    assert wandering.offset is None and wandering.measured is None and not wandering.unsure
+    few = recenter_look(looking_at(CENTRE[0] + 200, CENTRE[1], n=5), CENTRE, model, head_moved=False)
+    assert few.offset is None and few.measured is None and not few.unsure
+    # Agreeing with an earlier look does not make a look that is out of reach usable either.
+    earlier = (-300.0, 0.0)
+    assert recenter_look(looking_at(CENTRE[0] + 300, CENTRE[1]), CENTRE, model, head_moved=False, earlier=earlier).offset is None
+
+
+def test_without_an_error_figure_there_is_nothing_to_call_a_large_change(model):
+    model.error_px, model.jitter_px = None, None
+    try:
+        look = recenter_look(looking_at(CENTRE[0] + 200, CENTRE[1]), CENTRE, model, head_moved=False)
+        assert look.offset == pytest.approx((-200, 0), abs=8) and not look.unsure
+    finally:
+        model.error_px, model.jitter_px = 80.0, 20.0
+
+
 def test_recenter_session_lets_the_eyes_settle_and_then_collects_for_a_second():
     s = RecenterSession(CENTRE, now=10.0)
     assert not s.done(10.0) and s.progress(10.0) == 0.0
@@ -484,3 +594,62 @@ def test_a_recenter_in_the_same_posture_costs_next_to_nothing(sim_models):
         raw_offset = np.asarray(gaze_sim.CENTRE) - np.median(m.predict(looks), axis=0)
         plain.append(gaze_sim.grid_error(m, gaze_sim.SAME, np.random.default_rng(seed), offset=raw_offset))
     assert np.mean(plain) > 1.12 * before
+
+
+def look_with_the_head_checked(model, where, pose, rng, **kw):
+    """One look at `where` with the dot at the centre, judged the way the app judges it."""
+    frames = gaze_sim.fixation(where, pose, rng)
+    monitor = PostureMonitor(model.head_reference(), model.head_std)
+    head = np.median(frames[:, HEAD_FEATURES], axis=0)
+    return recenter_look(frames, gaze_sim.CENTRE, model, head_moved=monitor.has_shifted(head), **kw)
+
+
+def test_in_an_unchanged_posture_eyes_resting_elsewhere_are_refused_and_eyes_on_the_dot_are_not(sim_models):
+    on_the_dot, elsewhere, by_reach_alone, applied = [], [], 0, []
+    for seed, m in enumerate(sim_models):
+        rng = np.random.default_rng(2000 + seed)
+        for _ in range(24):
+            on_the_dot.append(look_with_the_head_checked(m, gaze_sim.CENTRE, gaze_sim.SAME, rng))
+            angle = rng.uniform(0, 2 * np.pi)
+            for distance in (200, 300):  # reading something this far from the dot
+                where = (gaze_sim.CENTRE[0] + distance * np.cos(angle), gaze_sim.CENTRE[1] + distance * np.sin(angle))
+                frames = gaze_sim.fixation(where, gaze_sim.SAME, rng)
+                head = np.median(frames[:, HEAD_FEATURES], axis=0)
+                monitor = PostureMonitor(m.head_reference(), m.head_std)
+                look = recenter_look(frames, gaze_sim.CENTRE, m, head_moved=monitor.has_shifted(head))
+                if look.offset is not None:
+                    applied.append(np.hypot(*look.offset) / m.error_px)
+                if distance == 300:
+                    elsewhere.append(look)
+                    by_reach_alone += recenter_offset(frames, gaze_sim.CENTRE, m) is not None
+    assert np.mean([look.offset is not None for look in on_the_dot]) > 0.95
+    # Going by steadiness and reach alone, most of the looks 300 px away pass for an offset.
+    assert by_reach_alone > 0.6 * len(elsewhere)
+    assert np.mean([look.offset is not None for look in elsewhere]) < 0.1
+    # A gaze resting nearer the dot can still pass, within what the model's own
+    # error at one dot could be. That bounds the harm it does.
+    assert applied and max(applied) <= 1.5
+
+
+def test_after_sitting_down_differently_one_look_is_still_enough(sim_models):
+    looks = []
+    for seed, m in enumerate(sim_models):
+        rng = np.random.default_rng(3000 + seed)
+        for pose in (gaze_sim.COMBINED, gaze_sim.YAW_6DEG, gaze_sim.PITCH_5DEG, gaze_sim.HEAD_RIGHT_30MM):
+            looks += [look_with_the_head_checked(m, gaze_sim.CENTRE, pose, rng) for _ in range(6)]
+    # The head is seen to have moved, so the offset is believed however large it is, up to the reach.
+    assert not any(look.unsure for look in looks)
+    assert np.mean([look.offset is not None for look in looks]) > 0.9
+
+
+def test_a_shift_the_head_features_do_not_show_takes_a_second_look(sim_models):
+    # Leaning back 10 cm barely moves the four head features and still moves
+    # the estimate. Some first looks are then held back, and the second settles it.
+    m = sim_models[0]
+    pose = gaze_sim.Pose(z=660)
+    rng = np.random.default_rng(7)
+    firsts = [look_with_the_head_checked(m, gaze_sim.CENTRE, pose, rng) for _ in range(40)]
+    held_back = [look for look in firsts if look.unsure]
+    assert 2 <= len(held_back) <= 20
+    seconds = [look_with_the_head_checked(m, gaze_sim.CENTRE, pose, rng, earlier=look.measured) for look in held_back]
+    assert np.mean([look.offset is not None for look in seconds]) >= 0.7

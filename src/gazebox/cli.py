@@ -49,8 +49,16 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument(
         "--no-recenter",
         action="store_true",
-        help="skip the dot shown at start-up, which lines the gaze estimate up with how you sit today "
-        "(a double tap of the key still re-centres)",
+        help="skip the dot shown at start-up: look at it and tap the key, and it lines the gaze estimate up "
+        "with how you sit today (a double tap of the key still re-centres)",
+    )
+    run.add_argument(
+        "--double-tap",
+        type=float,
+        default=defaults.double_tap_s,
+        metavar="SECONDS",
+        help="two taps of the key this close together, with nothing on screen, re-centre "
+        f"(default {defaults.double_tap_s}); 0 turns the double tap off",
     )
     run.add_argument(
         "--box-coverage",
@@ -61,13 +69,23 @@ def main(argv: list[str] | None = None) -> int:
         f"(default {defaults.box_coverage}); lower gives a tighter box that misses more often",
     )
     run.add_argument(
+        "--box-max-frac",
+        type=float,
+        default=defaults.box_max_frac,
+        metavar="SHARE",
+        help="the longest a side of the box may get, as a share of the screen height "
+        f"(default {defaults.box_max_frac}); a coarse calibration needs a larger box than this allows, "
+        "and a higher figure lets it have one",
+    )
+    run.add_argument(
         "--posture-threshold",
         type=float,
         default=defaults.posture_threshold,
         metavar="UNITS",
         help="how far your head may settle from where it was at calibration before the box widens "
         f"and the next hold says so (default {defaults.posture_threshold}, roughly 3 cm sideways or a "
-        "turn of 3 degrees); 0 turns the check off",
+        "turn of 3 degrees); 0 turns the check off, and a re-centre then no longer asks for a second look "
+        "when your head has not moved",
     )
     run.add_argument("--show-gaze", action="store_true", help="draw a debug dot at the gaze point")
     run.add_argument("--warp", action="store_true", help="move the mouse pointer to each selection")
@@ -102,6 +120,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if not 0.0 < args.box_coverage < 1.0:
             parser.error("--box-coverage must be between 0 and 1, for example 0.95")
+        if not 0.0 < args.box_max_frac <= 1.0:
+            parser.error("--box-max-frac must be above 0 and at most 1, for example 0.6")
         settings = config.Settings(
             camera_index=args.camera,
             hotkey=args.key,
@@ -111,7 +131,9 @@ def main(argv: list[str] | None = None) -> int:
             review_timeout_s=args.review_timeout,
             box_follow=args.box_follow,
             box_coverage=args.box_coverage,
+            box_max_frac=args.box_max_frac,
             recenter="off" if args.no_recenter else defaults.recenter,
+            double_tap_s=max(0.0, args.double_tap),
             posture_threshold=max(0.0, args.posture_threshold),
             chord_cancel=not args.no_chord_cancel,
             show_gaze=args.show_gaze,

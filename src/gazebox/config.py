@@ -85,8 +85,8 @@ class Settings:
     # misses more often.
     box_coverage: float = 0.95
     # Each side is at least box_min px and at most box_max_frac of the screen
-    # height. A box at that cap covers less than box_coverage, and `gazebox run`
-    # says so when it starts.
+    # height (--box-max-frac). A box at that cap covers less than box_coverage,
+    # and `gazebox run` says so when it starts.
     box_min: int = 160
     box_max_frac: float = 0.6
     # Side of the (square) box when the calibration file holds no error at all.
@@ -117,11 +117,14 @@ class Settings:
     # Re-centre: one look at a dot in the middle of the screen measures how far
     # the gaze estimate is off today (people sit differently every time), and
     # that offset is added to every prediction until gazebox quits.
-    #   "start"  Show the dot when `gazebox run` starts.
+    #   "start"  Show the dot when `gazebox run` starts. It waits for a tap of
+    #            the key, which says the user is looking at it, and goes away
+    #            by itself when none comes.
     #   "off"    Do not. A double tap of the key still re-centres.
     recenter: str = "start"
     # Two taps of the key this close together (key-down to key-down), with
-    # nothing on screen, ask for a re-centre. 0 turns the double tap off.
+    # nothing on screen, ask for a re-centre. 0 turns the double tap off
+    # (--double-tap 0); the dot at start-up does not depend on it.
     double_tap_s: float = 0.45
     # The user has moved when their head stays further than this from where it
     # was at calibration (or at the last re-centre) for a few seconds. The unit
@@ -131,6 +134,10 @@ class Settings:
     # about 3 cm sideways or a turn of 3 to 4 degrees. It is provisional: the
     # simulated head sways far less than a person does, and the right figure
     # has to come from traces recorded with a real camera. 0 turns it off.
+    # The same measure, at half this distance, decides whether one look at the
+    # re-centre dot is enough for a large correction (the head has moved, so
+    # there is a reason for one) or the dot asks for a second look. Turned
+    # off, any steady look within reach is taken.
     posture_threshold: float = 1.0
     posture_widen: float = 1.5
     # Ask Claude to pick the most likely target inside the box.

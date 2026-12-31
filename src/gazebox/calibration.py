@@ -40,7 +40,7 @@ MAD_TO_SD = 1.4826
 # frames the MAD can come out far too small, and the dot would lose good frames.
 MIN_SPREAD = 0.002
 
-# One-dot re-centre. The start-up dot waits this long for the camera's first frame.
+# One-dot re-centre. Once it is collecting, the dot waits this long for the camera's first frame.
 RECENTER_WAIT_S = 8.0
 # The eyes were not resting on the dot when single frames scatter around their
 # median by more than this many times the calibration's jitter. For a calibration
@@ -52,6 +52,15 @@ RECENTER_SPREAD = 2.0
 # (simulation), so the limit is never below a little more than that.
 RECENTER_REACH = 3.0
 RECENTER_MIN_REACH = 0.3  # of the smaller screen side
+# One look cannot tell eyes on the dot after a change of posture from eyes
+# resting somewhere else in an unchanged one: both are a steady gaze some way
+# from the dot. A look that would move the estimate by more than this many
+# times the calibration error is therefore only believed when there is a
+# reason for it: the head has moved, or a second look says the same. With the
+# head where it was, what a look at the dot measures is the model's error at
+# one dot, and that passes 1.5 times the mean error in about one look in fifty
+# (simulation). The same figure says when two looks agree.
+RECENTER_PLAIN = 1.5
 # What one dot measures is the shift plus the error the model has at any one
 # dot anyway. The offset is scaled down as if that error were this many times
 # the mean calibration error. In simulation it is nearer 0.65, but taking off
@@ -278,9 +287,10 @@ def report_text(report: CalibrationReport, mm_per_px: float) -> str:
 class RecenterSession:
     """Timing for the one-dot re-centre: a dot, a moment for the eyes to land, then frames.
 
-    The clock starts with the first camera frame stamped after the dot went
-    up, so that a camera still warming up does not use up the time. `done`
-    also turns true when no frame has come for `wait` seconds.
+    `now` is when collecting begins: the dot going up, or the tap that a dot
+    already up was waiting for. The clock starts with the first camera frame
+    stamped after that, so that a camera still warming up does not use up the
+    time. `done` also turns true when no frame has come for `wait` seconds.
     """
 
     def __init__(
@@ -292,7 +302,7 @@ class RecenterSession:
         wait: float = RECENTER_WAIT_S,
     ):
         self.target = target
-        self.shown_t = now
+        self.begun_t = now
         self.settle = settle
         self.collect = collect
         self.wait = wait
@@ -300,8 +310,8 @@ class RecenterSession:
         self.samples: list[np.ndarray] = []
 
     def feed(self, t: float, features: np.ndarray) -> None:
-        if t < self.shown_t:
-            return  # a frame from before the dot was there
+        if t < self.begun_t:
+            return  # a frame from before, when nobody had been asked to look at the dot
         if self.start_t is None:
             self.start_t = t
         if self.settle <= t - self.start_t <= self.settle + self.collect:
@@ -309,7 +319,7 @@ class RecenterSession:
 
     def done(self, now: float) -> bool:
         if self.start_t is None:
-            return now - self.shown_t >= self.wait
+            return now - self.begun_t >= self.wait
         return now - self.start_t >= self.settle + self.collect
 
     def progress(self, now: float) -> float:
@@ -319,18 +329,48 @@ class RecenterSession:
         return float(np.clip((now - self.start_t) / (self.settle + self.collect), 0.0, 1.0))
 
 
-def recenter_offset(samples, target: tuple[float, float], model: GazeModel) -> tuple[float, float] | None:
-    """What to add to every prediction, from frames of the user looking at `target`.
+@dataclass(frozen=True)
+class RecenterLook:
+    """What one look at the re-centre dot gave."""
+
+    # What to add to every prediction from now on. None when the look is not to be used.
+    offset: tuple[float, float] | None
+    # The dot minus the median prediction, before any scaling. None when the frames
+    # were no use at all (too few, or the eyes were moving about).
+    measured: tuple[float, float] | None = None
+    # The look was steady and within reach, and is held back only because nothing
+    # explains so large a change. Another look that measures the same is believed.
+    unsure: bool = False
+
+
+def recenter_look(
+    samples,
+    target: tuple[float, float],
+    model: GazeModel,
+    current: tuple[float, float] = (0.0, 0.0),
+    head_moved: bool = True,
+    earlier: tuple[float, float] | None = None,
+) -> RecenterLook:
+    """Judge one look at the re-centre dot: frames of the user looking at `target`.
 
     Sitting differently from how one sat during calibration moves every
     prediction by about the same distance, and one dot is enough to measure
-    it: the offset is `target` minus the median prediction of `samples`, the
-    feature vectors collected once the eyes had settled on the dot.
+    it: `target` minus the median prediction of `samples`, the feature vectors
+    collected once the eyes had settled on the dot.
 
-    Returns None when the frames cannot be trusted: too few of them, the eyes
-    were not resting on the dot (single frames scatter too far around their
-    median), or the offset is so large that the calibration no longer fits and
-    `gazebox calibrate` is the remedy.
+    The look is refused outright (no offset, not unsure) when the frames
+    cannot be trusted: too few of them, the eyes were not resting anywhere
+    (single frames scatter too far around their median), or the offset is so
+    large that the calibration no longer fits and `gazebox calibrate` is the
+    remedy.
+
+    A steady look within reach is still not proof that the eyes were on the
+    dot. So a look that would move the estimate a long way from where
+    `current`, the offset in use, has it (more than RECENTER_PLAIN times the
+    calibration error) is held back as `unsure` unless `head_moved` says the
+    head is no longer where it was when that offset was set, or `earlier`,
+    what the look before this one measured, is no further from it than that.
+    Two looks that agree are averaged.
 
     The measured offset also contains the error the model has at any one dot
     anyway. Applying that part would make later selections worse (in
@@ -342,7 +382,7 @@ def recenter_offset(samples, target: tuple[float, float], model: GazeModel) -> t
     """
     frames = np.asarray(samples, dtype=float).reshape(-1, len(FEATURE_NAMES))
     if len(frames) < MIN_SAMPLES_PER_POINT:
-        return None
+        return RecenterLook(None)
     predicted = model.predict(frames)
     centre = np.median(predicted, axis=0)
     error = float(model.error_px or 0.0)
@@ -350,16 +390,34 @@ def recenter_offset(samples, target: tuple[float, float], model: GazeModel) -> t
     spread = float(np.median(np.hypot(*(predicted - centre).T)))
     steady = max(RECENTER_SPREAD * float(model.jitter_px or 0.0), 0.5 * error)
     if steady and spread > steady:
-        return None
+        return RecenterLook(None)
 
     offset = np.asarray(target, dtype=float) - centre
-    length = float(np.hypot(*offset))
-    if length > max(RECENTER_REACH * error, RECENTER_MIN_REACH * min(model.screen)):
-        return None
+    measured = (float(offset[0]), float(offset[1]))
+    if float(np.hypot(*offset)) > max(RECENTER_REACH * error, RECENTER_MIN_REACH * min(model.screen)):
+        return RecenterLook(None, measured)
 
+    plain = RECENTER_PLAIN * error  # 0 without an error figure: nothing to call a large change by
+    if plain and not head_moved and float(np.hypot(*(offset - np.asarray(current, dtype=float)))) > plain:
+        if earlier is None or float(np.hypot(*(offset - np.asarray(earlier, dtype=float)))) > plain:
+            return RecenterLook(None, measured, unsure=True)
+        offset = (offset + np.asarray(earlier, dtype=float)) / 2
+        measured = (float(offset[0]), float(offset[1]))
+
+    length = float(np.hypot(*offset))
     noise = RECENTER_NOISE * error
     keep = max(0.0, 1.0 - (noise / length) ** 2) if length > 0 else 0.0
-    return float(offset[0] * keep), float(offset[1] * keep)
+    return RecenterLook((float(offset[0] * keep), float(offset[1] * keep)), measured)
+
+
+def recenter_offset(samples, target: tuple[float, float], model: GazeModel) -> tuple[float, float] | None:
+    """What to add to every prediction, from frames of the user looking at `target`, or None.
+
+    This goes by the frames alone, as if the user were known to have been on
+    the dot; see `recenter_look` for the checks and for what the app does when
+    it cannot be sure of that.
+    """
+    return recenter_look(samples, target, model).offset
 
 
 def px_to_cm_and_deg(px: float, mm_per_px: float, distance_mm: float = 600.0) -> tuple[float, float]:

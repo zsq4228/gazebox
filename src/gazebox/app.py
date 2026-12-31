@@ -11,9 +11,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import numpy as np
 
 from gazebox import config
-from gazebox.calibration import RecenterSession, recenter_offset
+from gazebox.calibration import RecenterSession, recenter_look
 from gazebox.capture import crop, encode_png, grab_primary
-from gazebox.features import HEAD_FEATURES
+from gazebox.features import FEATURE_NAMES, HEAD_FEATURES
 from gazebox.filters import OneEuroFilter
 from gazebox.hotkey import Action, HoldTapMachine, KeyListener
 from gazebox.model import GazeModel
@@ -40,7 +40,13 @@ CAPTURE_DELAY_MS = 120  # let the overlay disappear before the screenshot
 NO_GAZE_HINT_S = 0.5
 REVIEW_TEXT = "tap = next · Esc = whole region"
 RECENTER_MODES = ("start", "off")
+# A dot that waits for a tap goes away by itself after this long, so that it
+# is never left sitting on the user's work.
+RECENTER_INVITE_S = 20.0
+RECENTER_INVITE = "Look at the dot and tap the key · Esc skips"
 RECENTER_PROMPT = "Look at the dot"
+RECENTER_UNSURE = "{px:.0f} px off? Look at the dot and tap the key again · Esc skips"
+RECENTER_SKIPPED_TEXT = "Re-centre skipped."
 RECENTERED_TEXT = "Re-centred"
 RECENTER_FAILED_TEXT = "Could not re-centre. Look at the dot, or run gazebox calibrate"
 RECENTER_NO_FACE_TEXT = "No face in view, so no re-centre."
@@ -49,19 +55,27 @@ MOVED_TEXT = "You have moved since calibrating."
 MOVED_REMEDY = " Double-tap to re-centre."
 
 
-def cap_notice(size: tuple[int, int], coverage: float | None, wanted: float) -> str:
+def cap_notice(cap: int, coverage: float | None, wanted: float) -> str:
     """A line for start-up when the box had to stop at its cap; empty when it did not.
 
     Only the cap makes a box cover less than was asked for, so falling short
-    is the sign that it bit.
+    is the sign that it bit. It may have bitten on one side only, so the line
+    names the limit and not the box.
     """
     if coverage is None or coverage >= wanted - 0.005:
         return ""
     return (
-        f"This calibration is coarse: the box is at its largest ({size[0]} x {size[1]} px) and will contain "
-        f"what you look at about {coverage:.0%} of the time. For a closer fit, run `gazebox calibrate` again "
-        "in better light.\n"
+        f"This calibration is coarse, so the box stops at its limit of {cap} px a side and will contain what "
+        f"you look at about {coverage:.0%} of the time; run `gazebox calibrate` again in better light for a "
+        "closer fit.\n"
     )
+
+
+def recentered_text(moved_px: float) -> str:
+    """What a successful re-centre says: how far it moved the estimate, so that a wrong one shows."""
+    if moved_px < 0.5:
+        return f"{RECENTERED_TEXT}: already lined up"
+    return f"{RECENTERED_TEXT}: moved {moved_px:.0f} px"
 
 
 class GazeboxApp:
@@ -125,6 +139,13 @@ class GazeboxApp:
         # lasts until gazebox quits: tomorrow the user sits differently again.
         self.offset = (0.0, 0.0)
         self.recentering: RecenterSession | None = None
+        # The dot is up and waits for a tap until this time (0: it is not
+        # waiting). Nothing is measured before the tap: it is the only sign
+        # that the user is looking at the dot and not at something else.
+        self.invite_until = 0.0
+        # What the look before measured, while the dot asks for another one
+        # because that was too large a change to take from a single look.
+        self.unconfirmed: tuple[float, float] | None = None
         self.posture = PostureMonitor(model.head_reference(), model.head_std, settings.posture_threshold)
         self.executor = ThreadPoolExecutor(max_workers=1)
 
@@ -159,9 +180,9 @@ class GazeboxApp:
         key = self.settings.hotkey
         print(
             f"gazebox running. Calibration error {err}, box {self.box_wh[0]} x {self.box_wh[1]} px.\n"
-            + cap_notice(self.box_wh, self.coverage, self.settings.box_coverage)
+            + cap_notice(self.box_cap, self.coverage, self.settings.box_coverage)
             + (
-                "Look at the dot in the middle of the screen for two seconds: gazebox lines itself up "
+                f"Look at the dot in the middle of the screen and tap [{key}]: gazebox lines itself up "
                 "with how you are sitting today. Esc skips it.\n"
                 if self.settings.recenter == "start"
                 else ""
@@ -195,7 +216,7 @@ class GazeboxApp:
             + "Ctrl+C to quit."
         )
         if self.settings.recenter == "start":
-            self._start_recenter(self.clock())
+            self._invite_recenter(self.clock(), RECENTER_INVITE)
 
     def shutdown(self) -> None:
         self.timer.stop()
@@ -283,7 +304,8 @@ class GazeboxApp:
             self.candidates = []
             self.flash_until = 0.0
             self.pin_until = 0.0
-            self.recentering = None  # a selection comes first; the offset stays as it was
+            # A selection comes first: the dot goes, and the offset stays as it was.
+            self.recentering, self.invite_until, self.unconfirmed = None, 0.0, None
             self._size_box_for_hold()
             self.live.press(self.machine.press_t, self._dead_zone(self.hold_wh))
             self.state = self._State()
@@ -319,6 +341,11 @@ class GazeboxApp:
             self.state = self._State()
             self._dirty = True
         elif action is Action.DISMISS:
+            if self.invite_until:
+                # The tap the dot was waiting for. Should a second one follow,
+                # it finds the dot collecting and changes nothing.
+                self._start_recenter(t)
+                return
             if self.state.pin is not None:
                 # This tap had a marker to clear, so it is not half of a double tap.
                 self.machine.forget_tap()
@@ -376,23 +403,43 @@ class GazeboxApp:
             "expected_coverage": None if self.hold_coverage is None else round(self.hold_coverage, 3),
         }
 
+    def _dot_target(self) -> tuple[float, float]:
+        return (self.screen_w / 2, self.screen_h / 2)
+
+    def _invite_recenter(self, now: float, text: str) -> None:
+        """Put the dot up in the middle of the screen and wait for a tap. Nothing is measured yet.
+
+        At start-up the user is still reading what the terminal printed when
+        the dot appears. Frames collected then would be of eyes resting
+        somewhere else, and those cannot be told from a change of posture. So
+        the dot waits for the user to say, with a tap, that they are on it.
+        """
+        self.invite_until = now + RECENTER_INVITE_S
+        self.state = self._State(dot=self._dot_target(), dot_text=text)
+        self._dirty = True
+
     def _start_recenter(self, now: float) -> None:
-        """Put the dot up in the middle of the screen and start collecting."""
-        target = (self.screen_w / 2, self.screen_h / 2)
-        self.recentering = RecenterSession(target, now)
+        """Put the dot up in the middle of the screen (or keep it up) and start collecting."""
+        self.recentering = RecenterSession(self._dot_target(), now)
+        self.invite_until = 0.0
         self.flash_until = 0.0
-        self.state = self._State(dot=target, dot_text=RECENTER_PROMPT)
+        self.state = self._State(dot=self._dot_target(), dot_text=RECENTER_PROMPT)
         self._dirty = True
 
     def _stop_recenter(self) -> None:
-        """Take the dot down without changing anything."""
-        if self.recentering is None:
+        """Take the dot down without changing anything, whether it was collecting or waiting."""
+        if self.recentering is None and not self.invite_until:
             return
-        self.recentering = None
+        self.recentering, self.invite_until, self.unconfirmed = None, 0.0, None
         self.state = self._State()
         self._dirty = True
 
     def _poll_recenter(self, now: float) -> None:
+        if self.invite_until and now >= self.invite_until:
+            self._stop_recenter()  # nobody tapped: out of the way, and nothing on screen about it
+            later = f" Double-tap [{self.settings.hotkey}] to do it later." if self.settings.double_tap_s > 0 else ""
+            print(RECENTER_SKIPPED_TEXT + later)
+            return
         session = self.recentering
         if session is None:
             return
@@ -401,24 +448,45 @@ class GazeboxApp:
             self._dirty = True
             return
         self.recentering = None
+        earlier, self.unconfirmed = self.unconfirmed, None
         if session.start_t is None:  # the camera never showed a face
             retry = RECENTER_RETRY if self.settings.double_tap_s > 0 else ""
             self._flash(None, RECENTER_NO_FACE_TEXT + retry, seconds=NOTICE_S)
             return
-        offset = recenter_offset(session.samples, session.target, self.model)
-        if offset is None:
+        frames = np.asarray(session.samples, dtype=float).reshape(-1, len(FEATURE_NAMES))
+        head = np.median(frames[:, HEAD_FEATURES], axis=0) if len(frames) else None
+        look = recenter_look(
+            frames,
+            session.target,
+            self.model,
+            current=self.offset,
+            head_moved=head is not None and self.posture.has_shifted(head),
+            earlier=earlier,
+        )
+        if look.unsure:
+            # A steady look, but too large a change to take from one look with
+            # the head where it was. The dot stays up and asks for another;
+            # the offset stays as it was unless that one says the same.
+            self.unconfirmed = look.measured
+            change = np.hypot(look.measured[0] - self.offset[0], look.measured[1] - self.offset[1])
+            text = RECENTER_UNSURE.format(px=change)
+            print(text)
+            self._invite_recenter(now, text)
+            return
+        if look.offset is None:
             self._flash(None, RECENTER_FAILED_TEXT, seconds=NOTICE_S)
             return
-        self.offset = offset
+        moved_px = float(np.hypot(look.offset[0] - self.offset[0], look.offset[1] - self.offset[1]))
+        self.offset = look.offset
         # The predictions are now lined up for this posture, so this is the
         # posture to compare with from here on.
-        self.posture.rebase(np.median(np.array(session.samples)[:, HEAD_FEATURES], axis=0))
+        self.posture.rebase(head)
         # The gaze recorded so far carries the offset from before. A hold that
         # starts now must not take its median over both.
         self.raw_history.clear()
         self.filter.reset()
         self.smoothed = None
-        self._flash(None, RECENTERED_TEXT)
+        self._flash(None, recentered_text(moved_px))
 
     # ---- capture / snap ---------------------------------------------------
 

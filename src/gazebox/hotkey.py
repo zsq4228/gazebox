@@ -2,6 +2,7 @@
 
   hold the key         a box follows your gaze; release to select the region
   tap the key          (while AI candidates are on screen) take the next one
+                       (while the re-centre dot waits for it) start the re-centre
                        (otherwise) dismiss the marker left by the last selection
   tap it twice         (with nothing on screen) re-centre: line the gaze estimate
                        up again with one look at a dot
