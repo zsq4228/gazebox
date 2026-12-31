@@ -252,7 +252,220 @@ def overlay(out_dir: Path) -> dict:
     return out
 
 
-SCENARIOS = {fn.__name__: fn for fn in (listener, menubar, overlay)}
+# ---- gazebox.context --------------------------------------------------------
+
+SECRET = "hunter2-not-for-reading"  # typed into the helper's password field; no report may contain it
+OFF_PX = 40  # how far under the button the gaze point is put
+ERROR_PX = 120.0  # the calibration error the lookups are run with; the ring around the gaze is half of it
+SETTLE_S = 2.0 if sys.platform == "darwin" else 0.0  # for a new window to reach the screen
+OCR_LINES = ["def refund(order, amount):", "    raise RefundTooLarge(order.id, amount)", "退款金额 Refund total: 30.00"]
+
+# The window gaze_context looks at. It runs in a process of its own, because
+# the lookups have to cross a process boundary as they do for a real app.
+# Under the button is a stretch of empty window: a gaze point there has one
+# control within reach, the button. The window prints where its widgets are
+# (global points: x, y, width, height), then READY.
+HELPER_WINDOW = r"""
+import sys
+from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
+
+app = QApplication([])
+window = QWidget()
+window.setWindowTitle("Probe Window - invoice.txt")
+layout = QVBoxLayout(window)
+label = QLabel("Quarterly invoice total")
+label.setFixedHeight(24)
+button = QPushButton("Export report")
+field = QLineEdit("refund amount 30.00")
+secret = QLineEdit(sys.argv[2])
+secret.setEchoMode(QLineEdit.EchoMode.Password)
+layout.addWidget(label)
+layout.addWidget(button)
+layout.addSpacing(170)
+layout.addWidget(field)
+layout.addWidget(secret)
+window.setGeometry(200, 200, 420, 340)
+window.show()
+window.setWindowFilePath(sys.argv[1])
+window.raise_()
+window.activateWindow()
+for name, widget in (("label", label), ("button", button), ("field", field), ("secret", secret)):
+    corner = widget.mapToGlobal(widget.rect().topLeft())
+    print(name, corner.x(), corner.y(), widget.width(), widget.height())
+print("READY", flush=True)
+app.exec()
+"""
+
+
+def timed(fn) -> dict:
+    """Run one step and report {"result", "ms"}, or the failure in place of both."""
+    start = time.perf_counter()
+    try:
+        result = fn()
+    except Exception as e:
+        return {"failed": repr(e), "trace": traceback.format_exc()[-1500:]}
+    return {"result": result, "ms": round((time.perf_counter() - start) * 1000, 1)}
+
+
+def start_helper_window(document: Path) -> tuple[subprocess.Popen, dict]:
+    """Start the helper window. Returns its process and where its widgets are: {name: [x, y, w, h]}."""
+    import threading
+
+    helper = subprocess.Popen(
+        [sys.executable, "-c", HELPER_WINDOW, str(document), SECRET], stdout=subprocess.PIPE, text=True
+    )
+    watchdog = threading.Timer(30, helper.kill)  # a helper that never reports must not hang the scenario
+    watchdog.start()
+    widgets: dict = {}
+    try:
+        for line in helper.stdout:
+            words = line.split()
+            if words == ["READY"]:
+                return helper, widgets
+            if len(words) == 5:
+                widgets[words[0]] = [float(word) for word in words[1:]]
+    finally:
+        watchdog.cancel()
+    helper.kill()
+    raise RuntimeError(f"the helper window did not start (exit code {helper.wait(10)})")
+
+
+def gaze_context(out_dir: Path) -> dict:
+    """What gazebox.context says about the helper window: its name, its button, and the button from 40 px off."""
+    from PySide6.QtGui import QGuiApplication
+
+    from gazebox import context, permissions
+    from gazebox.capture import crop, encode_png, grab_primary
+    from gazebox.selection import box_around
+
+    app = QGuiApplication.instance() or QGuiApplication([])
+    screen = app.primaryScreen().geometry()
+    out: dict = {
+        "screen": [screen.width(), screen.height()],
+        "accessibility": permissions.accessibility(),
+        "screen_recording": permissions.screen_recording(),
+        "ocr_available": context.ocr_available(),
+    }
+    document = (out_dir / "invoice.txt").resolve()
+    document.write_text("Quarterly invoice total\n")  # the window is told it shows this file
+    out["document"] = str(document)
+    helper, widgets = start_helper_window(document)
+    try:
+        time.sleep(SETTLE_S)
+        out["helper_pid"], out["widgets"] = helper.pid, widgets
+
+        def centre(name: str) -> tuple[float, float]:
+            x, y, w, h = widgets[name]
+            return x + w / 2, y + h / 2
+
+        def box(point):
+            return box_around(point, 400, screen.width(), screen.height())
+
+        x, y, w, h = widgets["button"]
+        gaze = (x + w / 2, y + h + OFF_PX)  # on empty window, under the middle of the button
+        out["gaze"], out["box"] = list(gaze), box(gaze).as_list()
+
+        # The first message to an app sets up the connection, so it is the slow one. It gets
+        # more time here than gazebox gives it; what it took is in the report.
+        out["first_contact"] = timed(lambda: context.element_chain(helper.pid, *centre("button"), deadline_s=2.0))
+        out["window"] = timed(lambda: context.window_at(*centre("button")))
+        out["chains"] = {
+            name: timed(lambda name=name: context.element_chain(helper.pid, *centre(name))) for name in widgets
+        }
+        found = timed(lambda: context.candidates_near(helper.pid, gaze, ERROR_PX / 2))
+        out["candidates"] = found
+
+        def choose() -> dict:
+            ranked = context.rank_elements(found["result"], gaze, ERROR_PX, box(gaze))
+            winner, shortlist = context.pick(ranked)
+            return {"ranked": ranked, "winner": winner, "shortlist": shortlist}
+
+        out["choice"] = guarded(choose)
+
+        # Text recognition loads its model on first use. Loaded ahead, as the app would at start.
+        start = time.perf_counter()
+        warming = context.warm_up()
+        if warming is not None:
+            warming.join(60)
+        out["warm_up"] = {
+            "started": warming is not None,
+            "finished": warming is not None and not warming.is_alive(),
+            "ms": round((time.perf_counter() - start) * 1000),
+        }
+
+        def select(point, name: str, error_px: float) -> dict:
+            """What the app does on key release: grab the box around the point, then describe it."""
+            rect = box(point)
+            frame = grab_primary()
+            png = encode_png(crop(frame, rect, frame.shape[1] / screen.width()))
+            (out_dir / name).write_bytes(png)
+            return context.collect(point, rect, png, error_px=error_px)
+
+        out["collect"] = timed(lambda: select(gaze, "context_crop.png", ERROR_PX))
+        # With the gaze on the password field, and a calibration fine enough to be sure of it.
+        out["collect_on_secret"] = timed(lambda: select(centre("secret"), "context_secret_crop.png", 8.0))
+
+        # Not asserted on, for tuning: does Vision read interface text in an image as large as
+        # the whole screen, where a line is under its default minimum text height, and what
+        # does asking for smaller text cost?
+        def small_text() -> dict:
+            whole = encode_png(grab_primary())
+            languages = list(context.OCR_LANGUAGES)
+
+            def read(min_text_height):
+                return [line["text"] for line in context._vision_lines(whole, languages, min_text_height)]
+
+            return {"default": timed(lambda: read(None)), "min_height_1_64": timed(lambda: read(1 / 64))}
+
+        out["small_text"] = guarded(small_text)
+        screenshot(out_dir, "context.png")
+    finally:
+        # The window must be gone before the next scenario looks at the screen.
+        helper.terminate()
+        try:
+            helper.wait(10)
+        except subprocess.TimeoutExpired:
+            helper.kill()
+    return out
+
+
+def text_recognition(out_dir: Path) -> dict:
+    """Vision reading three rendered lines: two of code, one of Chinese beside English."""
+    from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage, QPainter
+
+    from gazebox import context
+
+    app = QGuiApplication.instance() or QGuiApplication([])  # noqa: F841  (fonts need an application object)
+    width, height = 900, 260
+    image = QImage(width, height, QImage.Format.Format_RGB32)
+    image.fill(QColor(255, 255, 255))
+    painter = QPainter(image)
+    font = QFont("Menlo")
+    font.setPointSize(20)
+    painter.setFont(font)
+    painter.setPen(QColor(20, 20, 20))
+    for index, line in enumerate(OCR_LINES):
+        painter.drawText(20, 60 + index * 60, line)
+    painter.end()
+    path = out_dir / "ocr_input.png"
+    image.save(str(path))
+    png = path.read_bytes()
+
+    out: dict = {"available": context.ocr_available(), "drawn": OCR_LINES, "size": [width, height]}
+    out["first"] = timed(lambda: context.ocr_lines(png))  # this call loads the model
+    out["second"] = timed(lambda: context.ocr_lines(png))
+    # For choosing the language order: what Vision returns before gazebox tidies the punctuation.
+    out["raw_english_first"] = timed(lambda: context._vision_lines(png, ["en-US", "zh-Hans"]))
+    out["raw_chinese_first"] = timed(lambda: context._vision_lines(png, ["zh-Hans", "en-US"]))
+    lines = out["second"].get("result") or []
+    on_third_line = (200, 60 + 2 * 60 - 8)  # just above the baseline the third line was drawn on
+    out["nearest_to_third_line"] = guarded(
+        lambda: [line["text"] for line in context.nearest_lines(lines, on_third_line, size=(width, height))]
+    )
+    return out
+
+
+SCENARIOS = {fn.__name__: fn for fn in (listener, menubar, overlay, gaze_context, text_recognition)}
 
 
 def main(argv: list[str]) -> int:

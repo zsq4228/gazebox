@@ -33,7 +33,9 @@ dependencies = [
 [project.optional-dependencies]
 snap = ["anthropic>=2.22"]
 mcp = ["mcp>=2.3"]
-all = ["anthropic>=2.22", "mcp>=2.3"]
+# Reads the text in a selection with Apple's Vision framework (context.py).
+ocr = ["pyobjc-framework-Vision; sys_platform == 'darwin'"]
+all = ["anthropic>=2.22", "mcp>=2.3", "pyobjc-framework-Vision; sys_platform == 'darwin'"]
 dev = ["pytest>=8", "anthropic>=2.22", "mcp>=2.3"]
 
 [project.scripts]
