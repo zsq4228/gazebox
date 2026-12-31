@@ -290,10 +290,17 @@ class Overlay(QWidget):
         font.setPointSize(13)
         return font
 
-    def _pill_size(self, text: str, max_width: float = 540.0) -> tuple[str, float, float]:
-        """The text cut to fit a pill at most `max_width` wide, and the pill's size."""
+    def _pill_size(self, text: str, max_width: float | None = None) -> tuple[str, float, float]:
+        """The text cut to fit a pill at most `max_width` wide, and the pill's size.
+
+        With no `max_width` the pill may be as wide as the screen, less a margin.
+        How wide a sentence comes out depends on the fonts the machine has, so a
+        fixed limit would cut the same message short on one machine and not on another.
+        """
+        room = self.width() - 16.0
+        limit = room if max_width is None else min(max_width, room)
         fm = QFontMetrics(self._pill_font())
-        text = fm.elidedText(text, Qt.TextElideMode.ElideRight, int(max(0.0, min(max_width, 540.0) - 20)))
+        text = fm.elidedText(text, Qt.TextElideMode.ElideRight, int(max(0.0, limit - 20)))
         return text, fm.horizontalAdvance(text) + 20, fm.height() + 10
 
     def _draw_pill(self, p: QPainter, x: float, y: float, w: float, h: float, text: str) -> None:

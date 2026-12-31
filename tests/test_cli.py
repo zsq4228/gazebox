@@ -358,6 +358,7 @@ def test_a_file_that_is_not_toml_says_where_it_goes_wrong(capsys):
 def test_a_broken_file_does_not_stop_the_commands_that_do_not_read_it(monkeypatch, capsys):
     path = write_config("snap = maybe\n")
     monkeypatch.setattr("gazebox.skydive.main", lambda **said: 0)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")  # on a Mac this would open a real editor
     assert cli.main(["skydive"]) == 0
     assert cli.main(["config", "--edit"]) == 0  # least of all the one that opens it
     assert f"Edit {path} in a text editor" in capsys.readouterr().out

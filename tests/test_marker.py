@@ -275,11 +275,17 @@ def test_what_shows_something_else_is_counted_in_windows_around_each_cell():
 # ---- what counts as replaced: real text ------------------------------------------------------
 
 
+def needs_its_font(kind: str) -> None:
+    if screens.PAGES[kind].get("han") and not screens.draws_han():
+        pytest.skip("no font with Chinese on this machine: every character would be the same empty box")
+
+
 @pytest.mark.parametrize("kind", list(screens.PAGES))
 @pytest.mark.parametrize("lines", [1, 2, 5, 12])
 def test_text_scrolled_by_whole_lines_is_replaced(kind, lines):
     """The lines of text are where they were, and they are other lines. A terminal scrolls this way with every
     line it prints, and a page with every notch of a mouse wheel."""
+    needs_its_font(kind)
     page, pitch = screens.page(kind), screens.PAGES[kind]["pitch"]
     before, now = framed(page, 10 * pitch), framed(page, (10 + lines) * pitch)
     assert marker.replaced(before, now) and not marker.same(before, now)
@@ -287,6 +293,7 @@ def test_text_scrolled_by_whole_lines_is_replaced(kind, lines):
 
 @pytest.mark.parametrize("kind", list(screens.PAGES))
 def test_another_page_of_text_on_the_same_lines_is_replaced_and_the_same_page_is_not(kind):
+    needs_its_font(kind)
     pitch = screens.PAGES[kind]["pitch"]
     before, other = framed(screens.page(kind, 1), 10 * pitch), framed(screens.page(kind, 2), 10 * pitch)
     assert marker.replaced(before, other)

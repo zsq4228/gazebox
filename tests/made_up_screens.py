@@ -117,6 +117,21 @@ PAGES = {
 
 
 @lru_cache(maxsize=None)
+def draws_han() -> bool:
+    """Whether this machine has a font with Chinese in it.
+
+    Without one, every character comes out as the same empty box, and a page
+    of them tells nothing about how Chinese text looks under a marker.
+    """
+    glyphs = []
+    for character in HAN[:2]:
+        c = Canvas(40, 40, LIGHT)
+        c.text(4, 4, 32, 32, character, INK[LIGHT], 20, HAN_FONTS)
+        glyphs.append(c.array())
+    return bool(np.any(glyphs[0] != glyphs[1]))
+
+
+@lru_cache(maxsize=None)
 def page(kind: str = "prose", seed: int = 1, w: int = 268, lines: int = 60) -> np.ndarray:
     """A tall page of text of one of the PAGES kinds: full lines, one under the other, nothing else."""
     spec = PAGES[kind]
