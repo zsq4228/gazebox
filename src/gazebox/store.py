@@ -21,23 +21,51 @@ from gazebox import config
 ID_PATTERN = re.compile(r"\d{8}-\d{6}-\d{6}")
 
 
+def inside_store(path) -> bool:
+    """Whether `path` names a file directly in the selections folder, with links followed.
+
+    A record is only text in a file, and the paths in it are opened and sent
+    to an agent. One that points anywhere else is not followed.
+    """
+    try:
+        return Path(path).resolve().parent == config.selections_dir().resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 def _read(path: Path) -> dict | None:
-    """The record in `path`, or None when it is missing, unreadable, or its crop is gone."""
+    """The record in `path`, or None when it is missing, unreadable or damaged, or its crop is gone.
+
+    Damaged covers a file that is not a record at all (not JSON, or JSON
+    nested too deep to parse), an id that is not text, and an image that is
+    not a PNG in the selections folder.
+    """
     try:
         record = json.loads(path.read_text())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
-    if not isinstance(record, dict):
+    if not isinstance(record, dict) or not isinstance(record.get("id"), str):
         return None
     image = record.get("image")
-    if not isinstance(image, str) or not Path(image).is_file():
+    if not isinstance(image, str) or not image.endswith(".png") or not inside_store(image):
         return None
-    return record
+    return record if Path(image).is_file() else None
 
 
 def latest_selection() -> dict | None:
     """The current selection: the one latest.json points at."""
     return _read(config.latest_path())
+
+
+def latest_is_damaged() -> bool:
+    """Whether there should be a current selection and it cannot be read.
+
+    True when latest.json is there but gives no record, or is missing while
+    selections are saved. False before the first selection is ever made.
+    """
+    if latest_selection() is not None:
+        return False
+    return config.latest_path().exists() or bool(recent_selections(1))
 
 
 def load_selection(selection_id: str) -> dict | None:

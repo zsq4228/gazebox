@@ -29,6 +29,22 @@ MARKER_TAG = "gazebox: this"
 MARKER_RGB = (255, 0, 170)
 MARKER_COLOR_NAME = "magenta"
 SKYDIVE_PIN_S = 20.0
+# A control's name goes on the tag only when it is this short. A tag has to be
+# read at a glance, and by a model that sees the screen scaled down.
+TAG_NAME_CHARS = 32
+
+
+def marker_tag(name: str | None = None) -> str:
+    """What the marker's tag reads: MARKER_TAG, and the name of the control it frames when that is known and short.
+
+    The first words are always the same, because Skydive's custom
+    instructions tell it to look for them. A name that is too long is left
+    out and not cut short: half a name can be another control's name.
+    """
+    name = " ".join(str(name).split()) if name else ""
+    if not name or len(name) > TAG_NAME_CHARS or not name.isprintable():
+        return MARKER_TAG
+    return f"{MARKER_TAG} = {name}"
 
 
 def home() -> Path:
@@ -204,6 +220,16 @@ class Settings:
     # mode, quit) and run without a Dock icon, as menu bar apps do. Off, there
     # is neither: gazebox is a program in a terminal with an icon in the Dock.
     menu_bar: bool = True
+    # Keep more than the crop with each selection: a picture of the whole
+    # screen at that moment, and what can be read at the spot in words (the
+    # app and window, the page or file, the control, the text in the box; see
+    # context.py). Both hold more of the screen than the crop does, so one
+    # switch turns both off.
+    context: bool = True
+    # When it is clear which control the user looked at, the selection becomes
+    # that control: its frame, its name, a crop of it. Off, the selection
+    # stays the box and the control is only named in the record.
+    snap_elements: bool = True
 
 
 # ---- the config file --------------------------------------------------------------
@@ -369,6 +395,23 @@ CONFIG_KEYS = (
         "Show a gazebox item in the menu bar, with pause, re-centre, recalibrate\n"
         "and quit, and keep gazebox out of the Dock. false gives neither: gazebox\n"
         "is then a program in the terminal with an icon in the Dock.",
+    ),
+    ConfigKey(
+        "context",
+        "context",
+        _flag,
+        "Keep more than the crop with each selection: a picture of the whole\n"
+        "screen at that moment, and what gazebox reads at the spot (the app and\n"
+        "window, the page or file, the control, the text in the box). An agent\n"
+        "that asks for your selection gets these too. false keeps the crop alone.",
+    ),
+    ConfigKey(
+        "snap_elements",
+        "snap_elements",
+        _flag,
+        "When it is clear which control you looked at, the selection becomes that\n"
+        "control: the marker frames it and names it. false keeps the box as the\n"
+        "selection; the control is then only named for the agent.",
     ),
 )
 _KEYS = {key.name: key for key in CONFIG_KEYS}

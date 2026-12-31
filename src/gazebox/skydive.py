@@ -5,7 +5,9 @@ through an API. It does watch the screen, and it has a Custom instructions
 field. gazebox uses those two things:
 
   1. `gazebox run --skydive` leaves a marker on each selection (a magenta frame
-     tagged "gazebox: this"). Skydive sees it like anything else on screen.
+     tagged "gazebox: this", with the control's name after it when gazebox
+     could tell which control was meant). Skydive sees it like anything else
+     on screen.
   2. `gazebox skydive` prints a short text for Skydive's Custom instructions
      that says what the marker means.
 
@@ -27,6 +29,7 @@ When I pick something, gazebox draws a {MARKER_COLOR_NAME} frame around it with 
 
 - When I say "this", "that", "here" or "it" without naming the thing, I mean what is inside that frame.
 - The frame comes from webcam eye tracking, so it is approximate. The thing I mean is inside it or right next to it. Use what I say to work out which element.
+- When gazebox can tell which control I looked at, the frame sits on that control and the tag adds its name, for example "{MARKER_TAG} = Export report".
 - The frame and its tag are only drawn on top of the screen, and clicks pass through them. Act on what is under the frame. Don't click, close or drag the frame or the tag.
 - If there is no such frame on screen, go by my words alone, and ask me if it is unclear what I mean.
 """

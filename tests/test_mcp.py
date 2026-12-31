@@ -15,7 +15,7 @@ import pytest
 from gazebox import config, context_image, mcp_server, selection
 from gazebox.capture import crop, encode_png
 from gazebox.mcp_server import INSTRUCTIONS, build_server, describe, png_size, summarize
-from gazebox.selection import Rect, make_latest, save_selection
+from gazebox.selection import Rect, make_latest, rewrite_selection, save_selection
 
 TOOLS = ["get_gaze_selection", "wait_for_gaze_selection", "get_gaze_context", "list_gaze_selections"]
 IMAGE_TOOLS = ["get_gaze_selection", "wait_for_gaze_selection", "get_gaze_context"]
@@ -590,3 +590,264 @@ def test_describe_and_summarize_take_a_record_and_a_clock():
     unlabelled = {**record, "label": None}
     assert summarize(unlabelled, now)["label"] == 'button "Save"'
     assert describe({"id": "x"}, now) == {"id": "x", "returned_before": False, "note": mcp_server.NOTE}
+
+
+# ---- records that are damaged, and waits that were left open ---------------------------
+
+
+def test_two_waits_open_at_once_the_newer_one_gets_the_selection(fast_poll):
+    """A client that gave up on a wait does not always say so. The call it makes next is the one it listens to."""
+    server = build_server()
+    made = {}
+
+    async def scenario():
+        abandoned = asyncio.ensure_future(server.call_tool("wait_for_gaze_selection", {"timeout_seconds": 2}))
+        await asyncio.sleep(0.05)
+        current = asyncio.ensure_future(server.call_tool("wait_for_gaze_selection", {"timeout_seconds": 2}))
+        await asyncio.sleep(0.05)
+        made.update(save(label="made for the second wait"))
+        return await asyncio.gather(abandoned, current)
+
+    abandoned, current = asyncio.run(scenario())
+    assert [c.type for c in current.content] == ["text", "image"], texts(current)
+    assert info_of(current)["id"] == made["id"] and info_of(current)["returned_before"] is False
+    (said,) = texts(abandoned)
+    assert "newer call" in said and not abandoned.is_error and abandoned.structured_content is None
+
+
+def test_a_wait_that_ended_does_not_stop_the_next_one(fast_poll):
+    server = build_server()
+    assert "No new gaze selection" in texts(call(server, "wait_for_gaze_selection", timeout_seconds=0.02))[0]
+    made = {}
+
+    async def scenario():
+        asyncio.get_running_loop().call_later(0.05, lambda: made.update(save()))
+        return await server.call_tool("wait_for_gaze_selection", {"timeout_seconds": 2})
+
+    assert info_of(asyncio.run(scenario()))["id"] == made["id"]
+
+
+def odd_record(**changes) -> dict:
+    """A saved selection whose record was then changed by hand, in its own file and in latest.json."""
+    record = {**save(), **changes}
+    text = json.dumps(record)
+    for target in (config.latest_path(), *config.selections_dir().glob("*.json")):
+        target.write_text(text)
+    return record
+
+
+@pytest.mark.parametrize("damage", ["deep", "id-list", "id-dict", "infinite-error", "nan-coverage", "rect-text"])
+def test_a_damaged_record_is_answered_in_words_with_a_next_step(damage, fast_poll):
+    """Never a bare "Error executing tool": the agent has to know what to do next."""
+    if damage == "deep":
+        save()
+        config.latest_path().write_text("[" * 100_000)
+    else:
+        odd_record(
+            **{
+                "id-list": {"id": ["20261231-000000-000000"]},
+                "id-dict": {"id": {"is": "a dict"}},
+                "infinite-error": {"calibration_error_px": float("inf")},
+                "nan-coverage": {"expected_coverage": float("nan"), "calibration_error_px": float("nan")},
+                "rect-text": {"rect": "not a rect", "created_at": 7, "kind": {"odd": True}},
+            }[damage]
+        )
+    server = build_server()
+    for tool, args in (
+        ("get_gaze_selection", {}),
+        ("get_gaze_context", {}),
+        ("list_gaze_selections", {}),
+        ("wait_for_gaze_selection", {"timeout_seconds": 0.03}),
+    ):
+        result = call(server, tool, **args)
+        assert not result.is_error, (tool, texts(result))
+        assert result.structured_content is None
+        said = texts(result)[0]
+        assert "Error executing tool" not in said and "NaN" not in said and "Infinity" not in said, (tool, said)
+
+
+def test_a_latest_selection_that_cannot_be_read_is_not_called_no_selection_yet():
+    older = save(label="the one before")
+    save(label="the latest")
+    config.latest_path().write_text("{ cut off")
+    server = build_server()
+    for tool in ("get_gaze_selection", "get_gaze_context"):
+        (said,) = texts(call(server, tool))
+        assert "No gaze selection yet" not in said, said
+        assert "cannot be read" in said and "hold right Option" in said and "list_gaze_selections" in said
+    listing = json.loads(texts(call(server, "list_gaze_selections"))[0])
+    assert [row.get("current") for row in listing["selections"]] == [None, None]
+    assert "cannot be read" in listing["note"]  # and the note does not promise a `current` that is not there
+    assert listing["selections"][1]["id"] == older["id"]
+
+
+def test_a_record_cannot_hand_over_a_file_from_outside_the_selections_folder(tmp_path):
+    secret = config.home() / "secret.txt"
+    secret.parent.mkdir(parents=True, exist_ok=True)
+    secret.write_text("not for the agent")
+    picture = tmp_path / "private.png"
+    picture.write_bytes(encode_png(np.full((20, 30, 3), 90, dtype=np.uint8)))
+    inside = save(label="inside")
+    for outside in (secret, picture):
+        odd_record(image=str(outside))  # in latest.json and in every record's file, `inside`'s too
+        server = build_server()
+        result = call(server)
+        assert [c.type for c in result.content] == ["text"], outside
+        assert "not for the agent" not in texts(result)[0]
+        assert "No saved gaze selection" in texts(call(server, selection_id=inside["id"]))[0]
+    # The same holds for the pictures the context tool opens.
+    odd_record(image=inside["image"], context_image=str(picture), context_rect=[1, 1, 5, 5], region_image=str(picture))
+    result = call(build_server(), "get_gaze_context")
+    assert [c.type for c in result.content] == ["text"] and "has no picture of the screen" in texts(result)[0]
+
+
+# ---- a selection gazebox is still reading ----------------------------------------------------
+
+PENDING, DONE = {"status": "pending"}, {"status": "done"}
+EXPORT = {"label": "Export report (button)", "role": "AXButton", "title": "Export report"}
+
+
+def finish(record: dict, **more) -> dict:
+    """What gazebox does a moment after the release: the same record, written again with what it read."""
+    finished = {**record, "enrichment": DONE, **more}
+    rewrite_selection(finished)
+    return finished
+
+
+@pytest.fixture
+def short_hold(monkeypatch, fast_poll):
+    monkeypatch.setattr(mcp_server, "HOLD_POLL_S", 0.01)
+    monkeypatch.setattr(mcp_server, "PENDING_HOLD_S", 0.25)
+
+
+def test_the_enrichment_status_is_sent_and_a_pending_one_says_to_call_again():
+    server = build_server()
+    record = save(enrichment=PENDING)
+    info = info_of(call(server))
+    assert list(info) == [
+        "id", "selected_at", "age_seconds", "returned_before", "kind", "enrichment", "screen_rect_xywh", "note",
+    ]  # fmt: skip
+    assert info["enrichment"] == PENDING
+    assert info["note"].startswith(mcp_server.NOTE) and "Call get_gaze_selection again in a second or two" in info["note"]
+
+    finish(record, element=EXPORT, kind="element", label=EXPORT["label"])
+    info = info_of(call(server))
+    assert info["enrichment"] == DONE and info["note"] == mcp_server.NOTE and info["element"] == EXPORT
+
+    skipped = {"status": "skipped", "reason": "Context is off (--no-context, or context = false in the config file)."}
+    save(enrichment=skipped)
+    info = info_of(call(server))
+    assert info["enrichment"] == skipped and info["note"] == mcp_server.NOTE
+
+
+def test_a_selection_handed_over_unfinished_is_news_when_it_comes_back_finished():
+    """It keeps its id. `returned_before` would send the agent off to ask for a selection it already has."""
+    server = build_server()
+    record = save(enrichment=PENDING)
+    assert info_of(call(server))["returned_before"] is False
+    assert info_of(call(server))["returned_before"] is False  # still unfinished: asking again is what the note says to do
+    finish(record, element=EXPORT)
+    info = info_of(call(server))
+    assert info["id"] == record["id"] and info["element"] == EXPORT and info["returned_before"] is False
+    assert info_of(call(server))["returned_before"] is True  # and from now on it has been returned before
+
+
+def test_wait_holds_a_selection_that_is_still_being_read_until_it_is_finished(short_hold, monkeypatch):
+    monkeypatch.setattr(mcp_server, "PENDING_HOLD_S", 5.0)  # it comes back when the reading is in, not when this is up
+    server = build_server()
+    made = {}
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        loop.call_later(0.05, lambda: made.update(save(enrichment=PENDING)))
+        loop.call_later(0.15, lambda: finish(made, kind="element", label=EXPORT["label"], element=EXPORT))
+        return await server.call_tool("wait_for_gaze_selection", {"timeout_seconds": 5})
+
+    info = info_of(asyncio.run(scenario()))
+    assert info["id"] == made["id"] and info["enrichment"] == DONE
+    assert info["kind"] == "element" and info["element"] == EXPORT and info["note"] == mcp_server.NOTE
+    assert info_of(call(server))["returned_before"] is True  # it was handed over whole
+
+
+def test_wait_does_not_hold_a_slow_reading_for_long(short_hold):
+    server = build_server()
+    made, taken = {}, {}
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+
+        def select():
+            made.update(save(enrichment=PENDING))
+            taken["at"] = loop.time()
+
+        loop.call_later(0.05, select)
+        result = await server.call_tool("wait_for_gaze_selection", {"timeout_seconds": 5})
+        taken["held"] = loop.time() - taken["at"]
+        return result
+
+    info = info_of(asyncio.run(scenario()))
+    assert info["id"] == made["id"] and info["enrichment"] == PENDING and "again in a second or two" in info["note"]
+    assert 0.25 <= taken["held"] < 1.0
+    # The agent has it, so another wait does not hand it over as if it were new. A get does, once it is finished.
+    assert "No new gaze selection" in texts(call(server, "wait_for_gaze_selection", timeout_seconds=0.05))[0]
+    finish(made, element=EXPORT)
+    info = info_of(call(server))
+    assert info["element"] == EXPORT and info["returned_before"] is False
+
+
+def test_the_hold_is_as_long_as_most_readings_take():
+    assert mcp_server.PENDING_HOLD_S == pytest.approx(0.6) and mcp_server.HOLD_POLL_S < mcp_server.POLL_S
+
+
+def test_wait_out_of_time_hands_over_what_there_is(short_hold):
+    server = build_server()
+    assert "No gaze selection yet" in texts(call(server))[0]
+    record = save(enrichment=PENDING)
+    info = info_of(call(server, "wait_for_gaze_selection", timeout_seconds=0))
+    assert info["id"] == record["id"] and info["enrichment"] == PENDING
+
+
+def test_wait_hands_over_the_target_that_takes_the_place_of_a_region_it_was_holding(short_hold, monkeypatch):
+    """With --snap the region is saved first, and Claude's target after it under an id of its own."""
+    monkeypatch.setattr(mcp_server, "PENDING_HOLD_S", 5.0)
+    server = build_server()
+    made = {}
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        loop.call_later(0.05, lambda: made.update(region=save(enrichment=PENDING)))
+        loop.call_later(0.15, lambda: made.update(target=save(kind="target", label="Run button", enrichment=DONE)))
+        return await server.call_tool("wait_for_gaze_selection", {"timeout_seconds": 5})
+
+    info = info_of(asyncio.run(scenario()))
+    assert info["id"] == made["target"]["id"] and info["label"] == "Run button" and info["enrichment"] == DONE
+
+
+def test_a_record_left_pending_by_a_gazebox_that_was_killed_is_not_believed_for_ever(short_hold):
+    server = build_server()
+    assert "No gaze selection yet" in texts(call(server))[0]
+    record = save(enrichment=PENDING)
+    old = (datetime.now(timezone.utc) - timedelta(seconds=mcp_server.PENDING_BELIEVED_S + 5)).isoformat()
+    stale = {**record, "created_at": old}
+    rewrite_selection(stale)
+    assert mcp_server.is_pending(record) and not mcp_server.is_pending(stale)
+    info = info_of(call(server))
+    assert info["enrichment"] == mcp_server.NEVER_FINISHED and info["note"] == mcp_server.NOTE
+    assert info["returned_before"] is False and info_of(call(server))["returned_before"] is True
+
+
+@pytest.mark.parametrize("status", ["pending", "recorded", 7, ["pending"], {"status": ["pending"]}, {"state": "pending"}])
+def test_an_enrichment_status_of_another_shape_is_passed_on_and_never_waited_for(status, short_hold):
+    server = build_server()
+    assert "No gaze selection yet" in texts(call(server))[0]
+    record = save(enrichment=status)
+    assert not mcp_server.is_pending(record)
+    info = info_of(call(server, "wait_for_gaze_selection", timeout_seconds=1))
+    assert info["enrichment"] == status and info["note"] == mcp_server.NOTE
+    assert info_of(call(server))["returned_before"] is True
+
+
+def test_the_main_tool_says_what_a_pending_selection_is():
+    (tool,) = [t for t in asyncio.run(build_server().list_tools()) if t.name == "get_gaze_selection"]
+    said = " ".join(tool.description.split())
+    assert "While `enrichment` is pending, gazebox is still reading the selection: call again a second later" in said

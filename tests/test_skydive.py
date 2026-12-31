@@ -7,6 +7,20 @@ def test_instructions_describe_the_marker_the_overlay_draws():
     assert "clicks pass through" in text and "approximate" in text
 
 
+def test_the_tag_names_a_control_after_the_words_skydive_was_told_to_look_for():
+    assert config.marker_tag() == config.marker_tag(None) == config.marker_tag("") == config.MARKER_TAG
+    assert config.marker_tag("Export report") == "gazebox: this = Export report"
+    assert config.marker_tag("  Save \n as…  ") == "gazebox: this = Save as…"  # one line, whatever the app called it
+    # A name that would not be read at a glance is left out whole, not cut to something else.
+    assert config.marker_tag("x" * config.TAG_NAME_CHARS) == "gazebox: this = " + "x" * config.TAG_NAME_CHARS
+    assert config.marker_tag("x" * (config.TAG_NAME_CHARS + 1)) == config.MARKER_TAG
+    assert config.marker_tag("bell\x07") == config.MARKER_TAG  # nor one with characters that do not print
+    for name in ("Export report", "保存", "x" * 80):
+        assert config.marker_tag(name).startswith(config.MARKER_TAG)
+    # The instructions pasted into Skydive show the same form.
+    assert f'"{config.marker_tag("Export report")}"' in skydive.INSTRUCTIONS
+
+
 def test_raw_prints_only_the_instructions(capsys):
     assert skydive.main(raw=True) == 0
     assert capsys.readouterr().out == skydive.INSTRUCTIONS

@@ -306,12 +306,17 @@ def _kind(element) -> str:
     return _spelled_out(role) if role else "element"
 
 
-def describe(element) -> str:
-    """A short label for an element: `Export report (button)`, or just `button` when it has no name."""
+def element_name(element) -> str:
+    """What an element is called, on one line: its title, or what it says when it has none. Empty when neither."""
     name = element.get("title")
     if not name and isinstance(element.get("value"), str):
         name = element["value"]  # a line of text or a filled-in field is named by what it says
-    name = " ".join(str(name).split()) if name else ""
+    return " ".join(str(name).split()) if name else ""
+
+
+def describe(element) -> str:
+    """A short label for an element: `Export report (button)`, or just `button` when it has no name."""
+    name = element_name(element)
     if len(name) > _LABEL_CHARS:
         name = name[: _LABEL_CHARS - 1].rstrip() + "…"
     kind = _kind(element)
@@ -1219,8 +1224,8 @@ def collect(
 
     The accessibility lookup gets `deadline_s`; text recognition runs beside
     it and gets `ocr_deadline_s`, since its first call in a process is slow
-    (`warm_up` at start avoids that wait). Text is left out when a password
-    field is in reach of the gaze.
+    (`warm_up` at start avoids that wait). It reads what is drawn, and a
+    password field draws bullets.
     """
     x, y = float(point[0]), float(point[1])
     box = _xywh(rect)

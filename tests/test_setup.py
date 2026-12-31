@@ -1164,11 +1164,11 @@ def test_a_first_run_is_not_a_failure():
     assert "camera 0" not in text  # not tried, so nothing is said about it
 
 
-def test_accessibility_is_reported_as_not_needed():
+def test_accessibility_is_reported_as_optional_with_what_it_adds():
     for status, state in (("denied", "off for Terminal"), ("granted", "on for Terminal"), ("unknown", "could not be read")):
         [line] = [line for line in lines(facts(accessibility=status)) if "Accessibility" in line]
-        assert line.startswith(f"info Accessibility: {state}. gazebox does not need it. Only --warp uses it")
-        assert "fallback" in line
+        assert line.startswith(f"info Accessibility: {state}. gazebox runs without it. With it on, a selection also says")
+        assert "which control you looked at" in line and "--warp has a fallback" in line
 
 
 def test_the_doctor_says_what_it_found_on_a_mac_that_is_set_up():

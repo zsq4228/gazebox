@@ -447,8 +447,8 @@ def permission_line(name: str, report: dict) -> tuple[str, str]:
     if name == "accessibility":
         state = {GRANTED: f"on for {host}", DENIED: f"off for {host}"}.get(status, "could not be read")
         return "info", (
-            f"{title}: {state}. gazebox does not need it. Only --warp uses it, as the fallback when the "
-            f"pointer cannot be moved without it ({page})."
+            f"{title}: {state}. gazebox runs without it. With it on, a selection also says which control you "
+            f"looked at and can become that control, and --warp has a fallback for moving the pointer ({page})."
         )
     if status == GRANTED:
         return "ok", f"{title}: on for {host}"

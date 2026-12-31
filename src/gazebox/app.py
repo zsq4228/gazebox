@@ -1,4 +1,10 @@
-"""The running app: gaze -> box -> capture -> (optional AI snap) -> clipboard + saved selection."""
+"""The running app: gaze -> box -> capture -> clipboard + saved selection, then what the selection is.
+
+A release saves the crop, copies it and marks it at once. A moment later the
+screen around it is kept and what is under the gaze is read in words
+(context.py). When that names one control clearly, the selection becomes the
+control; otherwise, with --snap, Claude is asked to pick a target in the box.
+"""
 
 from __future__ import annotations
 
@@ -9,10 +15,11 @@ import sys
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 
 import numpy as np
 
-from gazebox import config, trace
+from gazebox import config, context, context_image, trace
 from gazebox.calibration import RecenterSession, recenter_look
 from gazebox.capture import crop, encode_png, grab_primary
 from gazebox.features import FEATURE_NAMES, HEAD_FEATURES
@@ -21,7 +28,17 @@ from gazebox.hotkey import Action, HoldTapMachine, HotkeyListener
 from gazebox.model import GazeModel
 from gazebox.pointer import warp_cursor
 from gazebox.posture import PostureMonitor
-from gazebox.selection import HoldEstimator, Rect, make_latest, save_selection
+from gazebox.selection import (
+    KEEP_SELECTIONS,
+    HoldEstimator,
+    Rect,
+    element_rect,
+    make_latest,
+    marker_rect,
+    rewrite_selection,
+    save_element_crop,
+    save_selection,
+)
 
 FLASH_S = 0.9
 # A message that asks the user to do something stays up long enough to be read.
@@ -31,6 +48,25 @@ CAPTURE_DELAY_MS = 120  # let the overlay disappear before the screenshot
 # Sooner, and the hint would blink at the start of every hold.
 NO_GAZE_HINT_S = 0.5
 REVIEW_TEXT = "tap = next · Esc = whole region"
+# How long after a capture the screen around it is written to disk and read.
+# The crop is saved and the marker is up by then (the overlay paints on the
+# next turn of the event loop), and writing that picture keeps the Qt thread
+# for about 60 ms, which nobody should see as a marker that comes late.
+AFTER_MARKER_S = 0.05
+READING_TEXT = "Reading the screen…"
+LOOKING_TEXT = "Claude is looking…"
+# What `context.collect` found that goes into a selection's record.
+CONTEXT_FIELDS = (
+    "app", "window_title", "url", "document", "element", "element_path", "candidates", "text_lines"
+)  # fmt: skip
+# The part of it that is as true of a target picked inside the box as of the box.
+SHARED_FIELDS = ("app", "window_title", "url", "document")
+# Why a selection's record has none of those fields.
+CONTEXT_OFF = "Context is off (--no-context, or context = false in the config file)."
+NOT_MACOS = "gazebox reads the app, the control and the text on macOS only."
+SUPERSEDED = "Another selection, or a cancel, came before gazebox had read this one."
+TARGET_FIRST = "The target was picked before gazebox had read the screen."
+QUIT = "gazebox quit before it had read this one."
 RECENTER_MODES = config.RECENTER_MODES
 # A dot that waits for a tap goes away by itself after this long, so that it
 # is never left sitting on the user's work.
@@ -52,6 +88,103 @@ CALIBRATING_TEXT = "Calibration is running: gazebox carries on when its window c
 # A problem with the camera or the key stays on the overlay this long: it has
 # to be noticed by someone who is not looking for it.
 PROBLEM_S = 8.0
+
+
+def can_enrich() -> bool:
+    """Whether `context.collect` has anything to ask here: it reads the screen through macOS."""
+    return sys.platform == "darwin"
+
+
+def pending() -> dict:
+    """The `enrichment` of a record that is not final: fields, or a finer target, may still follow."""
+    return {"status": "pending"}
+
+
+def skipped(reason: str) -> dict:
+    """The `enrichment` of a record that will get no fields, and why."""
+    return {"status": "skipped", "reason": reason}
+
+
+def is_pending(record: dict | None) -> bool:
+    status = (record or {}).get("enrichment")
+    return isinstance(status, dict) and status.get("status") == "pending"
+
+
+def stored_notice(settings: config.Settings, reads: bool, blocked: str = "") -> str:
+    """Lines for start-up about what is kept with each selection, and how to keep less.
+
+    `reads` says whether selections are also described in words here, and
+    `blocked` holds the lines about what of that cannot be read on this Mac.
+    """
+    where = config.selections_dir()
+    if not settings.context:
+        return f"Only the crop of each selection is kept, in {where} (context is off).\n"
+    kept = "the crop, a picture of the whole screen at that moment"
+    if reads:
+        kept += (
+            ", and what gazebox reads at the spot (app, window title, page or file, the control, the text in the box)"
+        )
+    text = (
+        f"Each selection is kept in {where}, the last {KEEP_SELECTIONS}: {kept}. "
+        "--no-context keeps the crop alone.\n"
+    )
+    if reads and settings.snap_elements:
+        text += (
+            "When it is clear which control you looked at, the selection becomes that control "
+            "(--no-snap-elements keeps the box).\n"
+        )
+    return text + blocked
+
+
+def controls_blocked() -> str:
+    """A line for start-up when Accessibility is off, which leaves controls unnamed; empty when it is on."""
+    try:
+        from gazebox import permissions
+
+        if permissions.accessibility() != permissions.DENIED:
+            return ""
+        return (
+            f"Accessibility is off for {permissions.host_name()}, so gazebox cannot name the control you look at. "
+            f"To get that, turn it on in {permissions.settings_path('accessibility')} and start gazebox again.\n"
+        )
+    except Exception:
+        return ""
+
+
+def text_blocked() -> str:
+    """A line for start-up when the text in a selection cannot be read, for want of the Vision framework."""
+    try:
+        if context.ocr_available():
+            return ""
+    except Exception:
+        return ""
+    return (
+        "Text recognition is not installed, so the text in a selection is not read. "
+        "To get it: pip install 'gazebox[ocr]'\n"
+    )
+
+
+@dataclass
+class Capture:
+    """What the latest release captured, kept until its record is final.
+
+    The record is final once the screen around the selection has been written
+    and read, and Claude has answered when it was asked.
+    """
+
+    frame: np.ndarray | None  # the whole screenshot; dropped once nothing more is cut from it
+    scale: float  # its pixels per logical pixel
+    rect: Rect
+    centre: tuple[float, float]
+    png: bytes  # the crop of `rect`
+    record: dict
+    due: float  # when the follow-up may run
+    # What the record's `enrichment` becomes when it is final; None while the reading is still to come.
+    outcome: dict | None = None
+    followed_up: bool = False
+    # Claude is asked only when the reading names no control, so it waits for the reading.
+    claude_waits: bool = False
+    unwritten: bool = False  # the record has changed since it was last written to disk
 
 
 def headline(text: str) -> str:
@@ -124,6 +257,14 @@ class GazeboxApp:
         # because that was too large a change to take from a single look.
         self.unconfirmed: tuple[float, float] | None = None
         self.executor = ThreadPoolExecutor(max_workers=1)
+        # Reading what is under a selection (context.collect) has a worker of its own: it waits for
+        # macOS, and must hold up neither the Qt thread nor Claude's answer.
+        self.reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gazebox-context")
+        self.capture: Capture | None = None  # the latest capture, while its record is not final
+        self.reading: Future | None = None  # context.collect at work on that capture
+        self.latest_id: str | None = None  # the selection latest.json points at
+        self.warming = None  # the thread loading the text recognition model, from start()
+        self._reading_failed = False
         # Paused from the menu: the tracker is stopped, so the camera is off.
         self.paused = False
         # `gazebox calibrate` running as a child process, started from the menu.
@@ -198,6 +339,13 @@ class GazeboxApp:
         self.timer.start(16)
         signal.signal(signal.SIGINT, lambda *_: self.qt_app.quit())
         menu_line = self._make_menu() if self.settings.menu_bar else ""
+        reads = self._reads_screen()
+        if reads:
+            # The first text recognition in a process takes over a second, so it is done now.
+            try:
+                self.warming = context.warm_up()
+            except Exception:
+                self.warming = None
         err = f"{self.model.error_px:.0f} px" if self.model.error_px else "unknown"
         key = self.settings.hotkey
         print(
@@ -241,6 +389,7 @@ class GazeboxApp:
                 if self.settings.skydive
                 else ""
             )
+            + stored_notice(self.settings, reads, controls_blocked() + text_blocked() if reads else "")
             + menu_line
             + "Ctrl+C to quit."
         )
@@ -255,7 +404,9 @@ class GazeboxApp:
         self.timer.stop()
         self.listener.stop()
         self.tracker.stop()
+        self._abandon_capture(QUIT)  # no record is left saying that more is on its way
         self.executor.shutdown(wait=False, cancel_futures=True)
+        self.reader.shutdown(wait=False, cancel_futures=True)
         if self.menu is not None:
             self.menu.close()
         if self.calibrating is not None and self.calibrating.poll() is None:
@@ -441,7 +592,7 @@ class GazeboxApp:
 
     def _clear_screen(self) -> None:
         """Drop whatever is going on: a hold, candidates on screen, Claude's answer on its way, the dot, a marker."""
-        self.generation += 1
+        self._next_generation()
         self.candidates = []
         self.machine.reset()
         self.recentering, self.invite_until, self.unconfirmed = None, 0.0, None
@@ -524,12 +675,13 @@ class GazeboxApp:
             self.state.gaze = self.smoothed
             self._dirty = True
 
+        self._poll_capture(now)
         self._poll_snap(now)
 
         if self.flash_until and now >= self.flash_until:
             # The status text goes; a pinned marker stays until its own deadline.
             self.flash_until = 0.0
-            self.state = self._State(pin=self.state.pin)
+            self.state = self._State(pin=self.state.pin, pin_label=self.state.pin_label)
             self._dirty = True
 
         if self.pin_until and now >= self.pin_until:
@@ -541,7 +693,7 @@ class GazeboxApp:
 
     def handle(self, action: Action, t: float) -> None:
         if action is Action.SELECT_START:
-            self.generation += 1
+            self._next_generation()
             self.candidates = []
             self.flash_until = 0.0
             self.pin_until = 0.0
@@ -579,13 +731,13 @@ class GazeboxApp:
             # The other candidates leave the screen. The one taken last is already
             # the selection, so there is nothing left to do or to announce.
             self.candidates = []
-            self.state = self._State(pin=self.state.pin)
+            self.state = self._State(pin=self.state.pin, pin_label=self.state.pin_label)
             self._dirty = True
         elif action is Action.CANCEL:
             if self.candidates and self.region is not None:
                 self._back_to_region()  # Esc while the candidates are on screen
                 return
-            self.generation += 1
+            self._next_generation()
             self.candidates = []
             self.pin_until = 0.0
             if self.tracer is not None:
@@ -703,7 +855,16 @@ class GazeboxApp:
 
     # ---- capture / snap ---------------------------------------------------
 
+    def _reads_screen(self) -> bool:
+        """Whether a selection is also described in words: context is on, and this is a Mac."""
+        return self.settings.context and can_enrich()
+
     def _capture(self, rect: Rect, centre: tuple[float, float], gen: int) -> None:
+        """Take the screenshot and make the box the selection: saved, copied, marked.
+
+        Everything slower (the picture of the whole screen, reading what is
+        under the gaze) is left to `_follow_up`, a moment later.
+        """
         if gen != self.generation:
             return
         try:
@@ -713,8 +874,15 @@ class GazeboxApp:
             return
         scale = frame.shape[1] / self.screen_w
         rgb = crop(frame, rect, scale)
-        record = save_selection(
-            encode_png(rgb),
+        png = encode_png(rgb)
+        if self._reads_screen():
+            outcome = None
+        else:
+            outcome = skipped(NOT_MACOS if self.settings.context else CONTEXT_OFF)
+        # With something still to come (the reading, Claude's target) the record says so, and a reader can wait.
+        more_to_come = outcome is None or self.settings.snap
+        record = self._save(
+            png,
             {
                 "kind": "region",
                 "rect": rect.as_list(),
@@ -722,22 +890,259 @@ class GazeboxApp:
                 "calibration_error_px": self.model.error_px,
                 **self._box_meta(),
                 "label": None,
+                "enrichment": pending() if more_to_come else outcome,
             },
         )
         self._to_clipboard(rgb)
+        self.capture = Capture(frame, scale, rect, centre, png, record, self.clock() + AFTER_MARKER_S, outcome)
         if not self.settings.snap:
             self._point_at(rect)
             self._flash(rect, self._done_text("Region copied"), pin=True)
             return
+        self.region, self.region_rgb, self.region_scale, self.region_record = rect, rgb, scale, record
+        if outcome is None and self.settings.snap_elements:
+            # A control that is clear from the reading needs no call to Claude, so Claude waits for it.
+            self.capture.claude_waits = True
+            self.state = self._State(region=rect, status=READING_TEXT)
+            self._dirty = True
+        else:
+            self._ask_claude()
+
+    def _ask_claude(self) -> None:
+        """Hand the region to Claude, on the worker thread, to pick the likely targets in it."""
         from gazebox.snap import find_candidates
 
-        self.region, self.region_rgb, self.region_scale, self.region_record = rect, rgb, scale, record
-        self.state = self._State(region=rect, status="Claude is looking…")
+        self.state = self._State(region=self.region, status=LOOKING_TEXT)
         self._dirty = True
         self.pending = self.executor.submit(
-            find_candidates, rgb, self.settings.model, self.settings.effort
+            find_candidates, self.region_rgb, self.settings.model, self.settings.effort
         )
-        self.pending_gen = gen
+        self.pending_gen = self.generation
+
+    # ---- after the capture: the screen around it, and what it shows in words ----
+    #
+    # Nothing below may raise into the Qt loop or cost a selection: the crop is
+    # saved and copied before any of it runs.
+
+    def _save(self, png: bytes, meta: dict) -> dict:
+        record = save_selection(png, meta)
+        self.latest_id = record["id"]
+        return record
+
+    def _make_latest(self, record: dict) -> None:
+        make_latest(record)
+        self.latest_id = record["id"]
+
+    def _write(self, capture: Capture) -> None:
+        """Write the capture's record again if it has changed, and latest.json when that points at it."""
+        if not capture.unwritten:
+            return
+        capture.unwritten = False
+        try:
+            rewrite_selection(capture.record, latest=capture.record.get("id") == self.latest_id)
+        except Exception as e:
+            self._say_reading_failed(e)
+
+    def _next_generation(self) -> None:
+        """A new selection or a cancel: whatever is still on its way for the selection before is stale."""
+        self.generation += 1
+        self._abandon_capture(SUPERSEDED)
+
+    def _abandon_capture(self, reason: str) -> None:
+        """Stop waiting for the latest capture's reading. A result that arrives after this is never looked at.
+
+        Its record must not go on saying that more is on its way, so it gets
+        the outcome it had reached, or `reason` for having none.
+        """
+        capture, self.capture = self.capture, None
+        reading, self.reading = self.reading, None
+        if reading is not None:
+            reading.cancel()  # one that has not started never will
+        if capture is None:
+            return
+        if is_pending(capture.record):
+            capture.record["enrichment"] = capture.outcome or skipped(reason)
+            capture.unwritten = True
+        self._write(capture)
+
+    def _poll_capture(self, now: float) -> None:
+        """Carry the latest capture on: its follow-up when that is due, then what the reading found."""
+        capture = self.capture
+        if capture is None:
+            return
+        if not capture.followed_up and now >= capture.due:
+            self._follow_up()
+        reading = self.reading
+        if reading is None or not reading.done():
+            return
+        if self.machine.holding:
+            # The key is down. If this turns into a new selection the reading
+            # is stale; if it is a tap on the marker, the marker goes first.
+            return
+        self.reading = None
+        took = None
+        try:
+            took = self._describe(capture, reading.result())
+        except Exception as e:  # collect does not raise, but nothing from a worker may reach the Qt loop
+            capture.outcome = skipped(f"Reading the screen failed ({e}).")
+            self._say_reading_failed(e)
+        self._reading_over(capture, took)
+
+    def _follow_up(self) -> None:
+        """Once the marker is up: keep the screen around the selection, and start reading what is under the gaze.
+
+        The picture and the record that points at it are written in one go on
+        the Qt thread, with no other selection saved in between: saving one
+        prunes every context image that no record points at.
+        """
+        capture = self.capture
+        if capture is None or capture.followed_up:
+            return
+        capture.followed_up = True
+        if self.settings.context and capture.frame is not None:
+            fields = context_image.save_context_image(capture.frame, capture.rect, capture.scale)
+            capture.record.update(fields)
+            capture.unwritten = capture.unwritten or bool(fields)
+        if capture.outcome is None:
+            try:
+                self.reading = self.reader.submit(
+                    context.collect, capture.centre, capture.rect, capture.png, error_px=self.model.error_px
+                )
+            except Exception as e:
+                capture.outcome = skipped(f"Reading the screen failed ({e}).")
+                self._say_reading_failed(e)
+        if self.reading is not None:
+            self._write(capture)
+        else:
+            self._reading_over(capture, None)
+
+    def _reading_over(self, capture: Capture, took: tuple[Rect, np.ndarray, dict] | None) -> None:
+        """The reading has ended, or there was none: show what it changed, and give Claude its turn if it waited."""
+        capture.frame = None  # nothing more is cut from the screenshot
+        waited, capture.claude_waits = capture.claude_waits, False
+        try:
+            if took is not None:
+                self._show_element(*took, fresh=waited)
+            elif waited:
+                self._ask_claude()
+        except Exception as e:
+            self._say_reading_failed(e)
+        self._settle()
+        self._write(capture)  # not final yet: what was read is there for a reader while Claude looks
+
+    def _settle(self) -> None:
+        """Make the latest capture's record final, once nothing more is on its way for it."""
+        capture = self.capture
+        if capture is None or capture.outcome is None or capture.claude_waits or self.pending is not None:
+            return
+        self.capture = None
+        if capture.record.get("enrichment") != capture.outcome:
+            capture.record["enrichment"] = capture.outcome
+            capture.unwritten = True
+        self._write(capture)
+
+    def _finish_region(self) -> None:
+        """Claude has answered: bring the region's record up to date before anything else is saved.
+
+        An answer can beat the follow-up. The picture of the screen has to be
+        written, and the region's record pointing at it, before a target is
+        saved: saving prunes pictures that no record points at.
+        """
+        self._follow_up()
+        self._settle()
+
+    def _describe(self, capture: Capture, found: dict) -> tuple[Rect, np.ndarray, dict] | None:
+        """Put what `context.collect` found into the capture's record (in memory; `_write` saves it).
+
+        When it names a control and the selection may become one, the record
+        becomes that control: its frame, its label, a crop of it. The box
+        stays in the record as the wider region. Returns (frame, crop,
+        element) then, and None when the selection stays the box.
+        """
+        record = capture.record
+        new = {**record, **{key: found.get(key) for key in CONTEXT_FIELDS}}
+        if found.get("timing_ms"):
+            new["enrichment_ms"] = found["timing_ms"]
+        left_out = found.get("skipped")
+        outcome = {"status": "done", **({"left_out": dict(left_out)} if left_out else {})}
+        took = None
+        element = found.get("element")
+        target = self._control_frame(capture, element) if self.settings.snap_elements else None
+        if target is not None:
+            rgb = crop(capture.frame, target, capture.scale)
+            if rgb.size:
+                new.update(
+                    kind="element",
+                    rect=target.as_list(),
+                    label=element.get("label"),
+                    image=save_element_crop(record, encode_png(rgb)),
+                    region_rect=capture.rect.as_list(),
+                    region_image=record["image"],
+                )
+                if isinstance(new.get("context_scale"), (int, float)):
+                    # The picture of the screen frames the selection, which is the control now.
+                    new["context_rect"] = context_image.box_in_image(target, new["context_scale"])
+                took = (target, rgb, element)
+        record.update(new)
+        capture.outcome, capture.unwritten = outcome, True
+        return took
+
+    def _control_frame(self, capture: Capture, element) -> Rect | None:
+        """The frame the selection takes when it becomes `element`, or None when it stays the box.
+
+        `collect` names an element only when one is well ahead of the rest.
+        Even then the box stays when the control is larger than the box (an
+        editor pane says less about where the user looked than the box does)
+        or lies wholly outside the box the user saw.
+        """
+        if not isinstance(element, dict) or capture.frame is None:
+            return None
+        target = element_rect(element.get("frame"), self.screen_w, self.screen_h)
+        box = capture.rect
+        if target is None or target.w * target.h > box.w * box.h:
+            return None
+        apart = (
+            target.x >= box.x + box.w
+            or box.x >= target.x + target.w
+            or target.y >= box.y + box.h
+            or box.y >= target.y + target.h
+        )
+        return None if apart else target
+
+    def _show_element(self, target: Rect, rgb: np.ndarray, element: dict, fresh: bool) -> None:
+        """The selection has become a control: copy its crop, and move the marker (or the flash) onto it.
+
+        `fresh` says that nothing was marked yet, because the region was
+        still waiting for this. Otherwise the marker moves only when it is
+        still up: one the user has tapped away stays away.
+        """
+        self._to_clipboard(rgb)
+        self._point_at(target)
+        if fresh:  # the region and its "reading" text make way
+            self.candidates = []
+            self.state = self._State()
+            self._dirty = True
+        if self.recentering is not None or self.invite_until:
+            return  # the re-centre dot has the screen
+        pinned = self.settings.pin_s > 0
+        if pinned and not fresh and self.state.pin is None:
+            return
+        now = self.clock()
+        frame = marker_rect(target, self.screen_w, self.screen_h)
+        text = self._done_text(f"{element.get('label') or 'Control'} copied")
+        if pinned:
+            self.state = self._State(pin=frame, pin_label=context.element_name(element), status=text)
+            if fresh or not self.pin_until:
+                self.pin_until = now + self.settings.pin_s
+        else:
+            self.state = self._State(flash=frame, status=text)
+        self.flash_until = now + FLASH_S
+        self._dirty = True
+
+    def _say_reading_failed(self, error: Exception) -> None:
+        if not self._reading_failed:  # once is enough; the selections go on
+            print(f"Could not read or save what is around a selection ({error}). The selection itself was saved.")
+            self._reading_failed = True
 
     def _poll_snap(self, now: float) -> None:
         if self.pending is None or not self.pending.done():
@@ -753,10 +1158,12 @@ class GazeboxApp:
         try:
             cands = fut.result()
         except Exception as e:
+            self._finish_region()
             self._point_at(self.region)
             self._flash(self.region, self._done_text(f"AI failed ({e}); region kept"), pin=True)
             return
         if not cands:
+            self._finish_region()
             self._point_at(self.region)
             self._flash(self.region, self._done_text("No clear target; region kept"), pin=True)
             return
@@ -783,22 +1190,33 @@ class GazeboxApp:
         )
         record = self.committed.get(index)
         if record is None:
-            record = self.committed[index] = save_selection(
+            # The region's record first: the target shares its picture of the screen.
+            self._finish_region()
+            region = self.region_record or {}
+            shared = {key: region[key] for key in SHARED_FIELDS if region.get(key) is not None}
+            status = region.get("enrichment")
+            read = isinstance(status, dict) and not is_pending(region)
+            record = self.committed[index] = self._save(
                 encode_png(sub),
                 {
                     "kind": "target",
                     "rect": target.as_list(),
                     "label": c.label,
                     "region_rect": self.region.as_list(),
-                    "region_image": self.region_record["image"] if self.region_record else None,
+                    "region_image": region.get("image"),
                     "other_candidates": [x.label for x in self.candidates if x is not c],
                     "calibration_error_px": self.model.error_px,
                     **self._box_meta(),
+                    **context_image.reuse_context(self.region_record, target),
+                    **shared,
+                    # A target is final when it is saved: a reading of the region that
+                    # has not ended by now is not waited for.
+                    "enrichment": dict(status) if read else skipped(TARGET_FIRST),
                 },
             )
         else:
             # Tapping round to a candidate again: it is saved already.
-            make_latest(record)
+            self._make_latest(record)
         self._to_clipboard(sub)
         self._point_at(target)
         pinned = self.settings.pin_s > 0
@@ -821,7 +1239,7 @@ class GazeboxApp:
         """The whole region is the selection again (Esc while candidates are on screen)."""
         self.candidates = []
         if self.region_record is not None:
-            make_latest(self.region_record)
+            self._make_latest(self.region_record)
         if self.region_rgb is not None:
             self._to_clipboard(self.region_rgb)
         self._point_at(self.region)
@@ -881,7 +1299,7 @@ class GazeboxApp:
         if self.state.pin is None:
             return
         if self.candidates:  # the candidates are still on screen: only the marker goes
-            self.state.pin = None
+            self.state.pin, self.state.pin_label = None, ""
         else:
             self.state = self._State()
             self.flash_until = 0.0

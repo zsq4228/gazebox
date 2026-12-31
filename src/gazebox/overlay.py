@@ -8,7 +8,7 @@ from PySide6.QtCore import QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
-from gazebox.config import MARKER_RGB, MARKER_TAG
+from gazebox.config import MARKER_RGB, MARKER_TAG, marker_tag
 from gazebox.selection import Rect
 
 ACCENT = QColor(64, 156, 255)
@@ -29,6 +29,7 @@ class OverlayState:
     status: str = ""
     flash: Rect | None = None  # green box on what was just captured, or on the AI candidate taken
     pin: Rect | None = None  # marker left on the selection for screen agents (--pin / --skydive)
+    pin_label: str = ""  # the name of the control the marker frames, for its tag; empty when it frames a box
     gaze: tuple[float, float] | None = None  # debug dot (--show-gaze)
     dot: tuple[float, float] | None = None  # the dot to look at during a re-centre
     dot_text: str = ""  # what to do with it, shown under the dot
@@ -104,7 +105,7 @@ class Overlay(QWidget):
         if s.flash is not None:
             self._box(p, self._q(s.flash), CONFIRM, 3, 40)
         if s.pin is not None:
-            tag = self._marker(p, self._q(s.pin))
+            tag = self._marker(p, self._q(s.pin), marker_tag(s.pin_label))
             if marked_label:
                 self._pill_beside(p, tag, marked_label)
         if s.status:
@@ -153,12 +154,13 @@ class Overlay(QWidget):
         p.setBrush(fill)
         p.drawRoundedRect(r, 10, 10)
 
-    def _marker(self, p: QPainter, r: QRectF) -> QRectF:
+    def _marker(self, p: QPainter, r: QRectF, text: str = MARKER_TAG) -> QRectF:
         """A frame and a tag that a model watching the screen can pick out.
 
         No fill, so what is inside stays readable. The white line under the
         coloured one keeps the frame visible on light and dark backgrounds, and
-        the colour is one that app UIs rarely use. Returns where the tag went.
+        the colour is one that app UIs rarely use. `text` is what the tag
+        reads (config.marker_tag). Returns where the tag went.
         """
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(QColor(255, 255, 255, 235), 8))
@@ -166,13 +168,13 @@ class Overlay(QWidget):
         p.setPen(QPen(MARK, 4))
         p.drawRoundedRect(r, 10, 10)
 
-        tag = self._tag_rect(r)
+        tag = self._tag_rect(r, text)
         p.setPen(QPen(QColor(255, 255, 255, 235), 2))
         p.setBrush(MARK)
         p.drawRoundedRect(tag, 6, 6)
         p.setPen(TEXT)
         p.setFont(self._tag_font())
-        p.drawText(tag, Qt.AlignmentFlag.AlignCenter, MARKER_TAG)
+        p.drawText(tag, Qt.AlignmentFlag.AlignCenter, text)
         return tag
 
     @staticmethod
@@ -182,10 +184,10 @@ class Overlay(QWidget):
         font.setBold(True)
         return font
 
-    def _tag_rect(self, r: QRectF) -> QRectF:
-        """Where the marker's tag goes for a frame at `r`."""
+    def _tag_rect(self, r: QRectF, text: str = MARKER_TAG) -> QRectF:
+        """Where the marker's tag goes for a frame at `r`, when the tag reads `text`."""
         fm = QFontMetrics(self._tag_font())
-        w, h = fm.horizontalAdvance(MARKER_TAG) + 18, fm.height() + 8
+        w, h = fm.horizontalAdvance(text) + 18, fm.height() + 8
         # The tag goes outside the frame so it never covers what was selected:
         # above it, or below when the frame touches the top of the screen.
         x, y = r.left() - 2, r.top() - h - 5

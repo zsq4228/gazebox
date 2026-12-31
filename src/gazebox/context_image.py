@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from gazebox import config
+from gazebox.store import inside_store
 
 # Vision models shrink an image whose long edge is above roughly this, so
 # nothing is gained by keeping or sending more.
@@ -62,12 +63,14 @@ def save_context_image(frame, rect, scale: float) -> dict:
       context_rect   [x, y, w, h] of the box in that image's pixels
       context_scale  that image's pixels per logical pixel
 
-    Where the app calls it: in `GazeboxApp._capture` (app.py), with the frame
-    that `grab_primary()` has just returned and the scale worked out from it.
-    The fields go into the metadata of the `save_selection` call that follows.
-    No other `save_selection` may run between the two: its pruning removes a
-    context image that no saved selection points at. In `_capture` none can,
-    because every selection is saved on the Qt thread.
+    Where the app calls it: in `GazeboxApp._follow_up` (app.py), a moment
+    after the capture, so that writing the picture does not hold up the crop
+    or the marker. It passes the frame `grab_primary()` returned and the
+    scale worked out from it, puts the fields into the selection's record and
+    writes that record again (`selection.rewrite_selection`). No
+    `save_selection` may run between the two: its pruning removes a context
+    image that no saved selection points at. None can, because both happen
+    in one call on the Qt thread, where every selection is saved.
 
     Returns {} when the image cannot be written. A full disk then costs the
     context, not the selection.
@@ -98,7 +101,9 @@ def reuse_context(record: dict | None, rect) -> dict:
 
     Where the app calls it: in `GazeboxApp._commit` (app.py), when a target is
     saved for the first time, with the region's record (`self.region_record`)
-    and the target's rect. The fields go into the target's metadata.
+    and the target's rect. The fields go into the target's metadata. A
+    selection that becomes a control keeps its record and its picture, and
+    only its box moves: `box_in_image` gives the new one.
     """
     if not record:
         return {}
@@ -131,10 +136,14 @@ def drop_unused_context_images(folder: Path) -> None:
 
 
 def _source(record: dict) -> tuple[str, str] | None:
-    """Which stored image shows what is around this selection: (path, "screen" or "region")."""
+    """Which stored image shows what is around this selection: (path, "screen" or "region").
+
+    Only a file in the selections folder counts: a record is text that
+    anything could have written, and its paths are not followed elsewhere.
+    """
     for key, kind in (("context_image", "screen"), ("region_image", "region")):
         path = record.get(key)
-        if isinstance(path, str) and Path(path).is_file():
+        if isinstance(path, str) and inside_store(path) and Path(path).is_file():
             return path, kind
     return None
 

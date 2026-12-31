@@ -242,6 +242,7 @@ def run_the_app(monkeypatch):
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     monkeypatch.setattr(app_mod, "HotkeyListener", Keys)
+    monkeypatch.setattr(app_mod, "can_enrich", lambda: False)  # nothing is selected here, so nothing is read
     monkeypatch.setattr(app_mod.signal, "signal", lambda *args: None)
     QTimer.singleShot(0, app.quit)
     guard = QTimer()

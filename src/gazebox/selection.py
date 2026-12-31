@@ -18,6 +18,14 @@ from gazebox.filters import StickyBox
 from gazebox.store import latest_selection  # noqa: F401  (reading lives in store.py; the name stays importable here)
 
 KEEP_SELECTIONS = 50
+# The crop of the control a selection was narrowed to, beside the selection's own image.
+ELEMENT_SUFFIX = ".element.png"
+# The marker around a control is at least this many px on a side, so that the
+# frame of a small one (a checkbox, an icon) can still be seen, and it stands
+# this far outside the control, so that its line does not cover the control's
+# own edge.
+MARKER_MIN_PX = 24
+MARKER_OUTSET_PX = 4
 # A median over fewer samples than this is too easily one stray frame.
 MIN_SETTLE_SAMPLES = 3
 # What to read when the window holds too few samples: the last few frames, from
@@ -245,6 +253,33 @@ def box_around(center: tuple[float, float], size: tuple[int, int], screen_w: int
     return Rect(x, y, w, h)
 
 
+def element_rect(frame, screen_w: int, screen_h: int) -> Rect | None:
+    """A control's frame as whole pixels on the screen, or None when it has none there.
+
+    `frame` is [x, y, w, h] in screen points as the accessibility lookup
+    reports it, fractions included. It is rounded outwards, so that nothing
+    of the control is cut off, and clipped to the screen.
+    """
+    try:
+        x, y, w, h = (float(v) for v in frame)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (x, y, w, h)) or w <= 0 or h <= 0:
+        return None
+    x0, y0 = max(0, math.floor(x)), max(0, math.floor(y))
+    x1, y1 = min(int(screen_w), math.ceil(x + w)), min(int(screen_h), math.ceil(y + h))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return Rect(x0, y0, x1 - x0, y1 - y0)
+
+
+def marker_rect(rect: Rect, screen_w: int, screen_h: int) -> Rect:
+    """Where the marker's frame goes for a control at `rect`: just outside it, never too small to see, on the screen."""
+    w = max(rect.w + 2 * MARKER_OUTSET_PX, MARKER_MIN_PX)
+    h = max(rect.h + 2 * MARKER_OUTSET_PX, MARKER_MIN_PX)
+    return box_around(rect.center, (w, h), screen_w, screen_h)
+
+
 class HoldEstimator:
     """Which rectangle a hold of the key shows and which one a release captures.
 
@@ -344,6 +379,13 @@ class HoldEstimator:
         return box_around(centre, self.hold_wh, *self.screen)
 
 
+def _write_json(path: Path, record: dict) -> None:
+    """Put `record` at `path` in one step: the MCP server, another process, may be reading the file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(record, indent=2, ensure_ascii=False))
+    tmp.replace(path)
+
+
 def save_selection(png: bytes, meta: dict) -> dict:
     """Write the image and its metadata, point latest.json at it, prune old ones."""
     folder = config.selections_dir()
@@ -358,7 +400,7 @@ def save_selection(png: bytes, meta: dict) -> dict:
         "image": str(image_path),
         **meta,
     }
-    (folder / f"{sel_id}.json").write_text(json.dumps(record, indent=2, ensure_ascii=False))
+    _write_json(folder / f"{sel_id}.json", record)
     make_latest(record)
     _prune(folder)
     return record
@@ -368,14 +410,38 @@ def make_latest(record: dict) -> None:
     """Point latest.json at a selection that is already saved."""
     latest = config.latest_path()
     latest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = latest.with_suffix(".tmp")
-    tmp.write_text(json.dumps(record, indent=2, ensure_ascii=False))
-    tmp.replace(latest)
+    _write_json(latest, record)
+
+
+def rewrite_selection(record: dict, latest: bool = True) -> None:
+    """Write a saved selection again, after its record gained or changed fields.
+
+    The selection keeps its id and its place among the saved ones, and
+    nothing is pruned, so a context image written a moment ago for this
+    record is safe. `latest` says whether latest.json points at this
+    selection and has to follow.
+    """
+    _write_json(config.selections_dir() / f"{record['id']}.json", record)
+    if latest:
+        make_latest(record)
+
+
+def save_element_crop(record: dict, png: bytes) -> str:
+    """Write the crop of the control a saved selection was narrowed to. Returns its path.
+
+    It gets a file of its own. The selection's first image, the whole box,
+    stays as it is: a reader that still holds the record from before may be
+    about to open it.
+    """
+    path = config.selections_dir() / f"{record['id']}{ELEMENT_SUFFIX}"
+    path.write_bytes(png)
+    return str(path)
 
 
 def _prune(folder: Path) -> None:
     records = sorted(folder.glob("*.json"))
     for old in records[:-KEEP_SELECTIONS]:
         old.unlink(missing_ok=True)
-        old.with_suffix(".png").unlink(missing_ok=True)
+        for suffix in (".png", ELEMENT_SUFFIX):
+            old.with_name(old.stem + suffix).unlink(missing_ok=True)
     drop_unused_context_images(folder)

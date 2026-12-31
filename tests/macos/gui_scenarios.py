@@ -719,9 +719,300 @@ def app_quartz(out_dir: Path) -> dict:
     return app_shell(out_dir, "quartz")
 
 
+# ---- one selection, end to end ---------------------------------------------------------------
+
+HOLD_S = 1.2  # how long right Option is held: long enough for the box to settle on the gaze
+HEAD = (0.5, 0.45, 0.0, 0.6)  # the head features of someone sitting still in front of the camera
+SELECTION_STOP_MS = 75000  # this scenario waits for text recognition to load, so it may take longer than the others
+
+
+def gaze_features(point, screen):
+    """The gaze features of eyes resting on `point`, as `synthetic_calibration` reads them."""
+    import numpy as np
+
+    h, v = point[0] / screen[0] - 0.5, point[1] / screen[1] - 0.5
+    return np.array([h, v, h, v, *HEAD], dtype=float)
+
+
+def synthetic_calibration(screen, error_px: float, box_px: int):
+    """A calibration that maps `gaze_features(point, screen)` back to `point`, to the pixel.
+
+    A fitted model is a few px off, and here the gaze has to sit exactly 40 px
+    under the button. It claims a mean error of `error_px`, and an error on
+    each axis that makes the box `box_px` on a side at the default coverage.
+    """
+    from statistics import NormalDist
+
+    import numpy as np
+
+    from gazebox import config
+    from gazebox.model import GazeModel
+
+    width, height = screen
+    weights = np.zeros((9, 2))
+    weights[0, 0], weights[1, 1] = width, height  # the first two columns are h and v
+    model = GazeModel(
+        mean=np.zeros(9), scale=np.ones(9), weights=weights, y_mean=np.array([width / 2, height / 2]), screen=(width, height)
+    )
+    half_box_in_rms = NormalDist().inv_cdf((1 + config.Settings().box_coverage ** 0.5) / 2)
+    model.error_px = error_px
+    model.rms_x_px = model.rms_y_px = box_px / (2 * half_box_in_rms)
+    model.head_mean = np.array(HEAD)
+    return model
+
+
+class SteadyGaze:
+    """Stands in for the tracker: no camera, and eyes that rest on one point.
+
+    A runner has no camera, and asking macOS for one would leave its prompt
+    on the screen. Each time the app asks, this hands over at most one frame,
+    30 a second as a camera does, stamped with the time it is handed over.
+    """
+
+    features = None  # the gaze features to report; the scenario sets them
+
+    def __init__(self, camera_index=0, *args, **kwargs):
+        self.error = None
+        self._next = 0.0
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def drain(self):
+        now = time.monotonic()
+        if SteadyGaze.features is None or now < self._next:
+            return []
+        self._next = now + 1 / 30
+        return [(now, SteadyGaze.features)]
+
+
+def made_up_screen(width: int, height: int):
+    """A screenshot for where there is no screen to grab: 2 px to the point, and not blank."""
+    import numpy as np
+
+    rows, columns = np.indices((height * 2, width * 2))
+    frame = np.empty((height * 2, width * 2, 3), dtype=np.uint8)
+    frame[..., 0], frame[..., 1], frame[..., 2] = columns % 256, rows % 256, (rows + columns) % 256
+    return frame
+
+
+def marker_pixels(frame, rect, scale: float, pad: int = 60) -> int:
+    """How many pixels of the marker's colour a screen grab shows on and around `rect` ([x, y, w, h] in points)."""
+    import numpy as np
+
+    from gazebox import config
+
+    x, y, w, h = rect
+    x0, y0 = int(max(0, x - pad) * scale), int(max(0, y - pad) * scale)
+    x1, y1 = int((x + w + pad) * scale), int((y + h + pad) * scale)
+    distance = np.abs(frame[y0:y1, x0:x1].astype(int) - np.array(config.MARKER_RGB)).sum(axis=2)
+    return int((distance <= 24).sum())
+
+
+def app_selection(out_dir: Path) -> dict:
+    """One selection through the whole app: hold right Option with the gaze 40 px under a button, and let go.
+
+    The overlay, the key listener, the screen capture and the reading of the
+    screen are the real ones. Only the camera is not: a tracker that reports
+    a steady gaze stands in, with a calibration made to map it to the pixel.
+    Anywhere but a Mac the keys are put on the app's queue and the screenshot
+    is made up, so that the same steps run as far as they can.
+    """
+    import os
+    import shutil
+    import threading
+
+    home = out_dir / "selection-home"  # what gazebox saves goes where the report goes, and is uploaded with it
+    shutil.rmtree(home, ignore_errors=True)
+    os.environ["GAZEBOX_HOME"] = str(home)
+
+    import cv2
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+
+    import gazebox.tracker
+    from gazebox import app as app_mod
+    from gazebox import config, context, macos, permissions, store
+
+    on_a_mac = sys.platform == "darwin"
+    SteadyGaze.features = None
+    gazebox.tracker.GazeTracker = SteadyGaze
+    app = QApplication([])
+    app.setQuitOnLastWindowClosed(False)
+    geo = app.primaryScreen().geometry()
+    screen = (geo.width(), geo.height())
+    if not on_a_mac:
+        app_mod.HotkeyListener = NoKeyboard
+        app_mod.grab_primary = lambda: made_up_screen(*screen)
+    out: dict = {
+        "screen": list(screen),
+        "accessibility": permissions.accessibility(),
+        "screen_recording": permissions.screen_recording(),
+        "ocr_available": context.ocr_available(),
+        "hide_dock_icon": macos.hide_dock_icon(),  # as run_app does for a menu bar app
+        "steps": [],
+    }
+    document = (out_dir / "invoice.txt").resolve()
+    document.write_text("Quarterly invoice total\n")
+    helper, widgets = start_helper_window(document)
+    done = {"finished": False}
+    try:
+        time.sleep(SETTLE_S)
+        gaze = gaze_point(widgets)
+        out["helper_pid"], out["widgets"], out["gaze"] = helper.pid, widgets, list(gaze)
+        button = widgets["button"]
+        # The first message to an app sets up the connection and is the slow one, as in gaze_context.
+        out["first_contact"] = timed(
+            lambda: context.element_chain(helper.pid, button[0] + button[2] / 2, button[1] + button[3] / 2, deadline_s=2.0)
+        )
+
+        SteadyGaze.features = gaze_features(gaze, screen)
+        model = synthetic_calibration(screen, ERROR_PX, BOX_PX)
+        settings = config.Settings(hotkey="right_option", recenter="off", menu_bar=True, pin_s=20.0)
+        gazebox_app = app_mod.GazeboxApp(settings, model, app)
+        out["box_wh"] = list(gazebox_app.box_wh)
+
+        heard: list = []
+        handle, save = gazebox_app.handle, gazebox_app._save
+
+        def note(action, t):
+            heard.append(action.value)
+            return handle(action, t)
+
+        def note_save(png, meta):
+            record = save(png, meta)
+            out.setdefault("saved_at_release", dict(record))  # as it is the moment the key comes up
+            return record
+
+        gazebox_app.handle, gazebox_app._save = note, note_save
+        gazebox_app.start()
+        out["listener"] = {"active": gazebox_app.listener.active, "problem": gazebox_app.listener.problem}
+
+        phase = {"name": "start", "since": time.monotonic(), "key_up_sent": False}
+
+        def go(name: str) -> None:
+            out["steps"].append([phase["name"], round(time.monotonic() - phase["since"], 2)])
+            phase.update(name=name, since=time.monotonic())
+
+        def press() -> None:
+            if on_a_mac:
+                # From a thread: the event loop has to turn while the key is down.
+                threading.Thread(target=lambda: post_right_option(HOLD_S), daemon=True).start()
+            else:
+                gazebox_app.keys.put(("down", time.monotonic()))
+
+        def tap_the_key() -> None:
+            if on_a_mac:
+                post_right_option(0.08)  # shorter than a hold: a tap
+            else:
+                now = time.monotonic()
+                gazebox_app.keys.put(("down", now - 0.08))
+                gazebox_app.keys.put(("up", now))
+
+        def pin() -> list | None:
+            return gazebox_app.state.pin.as_list() if gazebox_app.state.pin is not None else None
+
+        def grab(name: str, around) -> dict:
+            frame = app_mod.grab_primary()
+            scale = frame.shape[1] / screen[0]
+            cv2.imwrite(str(out_dir / name), cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+            seen = {"scale": scale, "frame": list(frame.shape), "pin": pin(), "pin_label": gazebox_app.state.pin_label}
+            if around is not None:
+                seen["marker_pixels"] = marker_pixels(frame, around, scale)
+            return seen
+
+        def crop_report(path) -> dict | None:
+            if not isinstance(path, str):
+                return None
+            image = cv2.imread(path, cv2.IMREAD_COLOR)
+            if image is None:
+                return {"path": path, "wh": None, "spread": None}
+            # The spread of the pixel values is 0 for a blank image.
+            return {"path": path, "wh": [image.shape[1], image.shape[0]], "spread": round(float(image.std()), 2)}
+
+        def finish() -> None:
+            if done["finished"]:
+                return
+            done["finished"] = True
+            watch.stop()
+            out["heard"] = list(heard)
+            record = out.get("record") or {}
+            out["crops"] = guarded(
+                lambda: {key: crop_report(record.get(key)) for key in ("image", "region_image", "context_image")}
+            )
+            out["home"] = sorted(str(path.relative_to(home)) for path in home.rglob("*") if path.is_file())
+            guarded(gazebox_app.shutdown)
+            app.quit()
+
+        def tick() -> None:
+            name, waited = phase["name"], time.monotonic() - phase["since"]
+            if name == "start" and waited >= (1.5 if on_a_mac else 0.05):
+                go("warm_up")
+            elif name == "warm_up":
+                # Text recognition loads its model when the app starts. A selection made before
+                # that is done would wait for it, so the key is not pressed until it is.
+                warming = gazebox_app.warming
+                if warming is None or not warming.is_alive() or waited >= 30:
+                    out["warm_up"] = {"started": warming is not None, "finished": warming is None or not warming.is_alive()}
+                    out["post"] = guarded(press) or "posted"
+                    go("hold")
+            elif name == "hold":
+                if "box_while_held" not in out and waited >= HOLD_S * 0.75:
+                    box = gazebox_app.state.box
+                    out["box_while_held"] = box.as_list() if box is not None else None
+                if not on_a_mac and not phase["key_up_sent"] and waited >= HOLD_S:
+                    phase["key_up_sent"] = True
+                    gazebox_app.keys.put(("up", time.monotonic()))
+                if "saved_at_release" in out or waited >= HOLD_S + 6:
+                    go("reading")
+            elif name == "reading":
+                # Until the app has nothing more to add: the picture of the screen, and what it read there.
+                record = store.latest_selection()
+                final = record is not None and not app_mod.is_pending(record) and gazebox_app.capture is None
+                if final or waited >= 10:
+                    out["record"], out["read_s"] = record, round(waited, 2)
+                    go("marked")
+            elif name == "marked" and waited >= 0.7:  # time for the marker to be painted where it now belongs
+                around = pin() or (out.get("record") or {}).get("rect")
+                phase["around"] = around
+                out["marked"] = guarded(lambda: grab("selection_marked.png", around))
+                out["tap"] = guarded(tap_the_key) or "posted"
+                go("tapped")
+            elif name == "tapped" and waited >= 0.9:
+                out["cleared"] = guarded(lambda: grab("selection_cleared.png", phase.get("around")))
+                finish()
+
+        def safely() -> None:
+            try:
+                tick()
+            except Exception as e:
+                out["failed"] = {"in": phase["name"], "error": repr(e), "trace": traceback.format_exc()[-1500:]}
+                finish()
+
+        watch = QTimer()
+        watch.timeout.connect(safely)
+        watch.start(50)
+        QTimer.singleShot(SELECTION_STOP_MS, finish)
+        app.exec()
+        out["steps"].append([phase["name"], round(time.monotonic() - phase["since"], 2)])
+    finally:
+        helper.terminate()
+        try:
+            helper.wait(10)
+        except subprocess.TimeoutExpired:
+            helper.kill()
+    return out
+
+
 SCENARIOS = {
     fn.__name__: fn
-    for fn in (listener, menubar, overlay, gaze_context, text_recognition, display, key_test, app_pynput, app_quartz)
+    for fn in (
+        listener, menubar, overlay, gaze_context, text_recognition, display, key_test, app_pynput, app_quartz,
+        app_selection,
+    )  # fmt: skip
 }
 
 

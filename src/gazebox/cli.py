@@ -33,6 +33,8 @@ FLAGS = {
     "box_coverage": "--box-coverage",
     "trace": "--trace / --no-trace",
     "menu_bar": "--menu / --no-menu",
+    "context": "--context / --no-context",
+    "snap_elements": "--snap-elements / --no-snap-elements",
 }
 
 
@@ -192,6 +194,22 @@ def build_parser(defaults: config.Settings, in_file: dict) -> argparse.ArgumentP
         "gazebox out of the Dock. --no-menu gives neither: gazebox then shows in the Dock",
     )
 
+    run.add_argument(
+        "--context",
+        action=switch,
+        default=defaults.context,
+        help="keep more than the crop with each selection: a picture of the whole screen at that moment, and what "
+        "gazebox reads at the spot (the app and window, the page or file, the control, the text in the box). "
+        "--no-context keeps the crop alone",
+    )
+    run.add_argument(
+        "--snap-elements",
+        action=switch,
+        default=defaults.snap_elements,
+        help="when it is clear which control you looked at, make the selection that control: the marker frames it "
+        "and names it. --no-snap-elements keeps the box as the selection",
+    )
+
     first = sub.add_parser(
         "setup",
         help="go through what gazebox needs (permissions, the face model, a calibration, the key), then start",
@@ -250,6 +268,8 @@ def run_settings(parser: argparse.ArgumentParser, args: argparse.Namespace, defa
         skydive=skydive,
         trace=args.trace,
         menu_bar=args.menu,
+        context=args.context,
+        snap_elements=args.snap_elements,
     )
 
 

@@ -51,7 +51,7 @@ def test_the_smoke_tests_ask_for_scenarios_that_exist(scenarios):
     asked = set()
     for test_file in (ROOT / "tests" / "macos").glob("test_*.py"):
         asked |= set(re.findall(r"""(?:run_scenario|report)\(\s*["'](\w+)["']""", test_file.read_text()))
-    assert {"gaze_context", "text_recognition", "listener"} <= asked
+    assert {"gaze_context", "text_recognition", "listener", "app_selection"} <= asked
     assert asked <= set(scenarios.SCENARIOS)
 
 
@@ -149,6 +149,87 @@ def test_the_app_scenario_runs_to_the_end(tmp_path, backend):
     assert actions["paused"] == [True, "Resume tracking", "Paused", ["start", "stop"]]
     assert actions["resumed"] == [False, "Pause tracking", ["start", "stop", "start"]]
     assert actions["skydive"] == [True, 20.0, True]
+
+
+def test_the_selection_scenario_runs_to_the_end(scenarios, tmp_path):
+    """The whole app on one selection. Here the keys are put on its queue and the screenshot is made up, and
+    there is nothing to read the screen with; the hold, the capture, the saved files and the marker are real."""
+    result = run("app_selection", tmp_path)
+    assert "failed" not in result, json.dumps(result, indent=1)
+    assert [step[0] for step in result["steps"]] == ["start", "warm_up", "hold", "reading", "marked", "tapped"]
+    assert result["heard"] == ["select_start", "select_end", "dismiss"]
+    assert result["warm_up"] == {"started": False, "finished": True} and result["first_contact"]["result"] == []
+    assert result["box_wh"] == [scenarios.BOX_PX, scenarios.BOX_PX]
+
+    # The synthetic calibration puts the gaze where the scenario means it to be, to the pixel.
+    button, gaze = result["widgets"]["button"], result["gaze"]
+    assert gaze == [button[0] + button[2] / 2, button[1] + button[3] + scenarios.OFF_PX]
+    saved = result["saved_at_release"]
+    x, y, w, h = saved["rect"]
+    assert saved["kind"] == "region" and saved["rect"] == result["box_while_held"]
+    assert abs(x + w / 2 - gaze[0]) <= 1 and abs(y + h / 2 - gaze[1]) <= 1
+    assert x <= button[0] and y <= button[1] and button[0] + button[2] <= x + w and button[1] + button[3] <= y + h
+
+    # Nothing can be read here, and the record says so; the picture of the screen is kept all the same.
+    record = result["record"]
+    assert record["id"] == saved["id"] and record["kind"] == "region" and record["rect"] == saved["rect"]
+    assert record["enrichment"]["status"] == "skipped" and "macOS" in record["enrichment"]["reason"]
+    crops = result["crops"]
+    assert crops["image"]["wh"] == [2 * w, 2 * h] and crops["image"]["spread"] > 2  # 2 px to the point, not blank
+    assert crops["region_image"] is None and max(crops["context_image"]["wh"]) <= 1568
+    assert sorted(name.split("/", 1)[1] for name in result["home"] if name.startswith("selections/")) == sorted(
+        [f"{record['id']}.json", f"{record['id']}.png", Path(record["context_image"]).name]
+    )
+
+    # The marker went up on the selection and the tap took it down. A made-up screenshot shows neither.
+    assert result["marked"]["pin"] == saved["rect"] and result["marked"]["pin_label"] == ""
+    assert result["cleared"]["pin"] is None
+    assert result["marked"]["scale"] == 2.0 and result["marked"]["marker_pixels"] == 0
+    for name in ("selection_marked.png", "selection_cleared.png"):
+        assert (tmp_path / name).read_bytes().startswith(b"\x89PNG\r\n")
+
+
+def test_the_calibration_made_for_the_selection_scenario_is_exact(scenarios):
+    import numpy as np
+
+    from gazebox.selection import HoldEstimator
+    from gazebox import config
+
+    screen = (1512, 982)
+    model = scenarios.synthetic_calibration(screen, scenarios.ERROR_PX, scenarios.BOX_PX)
+    for point in ((410.5, 318.0), (0.0, 0.0), (1511.0, 981.0), (756.0, 491.0)):
+        assert model.predict_point(scenarios.gaze_features(point, screen)) == pytest.approx(point, abs=1e-6)
+    assert model.error_px == scenarios.ERROR_PX
+    assert HoldEstimator(config.Settings(), screen, model.axis_rms()).box_wh == (scenarios.BOX_PX, scenarios.BOX_PX)
+    assert np.allclose(model.head_reference(), scenarios.HEAD)  # the head it reports is where it "calibrated"
+
+
+def test_the_stand_in_tracker_hands_over_frames_at_a_camera_s_pace(scenarios, monkeypatch):
+    clock = {"t": 100.0}
+    monkeypatch.setattr(scenarios.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(scenarios.SteadyGaze, "features", None)
+    tracker = scenarios.SteadyGaze(0)
+    assert tracker.drain() == [] and tracker.error is None  # no gaze to report yet
+    monkeypatch.setattr(scenarios.SteadyGaze, "features", "the features")
+    assert tracker.drain() == [(100.0, "the features")]
+    clock["t"] += 0.016  # the app asks again one step later
+    assert tracker.drain() == []
+    clock["t"] += 0.02
+    assert tracker.drain() == [(100.036, "the features")]
+
+
+def test_marker_pixels_counts_the_marker_colour_around_a_rect(scenarios):
+    import numpy as np
+
+    from gazebox import config
+
+    frame = np.zeros((400, 600, 3), dtype=np.uint8)
+    frame[100:110, 200:300] = config.MARKER_RGB  # 1000 px of marker, at 2 px to the point
+    assert scenarios.marker_pixels(frame, [100, 50, 50, 5], 2.0) == 1000
+    assert scenarios.marker_pixels(frame, [100, 50, 50, 5], 2.0, pad=0) == 1000
+    assert scenarios.marker_pixels(frame, [200, 150, 20, 20], 2.0, pad=10) == 0
+    frame[100:110, 200:300] = (250, 6, 160)  # a display's colour profile shifts it a little
+    assert scenarios.marker_pixels(frame, [100, 50, 50, 5], 2.0) == 1000
 
 
 def test_the_smoke_tests_of_first_run_ask_for_their_scenarios(scenarios):

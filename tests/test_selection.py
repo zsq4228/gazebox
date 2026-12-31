@@ -15,7 +15,7 @@ from gaze_scenarios import (
     hold_with_live_box,
     moves_under_a_still_gaze,
 )
-from gazebox import config
+from gazebox import config, store
 from gazebox.capture import crop
 from gazebox.selection import (
     KEEP_SELECTIONS,
@@ -421,3 +421,82 @@ def test_old_selections_are_pruned():
     assert len(list(config.selections_dir().glob("*.json"))) == KEEP_SELECTIONS
     assert len(list(config.selections_dir().glob("*.png"))) == KEEP_SELECTIONS
     assert latest_selection()["i"] == KEEP_SELECTIONS + 4
+
+
+# ---- a selection that is written again, and one that became a control ---------------------
+
+
+def test_a_saved_selection_can_be_written_again_with_more_in_it():
+    from gazebox.selection import rewrite_selection
+
+    first = save_selection(b"one", {"kind": "region", "rect": [1, 2, 3, 4]})
+    second = save_selection(b"two", {"kind": "region"})
+    files = sorted(p.name for p in config.selections_dir().iterdir())
+
+    first["window_title"] = "Invoice"
+    rewrite_selection(first, latest=False)  # an earlier selection: latest.json is left where it points
+    assert store.load_selection(first["id"]) == first and latest_selection() == second
+
+    second["text_lines"] = ["退款金额"]
+    rewrite_selection(second)
+    assert store.load_selection(second["id"]) == second and latest_selection() == second
+    assert "退款金额" in config.latest_path().read_text(encoding="utf-8")  # written as text, not as escapes
+    # Nothing new in the folder, no half-written file left behind, and nothing pruned.
+    assert sorted(p.name for p in config.selections_dir().iterdir()) == files
+    assert sorted(p.name for p in config.home().iterdir()) == ["latest.json", "selections"]
+
+
+def test_writing_a_selection_again_prunes_nothing():
+    """A context image is written first and the record that points at it second; nothing may tidy it away between."""
+    from gazebox.context_image import SUFFIX
+    from gazebox.selection import rewrite_selection
+
+    record = save_selection(b"one", {"kind": "region"})
+    picture = config.selections_dir() / f"20270101-000000-000000{SUFFIX}"
+    picture.write_bytes(b"jpeg")
+    rewrite_selection({**record, "note": "no pointer to the picture yet"})
+    assert picture.exists()
+    rewrite_selection({**record, "context_image": str(picture)})
+    save_selection(b"two", {"kind": "region"})  # this one prunes, and the picture is pointed at by now
+    assert picture.exists()
+
+
+def test_the_crop_of_a_control_gets_a_file_of_its_own_and_goes_with_its_selection():
+    from gazebox.selection import ELEMENT_SUFFIX, save_element_crop
+
+    record = save_selection(b"the box", {"kind": "region"})
+    path = save_element_crop(record, b"the control")
+    assert path == str(config.selections_dir() / f"{record['id']}{ELEMENT_SUFFIX}")
+    assert Path(path).read_bytes() == b"the control" and Path(record["image"]).read_bytes() == b"the box"
+    assert store.inside_store(path) and path.endswith(".png")  # a path the MCP server will open
+    for i in range(KEEP_SELECTIONS):
+        save_selection(b"x", {"i": i})
+    assert not Path(path).exists() and not Path(record["image"]).exists()
+    assert len(list(config.selections_dir().iterdir())) == 2 * KEEP_SELECTIONS
+
+
+def test_a_control_frame_becomes_whole_pixels_on_the_screen():
+    from gazebox.selection import element_rect
+
+    assert element_rect([200.0, 300.0, 120.0, 32.0], 1440, 900) == Rect(200, 300, 120, 32)
+    assert element_rect([200.4, 300.6, 120.2, 31.5], 1440, 900) == Rect(200, 300, 121, 33)  # outwards
+    assert element_rect([-30, 880, 100, 50], 1440, 900) == Rect(0, 880, 70, 20)  # cut at the screen's edge
+    assert element_rect([1400, 10, 100, 20], 1440, 900) == Rect(1400, 10, 40, 20)
+    for off_screen in ([1440, 10, 50, 20], [-60, 10, 50, 20], [10, 900, 50, 20], [10, -40, 50, 20]):
+        assert element_rect(off_screen, 1440, 900) is None
+    for not_a_frame in (None, [], [1, 2, 3], "frame", [1, 2, "wide", 4], [1, 2, 0, 10], [1, 2, 10, -3],
+                        [float("nan"), 2, 10, 10], [1, 2, float("inf"), 10]):  # fmt: skip
+        assert element_rect(not_a_frame, 1440, 900) is None
+
+
+def test_the_marker_around_a_control_stands_just_outside_it_and_is_never_too_small():
+    from gazebox.selection import MARKER_MIN_PX, MARKER_OUTSET_PX, marker_rect
+
+    assert (MARKER_MIN_PX, MARKER_OUTSET_PX) == (24, 4)
+    assert marker_rect(Rect(200, 300, 120, 32), 1440, 900) == Rect(196, 296, 128, 40)
+    # A checkbox, an icon: padded to a frame that can be seen, around the same centre.
+    assert marker_rect(Rect(500, 400, 14, 14), 1440, 900) == Rect(495, 395, 24, 24)
+    assert marker_rect(Rect(500, 400, 6, 60), 1440, 900) == Rect(491, 396, 24, 68)
+    # At the edge of the screen it stays on the screen.
+    assert marker_rect(Rect(0, 0, 10, 10), 1440, 900) == Rect(0, 0, 24, 24)
+    assert marker_rect(Rect(1380, 880, 60, 20), 1440, 900) == Rect(1372, 872, 68, 28)

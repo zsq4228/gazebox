@@ -108,9 +108,26 @@ class OtherScreen:
         return self._geometry
 
 
-def make_app(monkeypatch, qt_app, model, snap=False, candidates=None, warp=False, pin_s=0.0, screen=None, **settings):
+def make_app(
+    monkeypatch, qt_app, model, snap=False, candidates=None, warp=False, pin_s=0.0, screen=None, collect=None, **settings
+):
+    """The app with stand-ins for the camera, the keys, the screenshot and Claude.
+
+    `collect` stands in for context.collect, and with it the app believes it
+    is on a Mac where the screen can be read. Without it there is nothing to
+    read, as on any machine that is not a Mac.
+    """
     monkeypatch.setattr(app_mod, "HotkeyListener", FakeKeys)
     settings.setdefault("menu_bar", False)  # the tests of the menu ask for it
+
+    def never(*args, **kwargs):
+        raise AssertionError("the screen was read where there is nothing to read it with")
+
+    monkeypatch.setattr(app_mod, "can_enrich", lambda: collect is not None)
+    monkeypatch.setattr(app_mod.context, "collect", collect or never)
+    monkeypatch.setattr(app_mod.context, "warm_up", lambda: None)
+    monkeypatch.setattr(app_mod, "controls_blocked", lambda: "")
+    monkeypatch.setattr(app_mod, "text_blocked", lambda: "")
     moved = []
     monkeypatch.setattr(app_mod, "warp_cursor", lambda x, y: moved.append((x, y)))
     import gazebox.tracker
@@ -532,7 +549,8 @@ def test_tapping_round_to_a_candidate_again_writes_no_new_files(monkeypatch, qt_
     first = latest_selection()
     tap(a)
     files = sorted(config.selections_dir().iterdir())
-    assert len(files) == 6  # the region and two candidates, an image and a record each
+    # The region and two candidates, an image and a record each, and the one picture of the screen they share.
+    assert len(files) == 7 and [f.name.endswith(".context.jpg") for f in files].count(True) == 1
     tap(a)
     assert latest_selection() == first and clipboard_size() == (80, 40)
     tap(a)
@@ -2584,6 +2602,7 @@ def running(monkeypatch, qt_app, model):
 
     seen_while_running = {}
     monkeypatch.setattr(app_mod, "HotkeyListener", FakeKeys)
+    monkeypatch.setattr(app_mod, "can_enrich", lambda: False)  # no selection is made here, and nothing is warmed up
     monkeypatch.setattr(gazebox.tracker, "GazeTracker", FakeTracker)
     monkeypatch.setattr(app_mod.signal, "signal", lambda *args: None)
     monkeypatch.setattr(macos, "hide_dock_icon", lambda: seen_while_running.setdefault("dock_hidden", True))

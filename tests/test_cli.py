@@ -352,7 +352,7 @@ def test_config_prints_the_path_and_each_value_with_where_it_came_from(capsys):
     rows = {line.split()[0]: line.split() for line in out.splitlines() if line.startswith("  ")}
     assert list(rows) == [key.name for key in config.CONFIG_KEYS] == [
         "hotkey", "hotkey_backend", "camera", "mode", "pin_seconds", "snap", "model", "effort", "warp", "recenter",
-        "box_follow", "box_coverage", "trace", "menu_bar",
+        "box_follow", "box_coverage", "trace", "menu_bar", "context", "snap_elements",
     ]  # fmt: skip
     assert rows["hotkey"][:4] == ["hotkey", "=", '"alt_r"', "default"] and rows["hotkey"][-1] == "--key"
     assert rows["pin_seconds"][:4] == ["pin_seconds", "=", "0", "default"]
@@ -596,10 +596,10 @@ def test_doctor_only_reads(mac, monkeypatch, capsys):
     assert mac.settings_opened == [] and mac.opened == []
 
 
-def test_doctor_names_accessibility_as_not_needed(mac, capsys):
+def test_doctor_names_accessibility_as_optional(mac, capsys):
     assert cli.main(["doctor"]) == 0  # it is off on the made-up Mac, and gazebox is ready all the same
     out = capsys.readouterr().out
-    assert "  info Accessibility: off for Terminal. gazebox does not need it. Only --warp uses it" in out
+    assert "  info Accessibility: off for Terminal. gazebox runs without it. With it on, a selection also says" in out
 
 
 def test_doctor_json_prints_the_same_as_one_object(mac, capsys):
@@ -736,6 +736,39 @@ def test_the_key_listener_and_the_menu_can_be_chosen(monkeypatch):
     assert s.hotkey_backend == "auto" and s.menu_bar is False
     s = run_settings(monkeypatch, ["run", "--hotkey-backend", "quartz", "--menu"])
     assert s.hotkey_backend == "quartz" and s.menu_bar is True
+
+
+def test_context_and_the_snap_to_a_control_are_on_and_each_can_be_switched_off(monkeypatch, capsys):
+    s = run_settings(monkeypatch, ["run"])
+    assert s.context is True and s.snap_elements is True
+    s = run_settings(monkeypatch, ["run", "--no-context"])
+    assert s.context is False and s.snap_elements is True
+    s = run_settings(monkeypatch, ["--no-snap-elements", "--snap"])  # with no command, and beside --snap
+    assert s.snap_elements is False and s.context is True and s.snap is True
+    assert run_settings(monkeypatch, ["run", "--no-snap"]).snap_elements is True  # --no-snap is still Claude's switch
+
+    write_config("context = false\nsnap_elements = false\n")
+    s = run_settings(monkeypatch, ["run"])
+    assert s.context is False and s.snap_elements is False
+    s = run_settings(monkeypatch, ["run", "--context", "--snap-elements"])  # a flag overrides the file for one run
+    assert s.context is True and s.snap_elements is True
+    capsys.readouterr()
+    assert cli.main(["config"]) == 0
+    rows = {line.split()[0]: line.split(None, 3) for line in capsys.readouterr().out.splitlines() if line[:2] == "  "}
+    assert rows["context"][2] == "false" and rows["context"][3].startswith("file ")
+    assert rows["context"][3].rstrip().endswith("--context / --no-context")
+    assert rows["snap_elements"][3].rstrip().endswith("--snap-elements / --no-snap-elements")
+
+    write_config('context = "off"\n')
+    assert cli.main(["run"]) == 2
+    assert 'context must be true or false, not "off"' in capsys.readouterr().err
+
+
+def test_the_template_says_what_context_keeps_and_what_the_snap_does():
+    text = config.config_template()
+    assert "# context = true" in text and "# snap_elements = true" in text
+    assert "a picture of the whole\n# screen at that moment" in text and "false keeps the crop alone" in text
+    assert "the selection becomes that\n# control" in text
 
 
 def test_help_names_setup_and_what_doctor_can_do(capsys):
