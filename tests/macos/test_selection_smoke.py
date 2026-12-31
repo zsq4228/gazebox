@@ -1,4 +1,4 @@
-"""One selection through the whole app, on a real Mac: key, overlay, screen capture, reading the screen, marker.
+"""Selections through the whole app, on a real Mac: key, overlay, screen capture, reading the screen, marker.
 
 Skipped everywhere else (see mac_gui.py). The scenario `app_selection` runs
 the real GazeboxApp once and the tests below look at what it reported. Only
@@ -6,6 +6,12 @@ the camera is replaced: a tracker reports a steady gaze 40 px under the
 helper window's "Export report" button, and a calibration made for the
 purpose maps it there to the pixel. tests/test_macos_scenarios.py runs the
 same scenario on Linux as far as it goes.
+
+The app starts cold, as `gazebox run` does. The first selection is made in a
+window that has answered one accessibility message already and is asserted
+on in full. The second is made in a window nobody has asked anything, as the
+first selection in any app is, and what gazebox could name there in time is
+printed for whoever reads the run.
 """
 
 import json
@@ -54,9 +60,25 @@ def test_the_scenario_ran_to_its_end_on_a_mac_that_lets_it():
     assert run["accessibility"] == "granted" and run["screen_recording"] == "granted", explain(run)
     assert run["listener"] == {"active": "pynput", "problem": None}, explain(run)
     assert run["post"] == "posted" and run["tap"] == "posted", explain(run)
-    assert [step[0] for step in run["steps"]] == ["start", "warm_up", "hold", "reading", "marked", "tapped"], explain(run)
+    first = ["start", "warm_up", "hold", "reading", "marked", "tapped"]
+    assert [step[0] for step in run["steps"]][: len(first)] == first, explain(run)
     assert run["warm_up"]["finished"] is True, explain(run)
     assert run["box_wh"] == [BOX_PX, BOX_PX], explain(run)  # the box the context scenario's window was laid out for
+
+
+def test_starting_cold_the_app_finds_what_it_reads_the_screen_with():
+    """Nothing in the scenario loads a macOS framework before the app does, so this is the start a user gets:
+    the two questions about what cannot be read, the text, and only then the warm-up on its own thread."""
+    run = report("app_selection")
+    said = run["start_text"]
+    assert said.startswith("gazebox running.") and "Each selection is kept in" in said, said
+    assert "what gazebox reads at the spot" in said and "the selection becomes that control" in said, said
+    # Accessibility is on for the runner, so no line may say that it is off.
+    assert "Accessibility is off" not in said, said
+    # Text recognition is installed on the runner (the workflow installs pyobjc-framework-Vision), so a line
+    # saying that it is not would mean the import failed at start-up.
+    assert run["ocr_available"] is True and "Text recognition is not installed" not in said, explain(run)
+    print("start() took", run["start_s"], "s on the main thread; the warm-up was done", run["warm_up"]["s"], "s after it began")
 
 
 def test_holding_the_key_puts_a_box_on_the_gaze_and_letting_go_saves_it():
@@ -96,6 +118,7 @@ def test_the_record_names_the_window_and_then_the_button():
         read = ["".join(line.split()).lower() for line in record["text_lines"]]
         assert any("exportreport" in line for line in read), explain(record)
     print("first contact with the helper took", run["first_contact"].get("ms"), "ms; the reading took", run["read_s"], "s")
+    print("the selection had become the button", run.get("named_s"), "s after the release (looked at every 0.05 s)")
     print("timing reported by collect:", record.get("enrichment_ms"), "left out:", record["enrichment"].get("left_out"))
 
 
@@ -111,6 +134,16 @@ def test_the_marker_is_on_the_button_and_a_tap_takes_it_away():
     # The screen's account: the marker's colour is there, a frame and a tag's worth of it, and gone after the tap.
     assert marked["marker_pixels"] >= 500, explain(run)
     assert cleared["pin"] is None and cleared["marker_pixels"] <= marked["marker_pixels"] // 50, explain(run)
+
+
+def test_the_clipboard_holds_the_button_s_crop():
+    """The release put the box's crop on the clipboard. The button's crop replaces it only while the clipboard
+    still holds that one, which the app finds out by reading the clipboard back, so this also says that a
+    picture gazebox copied reads back as the same picture on a Mac."""
+    run = report("app_selection")
+    assert run["crops"]["image"]["wh"] is not None, explain(run)
+    assert run["clipboard_wh"] == run["crops"]["image"]["wh"], explain(run)
+    assert run["clipboard_wh"] != run["crops"]["region_image"]["wh"], explain(run)
 
 
 def test_the_saved_crops_are_what_the_rects_and_the_screen_scale_imply_and_not_blank():
@@ -136,3 +169,23 @@ def test_the_saved_crops_are_what_the_rects_and_the_screen_scale_imply_and_not_b
     assert kept == sorted(
         [f"{selection}.json", f"{selection}.png", f"{selection}.element.png", Path(record["context_image"]).name]
     ), explain(run)
+
+
+def test_the_first_selection_in_an_app_nobody_has_asked_before_is_saved_and_settled():
+    """What is asserted holds whatever macOS does: the selection is saved, and its record ends up saying
+    whether it was read. Whether the button was named is printed and not asserted. The first accessibility
+    message to an app sets up the connection, and gazebox gives a message a tenth of a second, so this run is
+    how it is found out whether that is enough."""
+    run = report("app_selection")
+    second = run["second"]
+    assert "failed" not in second, explain(run)
+    assert second.get("post") == "posted" and second["helper_pid"] != run["helper_pid"], explain(run)
+    record = second.get("record")
+    assert record is not None and record["id"] != run["record"]["id"], explain(run)
+    assert record["enrichment"]["status"] in ("done", "skipped"), explain(second)
+    assert contains(record.get("region_rect") or record["rect"], second["widgets"]["button"]), explain(second)
+    print("in a window nobody had asked before, the button was named:", second["named"])
+    print("kind:", record["kind"], "| label:", record.get("label"), "| app:", record.get("app"))
+    print("candidates:", [c.get("label") for c in record.get("candidates") or []])
+    print("enrichment:", record["enrichment"], "| timing:", record.get("enrichment_ms"))
+    print("named", second.get("named_s"), "s after the release; settled after", second["read_s"], "s")

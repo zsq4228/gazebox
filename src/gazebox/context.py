@@ -9,7 +9,9 @@ returns a JSON-ready dict:
   text_lines           text in the selected region            (Vision OCR, optional)
 
 Every part fails soft: a missing permission, framework or answer leaves its
-keys empty and never raises. Anywhere but macOS everything is empty.
+keys empty and never raises. Anywhere but macOS everything is empty. With
+Accessibility off for this process no accessibility message is sent to any
+app: the permission is read first, with the call that never prompts.
 
 Points and frames are global screen points with the origin at the top left of
 the main display, the space gazebox's own rects are in.
@@ -37,7 +39,8 @@ Accessibility calls can be slow or hang when an app is busy. Each one gets a
 messaging timeout, a lookup stops at its deadline, and `collect` runs lookups
 on daemon threads that it stops waiting for, so it returns on time whatever
 macOS does. It still waits up to `ocr_deadline_s` for text, so call it from a
-worker thread, not the Qt thread.
+worker thread, not the Qt thread. The control is known long before the text
+is, and `collect(early=...)` hands it over then.
 
 The ranking, sorting and labelling functions take plain values and are tested
 without a Mac; tests/macos/ runs the system calls on a real one.
@@ -45,9 +48,11 @@ without a Mac; tests/macos/ runs the system calls on a real one.
 
 from __future__ import annotations
 
+import importlib.util
 import math
 import os
 import re
+import shlex
 import sys
 import threading
 import time
@@ -67,6 +72,8 @@ OCR_LANGUAGES = ("zh-Hans", "en-US")
 # image the size of the screen ("small_text" in gaze_context.json).
 OCR_MIN_TEXT_HEIGHT: float | None = None
 
+OCR_PACKAGE = "pyobjc-framework-Vision"  # what the `ocr` extra in pyproject.toml installs
+
 RING_POINTS = 8
 RINGS = 3  # around the gaze point: the first at half the gaze error, the last as far out as a rival can be
 MAX_REACH_SIGMAS = 2.0  # however large the margin, no ring lies further out than this
@@ -84,10 +91,9 @@ DEFAULT_SIGMA_PX = 120.0
 _AX_CANNOT_COMPLETE = -25204  # the app did not answer in time
 _AX_API_DISABLED = -25211  # this process has no Accessibility permission
 
-# Reasons a record gives for a part it does not have.
+# Reasons a record gives for a part it does not have (_NO_OCR is further down, with the command it quotes).
 _NO_PERMISSION = "Accessibility is off. It is optional: turn it on in System Settings to get element names."
 _NO_FRAMEWORK = "The macOS accessibility framework could not be loaded. Reinstall gazebox to get it back."
-_NO_OCR = "Text recognition is not installed. Run: pip install 'gazebox[ocr]'"
 # Reasons for a lookup that saw less than it set out to. With any of them no single element is named.
 _NO_ANSWER = "The app did not answer in time, so no single element is named. If it was busy, select again."
 _OUT_OF_TIME = "There was no time to look all around the gaze, so no single element is named."
@@ -693,6 +699,22 @@ class _Budget:
         return min(CALL_TIMEOUT_S, max(MIN_CALL_TIMEOUT_S, self.left()))
 
 
+def _may_ask() -> bool:
+    """Whether macOS lets this process read other apps' elements. True when that cannot be told.
+
+    This is the check that never shows a prompt, the one `gazebox doctor`
+    makes. A lookup asks it first and sends nothing when the answer is no, so
+    a Mac with Accessibility off, which is how every Mac starts out, gets no
+    accessibility message from gazebox at all.
+    """
+    try:
+        from gazebox import permissions
+
+        return permissions.accessibility() != permissions.DENIED
+    except Exception:
+        return True
+
+
 class _Lookup:
     """Accessibility hit-tests within one budget. No element is read twice.
 
@@ -706,7 +728,8 @@ class _Lookup:
 
         self._ax = ApplicationServices
         self._budget = budget
-        self.blocked: str | None = None  # why no further call is worth making
+        # Why no call is worth making: the permission is off, as read now or as an app's answer says later.
+        self.blocked: str | None = None if _may_ask() else _NO_PERMISSION
         self.out_of_time = False  # a message was not sent because the budget was spent
         self.unanswered = False  # a message was sent and the app did not answer it in time
         self._apps: dict = {}
@@ -749,6 +772,8 @@ class _Lookup:
 
     def hit(self, pid: int, x: float, y: float):
         """The element of one app under a point, or None."""
+        if self.blocked:
+            return None
         if pid == os.getpid() or self._failures.get(pid, 0) >= 2:
             return None  # an app that timed out twice is busy: do not spend the rest of the budget on it
         app = self._apps.get(pid)
@@ -964,6 +989,31 @@ def ocr_available() -> bool:
     return True
 
 
+def _has_pip() -> bool:
+    """Whether the Python gazebox runs in has pip. An environment made by uv has none."""
+    try:
+        return importlib.util.find_spec("pip") is not None
+    except Exception:
+        return True
+
+
+def ocr_install_command() -> str:
+    """The line to paste into a terminal to get text recognition, for the Python gazebox is running in.
+
+    It names that Python and the package. `pip install 'gazebox[ocr]'` works
+    only where pip already knows gazebox with that extra: an install made from
+    a clone before the extra existed does not, and pip then installs nothing.
+    And the `pip` a shell finds may belong to another Python.
+    """
+    python = shlex.quote(sys.executable or "python3")
+    if _has_pip():
+        return f"{python} -m pip install {OCR_PACKAGE}"
+    return f"uv pip install --python {python} {OCR_PACKAGE}"
+
+
+_NO_OCR = f"Text recognition is not installed. Run: {ocr_install_command()}"
+
+
 def _vision_lines(png: bytes, languages: list[str], min_text_height: float | None = None) -> list[dict]:
     import Vision
 
@@ -1138,11 +1188,14 @@ def _ms(seconds: float | None) -> int | None:
     return None if seconds is None else round(seconds * 1000)
 
 
-def _gather(points, png_bytes, deadline_s: float, ocr_deadline_s: float):
+def _gather(points, png_bytes, deadline_s: float, ocr_deadline_s: float, lookup_over=None):
     """Run the lookup and the text recognition side by side, each for no longer than its deadline.
 
     `points` are the points to hit-test, the gaze point first. Returns (found,
     lines, timing in ms, reasons for what was left out or cut short).
+
+    `lookup_over`, when given, is called with (found, timing, reasons) as they
+    stand once the lookup is over and before the wait for the text.
     """
     _load_frameworks()  # before the clock starts: a first import must not eat the lookup's deadline
     start = time.monotonic()
@@ -1173,6 +1226,8 @@ def _gather(points, png_bytes, deadline_s: float, ocr_deadline_s: float):
         skipped["elements"] = "Timed out."  # a call is stuck inside macOS, past its own timeout
     # What the lookup has found so far, whether or not it is still going.
     found = {"window": live["window"], "centre": list(live["centre"]), "chains": list(live["chains"])}
+    if lookup_over is not None:
+        lookup_over(found, dict(timing), dict(skipped))
     if reader is not None:
         if reader.wait(ocr_deadline_s - (time.monotonic() - start)):
             lines = reader.result or []
@@ -1191,6 +1246,7 @@ def collect(
     error_px: float | None = None,
     ocr_deadline_s: float = OCR_DEADLINE_S,
     margin: float = PICK_MARGIN,
+    early=None,
 ) -> dict:
     """Describe what is under a selection. Call it from a worker thread.
 
@@ -1226,20 +1282,39 @@ def collect(
     it and gets `ocr_deadline_s`, since its first call in a process is slow
     (`warm_up` at start avoids that wait). It reads what is drawn, and a
     password field draws bullets.
+
+    The lookup is over in a fraction of the time the text takes. `early`,
+    when given, is called once on the calling thread at that moment, with the
+    record as it stands: everything above, `text_lines` still empty. The same
+    record with the text in it is returned at the end. Whatever `early`
+    raises is dropped. Anywhere but macOS nothing is looked up and it is not
+    called.
     """
     x, y = float(point[0]), float(point[1])
     box = _xywh(rect)
     sigma = _sigma(error_px, box)
+
+    def record_of(found, lines, timing, skipped) -> dict:
+        complete = "elements" not in skipped  # the lookup ran to its end and saw every point
+        try:
+            window, centre, chains = found["window"], found["centre"], found["chains"]
+            record = assemble((x, y), box, window, centre, chains, lines, sigma, margin, complete)
+        except Exception:
+            record = assemble((x, y), box, None, [], [], [], sigma, margin)
+        record["timing_ms"] = timing
+        record["skipped"] = skipped
+        return record
+
+    def lookup_over(found, timing, skipped) -> None:
+        try:
+            early(record_of(found, [], timing, skipped))
+        except Exception:
+            pass  # the caller's trouble with the first half must not cost it the second
+
     found, lines, timing, skipped = _new_found(), [], {}, {}
     if sys.platform == "darwin":
         points = look_points((x, y), sigma, margin)
-        found, lines, timing, skipped = _gather(points, png_bytes, deadline_s, ocr_deadline_s)
-    complete = "elements" not in skipped  # the lookup ran to its end and saw every point
-    try:
-        window, centre, chains = found["window"], found["centre"], found["chains"]
-        record = assemble((x, y), box, window, centre, chains, lines, sigma, margin, complete)
-    except Exception:
-        record = assemble((x, y), box, None, [], [], [], sigma, margin)
-    record["timing_ms"] = timing
-    record["skipped"] = skipped
-    return record
+        found, lines, timing, skipped = _gather(
+            points, png_bytes, deadline_s, ocr_deadline_s, lookup_over if early is not None else None
+        )
+    return record_of(found, lines, timing, skipped)

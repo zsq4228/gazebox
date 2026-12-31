@@ -151,15 +151,34 @@ def test_the_app_scenario_runs_to_the_end(tmp_path, backend):
     assert actions["skydive"] == [True, 20.0, True]
 
 
-def test_the_selection_scenario_runs_to_the_end(scenarios, tmp_path):
-    """The whole app on one selection. Here the keys are put on its queue and the screenshot is made up, and
+SELECTION_STEPS = [
+    "start", "warm_up", "hold", "reading", "marked", "tapped", "second_helper", "second_hold", "second_reading",
+]  # fmt: skip
+
+
+@pytest.fixture(scope="module")
+def selection_run(tmp_path_factory):
+    """The selection scenario, run once here: (what it reported, where it wrote)."""
+    out_dir = tmp_path_factory.mktemp("app_selection")
+    return run("app_selection", out_dir), out_dir
+
+
+def test_the_selection_scenario_runs_to_the_end(scenarios, selection_run):
+    """The whole app on two selections. Here the keys are put on its queue and the screenshot is made up, and
     there is nothing to read the screen with; the hold, the capture, the saved files and the marker are real."""
-    result = run("app_selection", tmp_path)
-    assert "failed" not in result, json.dumps(result, indent=1)
-    assert [step[0] for step in result["steps"]] == ["start", "warm_up", "hold", "reading", "marked", "tapped"]
+    result, tmp_path = selection_run
+    assert "failed" not in result and "failed" not in result["second"], json.dumps(result, indent=1)
+    assert [step[0] for step in result["steps"]] == SELECTION_STEPS
     assert result["heard"] == ["select_start", "select_end", "dismiss"]
-    assert result["warm_up"] == {"started": False, "finished": True} and result["first_contact"]["result"] == []
+    warm_up = result["warm_up"]
+    assert warm_up["started"] is False and warm_up["finished"] is True and warm_up["s"] >= 0
+    assert result["first_contact"]["result"] == []
+    assert result["accessibility"] == "unsupported" and result["ocr_available"] is False
     assert result["box_wh"] == [scenarios.BOX_PX, scenarios.BOX_PX]
+    # What start-up printed is kept: on a Mac it shows whether the app, starting cold, found what it reads with.
+    said = result["start_text"]
+    assert said.startswith("gazebox running.") and said.rstrip().endswith("Ctrl+C to quit.") and result["start_s"] >= 0
+    assert "Each selection is kept in" in said and "Text recognition" not in said and "Accessibility" not in said
 
     # The synthetic calibration puts the gaze where the scenario means it to be, to the pixel.
     button, gaze = result["widgets"]["button"], result["gaze"]
@@ -187,6 +206,148 @@ def test_the_selection_scenario_runs_to_the_end(scenarios, tmp_path):
     assert result["marked"]["scale"] == 2.0 and result["marked"]["marker_pixels"] == 0
     for name in ("selection_marked.png", "selection_cleared.png"):
         assert (tmp_path / name).read_bytes().startswith(b"\x89PNG\r\n")
+    assert result["clipboard_wh"] == [2 * w, 2 * h] and "named_s" not in result  # the box's crop, as copied
+
+    # The second selection, in a helper window opened in place of the first.
+    second = result["second"]
+    assert second["helper_pid"] != result["helper_pid"] and set(second["widgets"]) == set(result["widgets"])
+    assert second["gaze"] == gaze and second["heard"] == ["select_start", "select_end"]
+    again = second["record"]
+    assert again["id"] != record["id"] and again["kind"] == "region" and again["rect"] == saved["rect"]
+    assert again["enrichment"]["status"] == "skipped" and second["named"] is False and "named_s" not in second
+    assert second["pin"] == again["rect"]
+
+
+def as_on_a_mac(linux: dict) -> dict:
+    """The report of the selection scenario as a Mac would give it, made from the one it gave here.
+
+    On a Mac the screen is read: the first selection becomes the button, its
+    marker and the clipboard move onto it, and the second selection is made
+    in a window that was never asked anything before.
+    """
+    import copy
+
+    from gazebox.selection import Rect, marker_rect
+
+    report = copy.deepcopy(linux)
+    saved = report["saved_at_release"]
+    saved["enrichment"] = {"status": "pending"}
+    button = [int(value) for value in report["widgets"]["button"]]
+    folder, selection = str(Path(saved["image"]).parent), saved["id"]
+    element = {"label": "Export report (button)", "role": "AXButton", "title": "Export report", "frame": button}
+    picture = Path(report["record"]["context_image"]).name
+    read = {
+        "app": {"name": "Python", "bundle_id": "org.python.python", "pid": report["helper_pid"]},
+        "window_title": "Probe Window - invoice.txt",
+        "url": None,
+        "document": "/Users/runner/smoke-out/invoice.txt",
+        "element": element,
+        "element_path": ["Probe Window - invoice.txt (window)", "Export report (button)"],
+        "candidates": [element],
+        "text_lines": ["Export report", "refund amount 30.00"],
+        "enrichment_ms": {"elements": 16, "ocr": 377},
+        "enrichment": {"status": "done"},
+    }
+    record = report["record"] = {
+        **report["record"],
+        **read,
+        "kind": "element",
+        "rect": button,
+        "label": "Export report (button)",
+        "image": f"{folder}/{selection}.element.png",
+        "region_rect": saved["rect"],
+        "region_image": saved["image"],
+    }
+    scale = record["context_scale"]
+    record["context_rect"] = [round(button[0] * scale), round(button[1] * scale), 10, 10]
+    report.update(
+        accessibility="granted", screen_recording="granted", ocr_available=True, named_s=0.1,
+        listener={"active": "pynput", "problem": None},
+        warm_up={"started": True, "finished": True, "s": 2.4},
+        first_contact={"result": [], "ms": 123.4},
+        start_text=report["start_text"].replace(
+            ". --no-context keeps the crop alone.",
+            ", and what gazebox reads at the spot (app, window title, page or file, the control, the text in the "
+            "box). --no-context keeps the crop alone.\nWhen it is clear which control you looked at, the selection "
+            "becomes that control (--no-snap-elements keeps the box).",
+        ),
+    )  # fmt: skip
+    pin = marker_rect(Rect(*button), *report["screen"]).as_list()
+    report["marked"].update(pin=pin, pin_label="Export report", marker_pixels=6400)
+    report["clipboard_wh"] = [2 * button[2], 2 * button[3]]
+    report["crops"]["image"] = {"path": record["image"], "wh": [2 * button[2], 2 * button[3]], "spread": 40.0}
+    report["crops"]["region_image"] = {"path": saved["image"], "wh": [2 * saved["rect"][2], 2 * saved["rect"][3]], "spread": 60.0}
+    report["home"] = ["latest.json"] + [
+        f"selections/{name}" for name in (f"{selection}.json", f"{selection}.png", f"{selection}.element.png", picture)
+    ]
+    # The second window had never been asked: here its button was not named in time, which is allowed.
+    late = {"elements": "The app did not answer in time, so no single element is named. If it was busy, select again."}
+    report["second"]["record"].update(read, element=None, element_path=None, candidates=[])
+    report["second"]["record"]["enrichment"] = {"status": "done", "left_out": late}
+    return report
+
+
+def test_the_selection_smoke_tests_hold_together_on_a_report_shaped_like_a_mac_s(selection_run, monkeypatch):
+    """The smoke tests only run on a Mac, where a slip in them costs a round trip through CI. Their own code is
+    run here on a made-up report: they pass on one a Mac could give, and each notices what it is there for."""
+    import copy
+
+    monkeypatch.syspath_prepend(str(ROOT / "tests" / "macos"))
+    import test_selection_smoke as smoke
+
+    good = as_on_a_mac(selection_run[0])
+    tests = {name: fn for name, fn in vars(smoke).items() if name.startswith("test_")}
+    assert len(tests) == 8
+
+    def failing(report) -> set:
+        monkeypatch.setitem(smoke._reports, "app_selection", report)
+        failed = set()
+        for name, fn in tests.items():
+            try:
+                fn()
+            except AssertionError:
+                failed.add(name)
+        return failed
+
+    assert failing(good) == set()
+    # A second selection whose button was named in time passes as well: that part is reported, not asserted.
+    named = copy.deepcopy(good)
+    named["second"].update(named=True, named_s=0.1)
+    named["second"]["record"].update(kind="element", label="Export report (button)", enrichment={"status": "done"})
+    named["second"]["record"]["region_rect"] = named["second"]["record"]["rect"]
+    assert failing(named) == set()
+
+    def broken(change) -> set:
+        report = copy.deepcopy(good)
+        change(report)
+        return failing(report)
+
+    assert broken(lambda r: r["record"].update(kind="region", label=None)) == {
+        "test_the_record_names_the_window_and_then_the_button"
+    }
+    assert "test_the_marker_is_on_the_button_and_a_tap_takes_it_away" in broken(
+        lambda r: r["cleared"].update(marker_pixels=5000)
+    )
+    assert broken(lambda r: r.update(clipboard_wh=r["crops"]["region_image"]["wh"])) == {
+        "test_the_clipboard_holds_the_button_s_crop"
+    }
+    not_installed = "Text recognition is not installed, so the text in a selection is not read.\n"
+    assert broken(lambda r: r.update(start_text=r["start_text"] + not_installed)) == {
+        "test_starting_cold_the_app_finds_what_it_reads_the_screen_with"
+    }
+    assert broken(lambda r: r["second"]["record"].update(enrichment={"status": "pending"})) == {
+        "test_the_first_selection_in_an_app_nobody_has_asked_before_is_saved_and_settled"
+    }
+    assert broken(lambda r: r["second"].update(failed={"in": "second_helper", "error": "the helper did not start"})) == {
+        "test_the_first_selection_in_an_app_nobody_has_asked_before_is_saved_and_settled"
+    }
+    # A run that was stopped before the second selection began says so in that test, and only there.
+    assert broken(lambda r: r.update(second={})) == {
+        "test_the_first_selection_in_an_app_nobody_has_asked_before_is_saved_and_settled"
+    }
+    assert "test_the_scenario_ran_to_its_end_on_a_mac_that_lets_it" in broken(
+        lambda r: r.update(listener={"active": None, "problem": "gazebox cannot see the hold key"})
+    )
 
 
 def test_the_calibration_made_for_the_selection_scenario_is_exact(scenarios):

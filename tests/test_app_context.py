@@ -9,6 +9,7 @@ import concurrent.futures
 import importlib.util
 import json
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -52,25 +53,46 @@ class Reader:
 
     `answer` is what it returns: a dict, a function of (point, rect) that
     makes one, or an exception to raise. With `held`, a call does not return
-    before `let_go()`, as a lookup that is still waiting for macOS.
+    before `let_go()`, as a reading that is still waiting for macOS.
+
+    With `early`, it first hands over what the lookup found, which is the
+    answer without its text, as collect does when the lookup is back and the
+    text is still being read. With `held`, that is where it then waits. With
+    `early="held"` it hands that over only at `hand_over()`.
     """
 
-    def __init__(self, answer, held=False):
+    def __init__(self, answer, held=False, early=False):
         self.answer = answer
+        self.early = early
         self.calls = []
-        self._gate = threading.Event()
+        self.handed_over = threading.Event()
+        self._gate, self._early_gate = threading.Event(), threading.Event()
         if not held:
             self._gate.set()
+        if early != "held":
+            self._early_gate.set()
 
     def let_go(self):
         self._gate.set()
 
-    def __call__(self, point, rect, png, **options):
-        self.calls.append({"point": point, "rect": rect, "png": png, **options})
-        assert self._gate.wait(10), "nobody let the reading go"
+    def hand_over(self):
+        """Let the lookup's half through, and wait until the reading's thread has handed it over."""
+        self._early_gate.set()
+        assert self.handed_over.wait(10), "the reading never handed over what the lookup found"
+
+    def _answer(self, point, rect):
         if isinstance(self.answer, Exception):
             raise self.answer
         return self.answer(point, rect) if callable(self.answer) else self.answer
+
+    def __call__(self, point, rect, png, early=None, **options):
+        self.calls.append({"point": point, "rect": rect, "png": png, **options})
+        if self.early:
+            assert self._early_gate.wait(10), "nobody let the lookup's half go"
+            early(without_text(self._answer(point, rect)))
+            self.handed_over.set()
+        assert self._gate.wait(10), "nobody let the reading go"
+        return self._answer(point, rect)
 
 
 def button(frame, title="Export report") -> dict:
@@ -100,6 +122,12 @@ def found(element=None, candidates=None, **changes) -> dict:
     return {**record, **changes}
 
 
+def without_text(record: dict) -> dict:
+    """What collect hands over when the lookup is back and the text is not: the same record, no text in it yet."""
+    timing = {key: ms for key, ms in record["timing_ms"].items() if key != "ocr"}
+    return {**record, "text_lines": [], "timing_ms": timing}
+
+
 def in_box(dx=100, dy=120, w=120, h=32, title="Export report"):
     """An answer that names a button `dx`, `dy` inside whatever box was selected."""
     return lambda point, rect: found(button([rect.x + dx, rect.y + dy, w, h], title))
@@ -117,6 +145,37 @@ def read_screen(a):
     if a.reading is not None:
         concurrent.futures.wait([a.reading], timeout=10)
     a.step()
+
+
+def lookup_arrives(a):
+    """The follow-up, then the lookup comes back while the text is still being read, and the app takes it in."""
+    follow_up(a)
+    give_up = time.monotonic() + 10
+    while a.capture is not None and a.capture.lookup is None:
+        assert time.monotonic() < give_up, "the reading never handed over what the lookup found"
+        time.sleep(0.002)
+        a.step()
+
+
+def soon(happened) -> bool:
+    """Wait a moment for something another thread is about to do; True once `happened()` is."""
+    give_up = time.monotonic() + 5
+    while not happened() and time.monotonic() < give_up:
+        time.sleep(0.002)
+    return bool(happened())
+
+
+def text_arrives(a):
+    """The rest of the reading comes back and the app takes it in."""
+    concurrent.futures.wait([a.reading], timeout=10)
+    a.step()
+
+
+def copy_text(text: str):
+    """The user copies something of their own. Returns the clipboard."""
+    clipboard = QtWidgets.QApplication.clipboard()
+    clipboard.setText(text)
+    return clipboard
 
 
 def on_disk(record) -> dict:
@@ -182,6 +241,36 @@ def test_the_app_and_the_real_collect_on_a_made_up_mac_make_the_selection_the_bu
     asked = [detail for what, _, detail in ax.log if what == "hit"]
     assert np.allclose(asked, context.look_points(BELOW_BUTTON, 120.0))
     json.dumps(record)
+
+
+def test_on_the_made_up_mac_the_button_is_taken_while_the_text_is_still_being_read(monkeypatch, qt_app, model, mac):
+    """The two halves that meet here: collect hands the lookup over ahead of the text, and the app acts on it."""
+    screen = (1024, 768)
+    slow_text = test_context.FakeVision(test_context.CROP_OCR, delay=0.8)
+    helper_mac(mac, slow_text, document="file:///Users/me/Documents/invoice.txt")
+    exact = scenarios.synthetic_calibration(screen, 120.0, 400)
+    a = make_app(monkeypatch, qt_app, exact, collect=context.collect, pin_s=20.0, screen=screen)
+    t0 = a.clock.t
+    a.keys.put(("down", t0))
+    for i in range(31):
+        a.tracker.q.put((t0 + i / 30, scenarios.gaze_features(BELOW_BUTTON, screen)))
+    a.clock.t = t0 + 1.0
+    a.step()
+    release(a, monkeypatch)
+    started = time.monotonic()
+    lookup_arrives(a)
+    assert time.monotonic() - started < 0.6  # well before the text, which takes 0.8 s here
+    named = latest_selection()
+    assert named["kind"] == "element" and named["label"] == "Export report (button)"
+    assert named["rect"] == [220, 241, 380, 32] and named["window_title"] == "Probe Window - invoice.txt"
+    assert named["enrichment"] == {"status": "pending"} and "text_lines" not in named
+    assert clipboard_size() == (760, 64) and a.state.pin_label == "Export report"
+
+    text_arrives(a)
+    record = latest_selection()
+    assert record["text_lines"] == ["Export report", "Probe Window - invoice.txt", "refund amount 30.00"]
+    assert record["enrichment"] == {"status": "done"} and set(record["enrichment_ms"]) == {"elements", "ocr"}
+    assert record["kind"] == "element" and a.capture is None
 
 
 # ---- the capture comes first, everything else after it -------------------------------
@@ -299,6 +388,24 @@ def test_start_warms_the_text_recognition_up_where_the_screen_is_read(monkeypatc
     assert "the selection becomes that control (--no-snap-elements keeps the box)" in out
 
 
+def test_start_asks_what_cannot_be_read_before_the_warm_up_has_a_thread(monkeypatch, qt_app, model, capsys):
+    """Both questions import the macOS frameworks, and so does the warm-up. Asked while the warm-up's thread
+    is importing them too, the start-up text would wait for that thread, which is the wait the thread is
+    there to take away. So start asks, prints, and only then warms up."""
+    order = []
+    a = make_app(monkeypatch, qt_app, model, collect=Reader(found()), recenter="off")
+    monkeypatch.setattr(app_mod, "controls_blocked", lambda: order.append("controls") or "")
+    monkeypatch.setattr(app_mod, "text_blocked", lambda: order.append("text") or "")
+
+    def warm_up():
+        order.append("printed" if "gazebox running." in capsys.readouterr().out else "not printed yet")
+        order.append("warm-up")
+
+    monkeypatch.setattr(app_mod.context, "warm_up", warm_up)
+    start_app(a, monkeypatch)
+    assert order == ["controls", "text", "printed", "warm-up"]
+
+
 def test_a_warm_up_that_fails_does_not_stop_the_app(monkeypatch, qt_app, model, capsys):
     a = make_app(monkeypatch, qt_app, model, collect=Reader(found()), recenter="off")
 
@@ -347,9 +454,13 @@ def test_start_up_says_what_to_do_about_what_cannot_be_read(monkeypatch, qt_app,
 
 def test_text_blocked_says_how_to_get_text_recognition(monkeypatch):
     monkeypatch.setattr(app_mod.context, "ocr_available", lambda: False)
+    monkeypatch.setattr(app_mod.context.sys, "executable", "/Users/me/gazebox/.venv/bin/python")
+    monkeypatch.setattr(app_mod.context, "_has_pip", lambda: True)
     line = app_mod.text_blocked()
     assert line.startswith("Text recognition is not installed, so the text in a selection is not read.")
-    assert line.endswith("pip install 'gazebox[ocr]'\n")
+    # The Python gazebox runs in and the package by name: a line that works whatever the install knows of extras.
+    assert line.endswith("To get it: /Users/me/gazebox/.venv/bin/python -m pip install pyobjc-framework-Vision\n")
+    assert "gazebox[" not in line
     monkeypatch.setattr(app_mod.context, "ocr_available", lambda: True)
     assert app_mod.text_blocked() == ""
 
@@ -404,6 +515,97 @@ def test_a_clear_control_becomes_the_selection(monkeypatch, qt_app, model):
     assert config.marker_tag(a.state.pin_label) == "gazebox: this = Export report"
 
 
+def test_the_control_takes_over_as_soon_as_the_lookup_is_back_and_the_text_follows(monkeypatch, qt_app, model):
+    """The lookup takes hundredths of a second and the text tenths, or two seconds the first time. A marker and
+    a clipboard that changed whenever the text happened to be done would change under a user who has gone on."""
+    reader = Reader(in_box(), held=True, early=True)
+    a = make_app(monkeypatch, qt_app, model, collect=reader, pin_s=20.0, warp=True)
+    x, y, w, h = select_region(a, monkeypatch)
+    lookup_arrives(a)
+    frame = [x + 100, y + 120, 120, 32]
+    named = latest_selection()
+    assert named["kind"] == "element" and named["rect"] == frame and named["label"] == "Export report (button)"
+    assert named["window_title"] == "Invoice - March" and named["element"]["title"] == "Export report"
+    assert clipboard_size() == (240, 64) and a.moved[-1] == Rect(*frame).center
+    assert a.state.pin == marker_rect(Rect(*frame), a.screen_w, a.screen_h) and a.state.pin_label == "Export report"
+    # The text is still being read, and the record says that more is coming.
+    assert named["enrichment"] == {"status": "pending"} and "text_lines" not in named and "enrichment_ms" not in named
+    assert on_disk(named) == named and a.capture is not None and a.reading is not None
+
+    clipboard = copy_text("copied after the marker moved")
+    moved = list(a.moved)
+    reader.let_go()
+    text_arrives(a)
+    final = latest_selection()
+    assert final["text_lines"] == ["Export report", "Quarterly invoice total"]
+    assert final["enrichment"] == {"status": "done"} and final["enrichment_ms"] == {"elements": 41, "ocr": 180}
+    assert {key: final[key] for key in named if key != "enrichment"} == {
+        key: named[key] for key in named if key != "enrichment"
+    }  # nothing else about the selection changes a second time
+    assert clipboard.text() == "copied after the marker moved" and a.moved == moved
+    assert a.state.pin == marker_rect(Rect(*frame), a.screen_w, a.screen_h)
+    assert on_disk(final) == final and a.capture is None and a.reading is None
+
+
+def test_a_lookup_that_names_no_control_is_in_the_record_while_the_text_is_read(monkeypatch, qt_app, model):
+    save, cancel = button([300, 300, 80, 30], "Save"), button([420, 300, 80, 30], "Cancel")
+    reader = Reader(found(candidates=[save, cancel]), held=True, early=True)
+    a = make_app(monkeypatch, qt_app, model, collect=reader, pin_s=20.0)
+    rect = select_region(a, monkeypatch)
+    lookup_arrives(a)
+    record = latest_selection()
+    assert record["kind"] == "region" and record["rect"] == rect and record["candidates"] == [save, cancel]
+    assert record["app"]["name"] == "Notes" and record["enrichment"] == {"status": "pending"}
+    assert "text_lines" not in record and on_disk(record) == record
+    assert a.state.pin.as_list() == rect and clipboard_size() == (2 * a.box_wh[0], 2 * a.box_wh[1])
+    reader.let_go()
+    text_arrives(a)
+    record = latest_selection()
+    assert record["text_lines"] == ["Export report", "Quarterly invoice total"]
+    assert record["enrichment"] == {"status": "done"} and record["kind"] == "region" and a.capture is None
+
+
+def test_what_the_lookup_found_waits_for_the_key_to_come_up(monkeypatch, qt_app, model):
+    reader = Reader(in_box(), held=True, early="held")
+    a = make_app(monkeypatch, qt_app, model, collect=reader, pin_s=20.0)
+    a.machine.min_hold = 0.18
+    rect = select_region(a, monkeypatch)
+    follow_up(a)
+    a.keys.put(("down", a.clock.t))  # a tap on the marker has begun
+    a.step()
+    reader.hand_over()
+    a.step()
+    assert latest_selection()["kind"] == "region" and a.state.pin.as_list() == rect  # nothing moves under the tap
+    a.clock.t += 0.05
+    a.keys.put(("up", a.clock.t))
+    a.step()
+    assert a.state.pin is None  # the tap cleared the marker it was aimed at
+    assert latest_selection()["kind"] == "element" and clipboard_size() == (2 * a.box_wh[0], 2 * a.box_wh[1])
+    reader.let_go()
+    text_arrives(a)
+    assert latest_selection()["enrichment"] == {"status": "done"} and a.state.pin is None
+
+
+def test_a_control_that_cannot_be_taken_in_ends_the_reading_there(monkeypatch, qt_app, model, capsys):
+    reader = Reader(in_box(), held=True, early=True)
+    a = make_app(monkeypatch, qt_app, model, collect=reader, pin_s=20.0)
+
+    def full_disk(record, png):
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(app_mod, "save_element_crop", full_disk)
+    rect = select_region(a, monkeypatch)
+    lookup_arrives(a)
+    record = latest_selection()
+    assert record["kind"] == "region" and record["rect"] == rect and "app" not in record
+    assert record["enrichment"] == {"status": "skipped", "reason": "Reading the screen failed (no space left on device)."}
+    assert a.capture is None and a.reading is None and a.state.pin.as_list() == rect
+    reader.let_go()
+    a.clock.t += 1.0
+    a.step()
+    assert latest_selection() == record  # the text that comes back later is not waited for
+
+
 def test_the_marker_keeps_its_time_and_its_name_when_the_text_goes(monkeypatch, qt_app, model):
     a = make_app(monkeypatch, qt_app, model, collect=Reader(in_box()), pin_s=20.0)
     select_region(a, monkeypatch)
@@ -423,19 +625,90 @@ def test_without_a_marker_the_control_gets_the_flash(monkeypatch, qt_app, model)
     reader = Reader(in_box(), held=True)
     a = make_app(monkeypatch, qt_app, model, collect=reader, warp=True)
     x, y, w, h = select_region(a, monkeypatch)
-    assert a.state.flash.as_list() == [x, y, w, h]
-    a.clock.t += 2.0  # the first flash is long over when the reading comes back
+    assert a.state.flash.as_list() == [x, y, w, h] and a.moved == [Rect(x, y, w, h).center]
+    a.clock.t += 0.4  # the box is still flashing when the reading comes back
     a.step()
-    assert a.state.flash is None
+    assert a.state.flash is not None
     reader.let_go()
     read_screen(a)
     target = Rect(x + 100, y + 120, 120, 32)
     assert a.state.flash == marker_rect(target, a.screen_w, a.screen_h) and a.state.pin is None
     assert a.state.status == "Export report (button) copied · pointer moved"
     assert a.moved[-1] == target.center  # --warp follows the selection onto the control
+    assert clipboard_size() == (240, 64)
     a.clock.t += app_mod.FLASH_S + 0.01
     a.step()
     assert a.state.flash is None and a.state.status == ""
+
+
+def test_a_control_named_after_the_flash_has_gone_changes_the_record_and_nothing_else(monkeypatch, qt_app, model):
+    """The selection has left the screen and the user has gone on. A second flash, a pointer that jumps and a
+    clipboard that changes two seconds later would all come out of nowhere."""
+    reader = Reader(in_box(), held=True)
+    a = make_app(monkeypatch, qt_app, model, collect=reader, warp=True)
+    x, y, w, h = select_region(a, monkeypatch)
+    follow_up(a)
+    a.clock.t += 2.0
+    a.step()
+    assert a.state.flash is None and a.state.status == ""
+    moved = list(a.moved)
+    reader.let_go()
+    read_screen(a)
+    record = latest_selection()
+    assert record["kind"] == "element" and record["rect"] == [x + 100, y + 120, 120, 32]  # for whoever asks later
+    assert a.state.flash is None and a.state.pin is None and a.state.status == ""
+    assert a.moved == moved and clipboard_size() == (2 * w, 2 * h)
+
+
+def test_a_control_leaves_alone_what_the_user_has_copied_since(monkeypatch, qt_app, model):
+    reader = Reader(in_box(), held=True)
+    a = make_app(monkeypatch, qt_app, model, collect=reader, pin_s=20.0, warp=True)
+    x, y, w, h = select_region(a, monkeypatch)
+    follow_up(a)
+    moved = list(a.moved)
+    clipboard = copy_text("my own text")  # while macOS is still being asked about the selection
+    a.clock.t += 1.5
+    reader.let_go()
+    read_screen(a)
+    assert clipboard.text() == "my own text" and clipboard.image().isNull()
+    assert a.moved == moved  # whoever has copied something else is at work elsewhere: the pointer stays theirs
+    # The selection is the control all the same, and the marker, which is gazebox's own, moves onto it.
+    assert latest_selection()["kind"] == "element"
+    assert a.state.pin == marker_rect(Rect(x + 100, y + 120, 120, 32), a.screen_w, a.screen_h)
+    assert a.state.pin_label == "Export report"
+    assert a.state.status == "Export report (button) · marked"  # and it does not say "copied"
+
+
+def test_another_picture_on_the_clipboard_is_not_taken_for_gazebox_s_own(monkeypatch, qt_app, model):
+    from PySide6.QtGui import QColor, QImage
+
+    reader = Reader(in_box(), held=True)
+    a = make_app(monkeypatch, qt_app, model, collect=reader, pin_s=20.0)
+    x, y, w, h = select_region(a, monkeypatch)
+    follow_up(a)
+    theirs = QImage(2 * w, 2 * h, QImage.Format.Format_RGB888)  # the size of the box's crop, and not it
+    theirs.fill(QColor(200, 30, 30))
+    QtWidgets.QApplication.clipboard().setImage(theirs)
+    reader.let_go()
+    read_screen(a)
+    assert latest_selection()["kind"] == "element"
+    assert QtWidgets.QApplication.clipboard().image().pixelColor(5, 5) == QColor(200, 30, 30)
+    assert clipboard_size() == (2 * w, 2 * h) and a.state.status == "Export report (button) · marked"
+
+
+def test_the_clipboard_is_gazebox_s_own_when_it_reads_back_in_another_pixel_format(monkeypatch, qt_app, model):
+    """A clipboard may hand a picture back in its own format. The same pixels are still the same picture."""
+    from PySide6.QtGui import QImage
+
+    a = make_app(monkeypatch, qt_app, model, collect=Reader(in_box(), held=True), pin_s=20.0)
+    select_region(a, monkeypatch)
+    assert a._still_copied()
+    clipboard = QtWidgets.QApplication.clipboard()
+    clipboard.setImage(clipboard.image().convertToFormat(QImage.Format.Format_ARGB32))
+    assert a._still_copied()
+    clipboard.clear()
+    assert not a._still_copied()
+    a.shutdown()
 
 
 def test_snap_elements_off_names_the_control_and_keeps_the_box(monkeypatch, qt_app, model):
@@ -509,8 +782,9 @@ def test_a_long_name_stays_off_the_tag_and_in_the_record(monkeypatch, qt_app, mo
 # ---- results that come late, or not at all -----------------------------------------------
 
 
-def test_a_reading_that_comes_back_after_a_new_selection_is_dropped(monkeypatch, qt_app, model, capsys):
-    reader = Reader(in_box(), held=True)
+@pytest.mark.parametrize("early", [False, "held"])
+def test_a_reading_that_comes_back_after_a_new_selection_is_dropped(monkeypatch, qt_app, model, capsys, early):
+    reader = Reader(in_box(), held=True, early=early)
     a = make_app(monkeypatch, qt_app, model, collect=reader, pin_s=20.0)
     select_region(a, monkeypatch, 0.3, 0.3)
     first = latest_selection()
@@ -527,6 +801,10 @@ def test_a_reading_that_comes_back_after_a_new_selection_is_dropped(monkeypatch,
     second = latest_selection()
     assert second["id"] != first["id"] and second["enrichment"] == {"status": "pending"}
 
+    if early:
+        reader.hand_over()  # what the lookup found of the first selection arrives now, and nobody takes it
+        a.step()
+        assert on_disk(first) == superseded and latest_selection() == second
     reader.let_go()  # the first answer arrives now, and then the second selection's own
     read_screen(a)
     assert len(reader.calls) == 2 and reader.calls[1]["rect"].as_list() == second["rect"]
@@ -539,6 +817,27 @@ def test_a_reading_that_comes_back_after_a_new_selection_is_dropped(monkeypatch,
     assert now["id"] == second["id"] and now["kind"] == "element" and now["rect"] == [x + 100, y + 120, 120, 32]
     assert a.state.pin == marker_rect(Rect(*now["rect"]), a.screen_w, a.screen_h)
     assert "Could not read" not in capsys.readouterr().out
+
+
+def test_a_selection_overtaken_while_its_text_is_read_keeps_its_control_and_says_the_text_is_missing(
+    monkeypatch, qt_app, model
+):
+    reader = Reader(in_box(), held=True, early=True)
+    a = make_app(monkeypatch, qt_app, model, collect=reader, pin_s=20.0)
+    x, y, _, _ = select_region(a, monkeypatch, 0.3, 0.3)
+    lookup_arrives(a)
+    first = latest_selection()
+    assert first["kind"] == "element" and first["enrichment"] == {"status": "pending"}
+
+    look_and_hold(a, a.screen_w * 0.7, a.screen_h * 0.7)  # the next hold starts while the text is being read
+    overtaken = on_disk(first)
+    assert overtaken["kind"] == "element" and overtaken["rect"] == [x + 100, y + 120, 120, 32]
+    assert overtaken["enrichment"] == {"status": "done", "left_out": {"ocr": app_mod.SUPERSEDED}}
+    assert "text_lines" not in overtaken and a.capture is None and a.reading is None
+    release(a, monkeypatch)
+    reader.let_go()
+    read_screen(a)
+    assert on_disk(first) == overtaken and latest_selection()["id"] != first["id"]
 
 
 def test_escape_drops_a_reading_that_is_still_on_its_way(monkeypatch, qt_app, model):
@@ -580,8 +879,55 @@ def test_a_marker_tapped_away_before_the_name_arrives_stays_away(monkeypatch, qt
     reader.let_go()
     read_screen(a)
     record = latest_selection()
-    assert record["kind"] == "element" and clipboard_size() == (240, 64)  # the selection is still made tighter
+    assert record["kind"] == "element"  # the record is still made tighter, for whoever asks later
     assert a.state.pin is None and a.state.flash is None and a.state.status == ""
+
+
+def test_once_the_marker_is_tapped_away_the_clipboard_and_the_pointer_are_the_user_s(monkeypatch, qt_app, model):
+    """Tapping the marker away says the selection is done with. What comes back two seconds later must not
+    put another picture on the clipboard or move the pointer again."""
+    reader = Reader(in_box(), held=True)
+    a = make_app(monkeypatch, qt_app, model, collect=reader, pin_s=20.0, warp=True)
+    x, y, w, h = select_region(a, monkeypatch)
+    follow_up(a)
+    assert a.moved == [Rect(x, y, w, h).center]
+    tap(a)
+    a.clock.t += 2.0
+    reader.let_go()
+    read_screen(a)
+    assert latest_selection()["kind"] == "element"
+    assert a.moved == [Rect(x, y, w, h).center] and clipboard_size() == (2 * w, 2 * h)
+    assert a.state.pin is None and a.state.status == ""
+
+
+def test_a_marker_that_ran_out_by_itself_is_not_brought_back_either(monkeypatch, qt_app, model):
+    reader = Reader(in_box(), held=True)
+    a = make_app(monkeypatch, qt_app, model, collect=reader, pin_s=1.0)
+    x, y, w, h = select_region(a, monkeypatch)
+    follow_up(a)
+    a.clock.t += 1.5
+    a.step()
+    assert a.state.pin is None
+    reader.let_go()
+    read_screen(a)
+    assert latest_selection()["kind"] == "element" and a.state.pin is None and a.state.flash is None
+    assert clipboard_size() == (2 * w, 2 * h)
+
+
+def test_a_notice_on_the_screen_is_not_wiped_by_a_late_control(monkeypatch, qt_app, model):
+    reader = Reader(in_box(), held=True)
+    a = make_app(monkeypatch, qt_app, model, collect=reader)
+    x, y, w, h = select_region(a, monkeypatch)
+    follow_up(a)
+    a.listener.problem = "gazebox cannot see the hold key: Input Monitoring is off\nTurn it on."
+    a.clock.t += 0.2
+    a.step()
+    assert a.state.status == "gazebox cannot see the hold key: Input Monitoring is off"
+    reader.let_go()
+    read_screen(a)
+    assert latest_selection()["kind"] == "element"
+    assert a.state.status == "gazebox cannot see the hold key: Input Monitoring is off" and a.state.flash is None
+    assert clipboard_size() == (2 * w, 2 * h)
 
 
 def test_a_reading_that_arrives_while_the_key_is_down_waits_for_it(monkeypatch, qt_app, model):
@@ -616,6 +962,7 @@ def test_the_recentre_dot_is_not_painted_over_by_a_late_name(monkeypatch, qt_app
     reader.let_go()
     read_screen(a)
     assert latest_selection()["kind"] == "element" and a.state.dot is not None and a.state.flash is None
+    assert clipboard_size() == (2 * a.box_wh[0], 2 * a.box_wh[1])
 
 
 @pytest.mark.parametrize("answer", [RuntimeError("boom"), None, "not a record", ["a", "list"]])
@@ -639,6 +986,29 @@ def test_a_reading_that_raises_or_answers_nonsense_costs_nothing(monkeypatch, qt
     read_screen(a)
     assert latest_selection()["id"] != record["id"] and latest_selection()["enrichment"]["status"] == "skipped"
     assert "Could not read" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [
+        {"app": b"bytes"},
+        {"candidates": {1, 2}},
+        {"element": {**button([300, 300, 60, 20]), "label": object()}},
+        {"timing_ms": {"elements": np.float32(3.0)}},
+        {"skipped": {"ocr": object()}},
+    ],
+)
+def test_an_answer_that_cannot_be_saved_counts_as_a_reading_that_failed(monkeypatch, qt_app, model, capsys, odd):
+    """A value that cannot be written would make every write of the record fail, and the file would say for
+    good that more is coming."""
+    a = make_app(monkeypatch, qt_app, model, collect=Reader(found(**odd)), pin_s=20.0)
+    rect = select_region(a, monkeypatch)
+    read_screen(a)
+    record = latest_selection()
+    assert record["enrichment"]["status"] == "skipped" and "not JSON serializable" in record["enrichment"]["reason"]
+    assert record["rect"] == rect and Path(record["image"]).is_file() and on_disk(record) == record
+    assert a.capture is None and a.unsaved is None
+    json.dumps(record)
 
 
 def test_a_control_whose_crop_cannot_be_saved_leaves_the_box_as_it_was(monkeypatch, qt_app, model, capsys):
@@ -668,6 +1038,79 @@ def test_a_record_that_cannot_be_written_again_is_reported_and_the_app_goes_on(m
     assert "read-only file system" in capsys.readouterr().out
     assert latest_selection()["rect"] == rect  # what was saved at the release is still there
     assert a.capture is None and a.reading is None
+
+
+def test_a_record_that_could_not_be_written_once_is_written_a_moment_later(monkeypatch, qt_app, model, capsys):
+    """One failed write must not leave the record on disk saying for good that more is coming, while the
+    marker and the clipboard already show the control."""
+    reader = Reader(in_box(), held=True)
+    a = make_app(monkeypatch, qt_app, model, collect=reader, pin_s=20.0)
+    select_region(a, monkeypatch)
+    follow_up(a)
+    reader.let_go()
+    concurrent.futures.wait([a.reading], timeout=10)
+    real, writes, disk_full = app_mod.rewrite_selection, [], [True]
+
+    def flaky(record, latest=True):
+        writes.append(dict(record))
+        if disk_full[0]:
+            raise OSError(28, "No space left on device")
+        return real(record, latest=latest)
+
+    monkeypatch.setattr(app_mod, "rewrite_selection", flaky)
+    a.step()  # the reading is taken in, and what it found cannot be written
+    assert latest_selection()["enrichment"] == {"status": "pending"} and a.state.pin_label == "Export report"
+    assert "No space left on device" in capsys.readouterr().out and a.capture is None
+    disk_full[0] = False
+    tried = len(writes)
+    a.clock.t += app_mod.WRITE_AGAIN_S / 2
+    a.step()
+    assert len(writes) == tried  # not on every turn of the loop
+    a.clock.t += app_mod.WRITE_AGAIN_S
+    a.step()
+    record = latest_selection()
+    assert len(writes) == tried + 1 and record["kind"] == "element" and record["enrichment"] == {"status": "done"}
+    assert on_disk(record) == record and record["text_lines"] == ["Export report", "Quarterly invoice total"]
+    a.clock.t += 10 * app_mod.WRITE_AGAIN_S
+    a.step()
+    assert len(writes) == tried + 1 and a.unsaved is None  # written, so that is the end of it
+
+
+def test_a_record_that_can_never_be_written_is_given_up_on(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, collect=Reader(in_box()), pin_s=20.0)
+    select_region(a, monkeypatch)
+    tries = []
+
+    def read_only(record, latest=True):
+        tries.append(record["id"])
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(app_mod, "rewrite_selection", read_only)
+    read_screen(a)
+    first = len(tries)
+    for _ in range(40):
+        a.clock.t += app_mod.WRITE_AGAIN_S
+        a.step()
+    assert len(tries) == first + app_mod.WRITE_TRIES and a.unsaved is None
+    assert capsys.readouterr().out.count("Could not read or save") == 1
+
+
+def test_a_record_still_unwritten_at_quitting_gets_one_more_try(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, collect=Reader(in_box()), pin_s=20.0)
+    select_region(a, monkeypatch)
+    real, failing = app_mod.rewrite_selection, [True]
+
+    def flaky(record, latest=True):
+        if failing[0]:
+            raise OSError("no space left on device")
+        return real(record, latest=latest)
+
+    monkeypatch.setattr(app_mod, "rewrite_selection", flaky)
+    read_screen(a)
+    assert latest_selection()["enrichment"] == {"status": "pending"}
+    failing[0] = False
+    a.shutdown()
+    assert latest_selection()["kind"] == "element" and latest_selection()["enrichment"] == {"status": "done"}
 
 
 def test_quitting_leaves_no_record_that_says_more_is_coming(monkeypatch, qt_app, model):
@@ -764,6 +1207,66 @@ def test_with_snap_claude_is_asked_when_no_control_is_clear(monkeypatch, qt_app,
     assert on_disk(waiting)["enrichment"] == {"status": "done"} and a.capture is None
     tap(a)
     assert latest_selection()["label"] == "Stop button" and latest_selection()["window_title"] == "Invoice - March"
+
+
+def test_with_snap_claude_is_asked_as_soon_as_the_lookup_names_no_control(monkeypatch, qt_app, model):
+    reader = Reader(found(), held=True, early=True)
+    a = make_app(monkeypatch, qt_app, model, snap=True, collect=reader, pin_s=20.0)
+    calls, let_claude_answer = asked(monkeypatch, CANDIDATES)
+    region = select_region(a, monkeypatch)
+    assert calls == [] and a.state.status == app_mod.READING_TEXT
+    lookup_arrives(a)
+    assert a.state.status == app_mod.LOOKING_TEXT and soon(lambda: len(calls) == 1)  # without waiting for the text
+    assert latest_selection()["window_title"] == "Invoice - March"
+
+    # Claude answers while the text is still being read. The target says what was read of the window it is
+    # in, which is all of the reading a target carries.
+    let_claude_answer()
+    answer_arrives(a)
+    target = latest_selection()
+    assert target["kind"] == "target" and target["label"] == "Run button" and target["region_rect"] == region
+    assert target["window_title"] == "Invoice - March" and target["enrichment"] == {"status": "done"}
+    assert a.capture is not None  # the region is still waiting for its text
+
+    reader.let_go()
+    text_arrives(a)
+    assert latest_selection() == target and len(a.state.candidates) == 2  # the selection is untouched by it
+    region_record = store.load_selection(target["region_image"].split("/")[-1].removesuffix(".png"))
+    assert region_record["text_lines"] == ["Export report", "Quarterly invoice total"]
+    assert region_record["enrichment"] == {"status": "done"} and a.capture is None
+
+
+def test_with_snap_a_control_from_the_lookup_is_taken_without_waiting_for_the_text(monkeypatch, qt_app, model):
+    reader = Reader(in_box(), held=True, early=True)
+    a = make_app(monkeypatch, qt_app, model, snap=True, collect=reader, pin_s=20.0, warp=True)
+    calls, _ = asked(monkeypatch, CANDIDATES)
+    x, y, w, h = select_region(a, monkeypatch)
+    assert a.moved == []  # the pointer waits for the selection to be settled
+    lookup_arrives(a)
+    target = Rect(x + 100, y + 120, 120, 32)
+    assert calls == [] and a.state.region is None
+    assert a.state.pin == marker_rect(target, a.screen_w, a.screen_h) and clipboard_size() == (240, 64)
+    assert a.moved == [target.center] and a.state.status == "Export report (button) copied · pointer moved · marked"
+    reader.let_go()
+    text_arrives(a)
+    assert calls == [] and latest_selection()["enrichment"] == {"status": "done"}
+
+
+def test_with_snap_the_pointer_goes_to_a_control_even_when_the_clipboard_is_no_longer_gazebox_s(
+    monkeypatch, qt_app, model
+):
+    """With --snap nothing has been pointed at yet when the control is named, so this is the pointer's first
+    move for the selection and not a second one."""
+    reader = Reader(in_box(), held=True)
+    a = make_app(monkeypatch, qt_app, model, snap=True, collect=reader, pin_s=20.0, warp=True)
+    asked(monkeypatch, CANDIDATES)
+    x, y, w, h = select_region(a, monkeypatch)
+    follow_up(a)
+    clipboard = copy_text("my own text")
+    reader.let_go()
+    read_screen(a)
+    assert clipboard.text() == "my own text" and a.moved == [Rect(x + 100, y + 120, 120, 32).center]
+    assert a.state.status == "Export report (button) · pointer moved · marked"
 
 
 @pytest.mark.parametrize("answer", [[], RuntimeError("no credentials")])

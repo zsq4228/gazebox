@@ -4,10 +4,13 @@ A release saves the crop, copies it and marks it at once. A moment later the
 screen around it is kept and what is under the gaze is read in words
 (context.py). When that names one control clearly, the selection becomes the
 control; otherwise, with --snap, Claude is asked to pick a target in the box.
+The control is taken as soon as it is known, a few hundredths of a second on,
+and the text in the box is added when it has been read.
 """
 
 from __future__ import annotations
 
+import json
 import queue
 import signal
 import subprocess
@@ -15,7 +18,7 @@ import sys
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -59,6 +62,8 @@ LOOKING_TEXT = "Claude is looking…"
 CONTEXT_FIELDS = (
     "app", "window_title", "url", "document", "element", "element_path", "candidates", "text_lines"
 )  # fmt: skip
+# The part of it that the lookup finds, which is in long before the text is.
+LOOKUP_FIELDS = tuple(key for key in CONTEXT_FIELDS if key != "text_lines")
 # The part of it that is as true of a target picked inside the box as of the box.
 SHARED_FIELDS = ("app", "window_title", "url", "document")
 # Why a selection's record has none of those fields.
@@ -67,6 +72,10 @@ NOT_MACOS = "gazebox reads the app, the control and the text on macOS only."
 SUPERSEDED = "Another selection, or a cancel, came before gazebox had read this one."
 TARGET_FIRST = "The target was picked before gazebox had read the screen."
 QUIT = "gazebox quit before it had read this one."
+# A record that could not be written is tried again this often, this many times. Until one goes through,
+# the file still says what it said before, which may be that more is coming.
+WRITE_AGAIN_S = 1.0
+WRITE_TRIES = 5
 RECENTER_MODES = config.RECENTER_MODES
 # A dot that waits for a tap goes away by itself after this long, so that it
 # is never left sitting on the user's work.
@@ -103,6 +112,16 @@ def pending() -> dict:
 def skipped(reason: str) -> dict:
     """The `enrichment` of a record that will get no fields, and why."""
     return {"status": "skipped", "reason": reason}
+
+
+def storable(*values) -> None:
+    """Raise if something a reading returned cannot be written into a record.
+
+    Such a value would make every write of the record fail, and the file
+    would go on saying that more is coming. Refused here, the reading counts
+    as one that failed, and the record says so.
+    """
+    json.dumps(values)
 
 
 def is_pending(record: dict | None) -> bool:
@@ -160,7 +179,7 @@ def text_blocked() -> str:
         return ""
     return (
         "Text recognition is not installed, so the text in a selection is not read. "
-        "To get it: pip install 'gazebox[ocr]'\n"
+        f"To get it: {context.ocr_install_command()}\n"
     )
 
 
@@ -182,9 +201,14 @@ class Capture:
     # What the record's `enrichment` becomes when it is final; None while the reading is still to come.
     outcome: dict | None = None
     followed_up: bool = False
-    # Claude is asked only when the reading names no control, so it waits for the reading.
+    # Claude is asked only when the lookup names no control, so it waits for the lookup.
     claude_waits: bool = False
     unwritten: bool = False  # the record has changed since it was last written to disk
+    write_retries: int = 0  # how often the loop has tried again to write it
+    # Where the reading's thread puts what the lookup found, ahead of the text (context.collect's `early`).
+    early: "queue.SimpleQueue[dict]" = field(default_factory=queue.SimpleQueue)
+    # What `enrichment` says once the lookup is in the record, apart from the text; None until it is.
+    lookup: dict | None = None
 
 
 def headline(text: str) -> str:
@@ -265,6 +289,10 @@ class GazeboxApp:
         self.latest_id: str | None = None  # the selection latest.json points at
         self.warming = None  # the thread loading the text recognition model, from start()
         self._reading_failed = False
+        # A capture whose record could not be written, and when to try again.
+        self.unsaved: Capture | None = None
+        self.unsaved_due = 0.0
+        self._copied = None  # the picture gazebox put on the clipboard last
         # Paused from the menu: the tracker is stopped, so the camera is off.
         self.paused = False
         # `gazebox calibrate` running as a child process, started from the menu.
@@ -340,12 +368,9 @@ class GazeboxApp:
         signal.signal(signal.SIGINT, lambda *_: self.qt_app.quit())
         menu_line = self._make_menu() if self.settings.menu_bar else ""
         reads = self._reads_screen()
-        if reads:
-            # The first text recognition in a process takes over a second, so it is done now.
-            try:
-                self.warming = context.warm_up()
-            except Exception:
-                self.warming = None
+        # Asked here, before the warm-up below has a thread: both import the macOS frameworks,
+        # and this thread would wait for that one to be done with them.
+        blocked = controls_blocked() + text_blocked() if reads else ""
         err = f"{self.model.error_px:.0f} px" if self.model.error_px else "unknown"
         key = self.settings.hotkey
         print(
@@ -389,10 +414,16 @@ class GazeboxApp:
                 if self.settings.skydive
                 else ""
             )
-            + stored_notice(self.settings, reads, controls_blocked() + text_blocked() if reads else "")
+            + stored_notice(self.settings, reads, blocked)
             + menu_line
             + "Ctrl+C to quit."
         )
+        if reads:
+            # The first text recognition in a process takes over a second, so it is done now.
+            try:
+                self.warming = context.warm_up()
+            except Exception:
+                self.warming = None
         self._check_listener()
         if self.listener.warning and not self._hotkey_problem:
             print(self.listener.warning)
@@ -405,6 +436,8 @@ class GazeboxApp:
         self.listener.stop()
         self.tracker.stop()
         self._abandon_capture(QUIT)  # no record is left saying that more is on its way
+        if self.unsaved is not None:
+            self._write(self.unsaved)  # the last chance for one that could not be written before
         self.executor.shutdown(wait=False, cancel_futures=True)
         self.reader.shutdown(wait=False, cancel_futures=True)
         if self.menu is not None:
@@ -677,6 +710,7 @@ class GazeboxApp:
 
         self._poll_capture(now)
         self._poll_snap(now)
+        self._poll_unsaved(now)
 
         if self.flash_until and now >= self.flash_until:
             # The status text goes; a pinned marker stays until its own deadline.
@@ -934,14 +968,37 @@ class GazeboxApp:
         self.latest_id = record["id"]
 
     def _write(self, capture: Capture) -> None:
-        """Write the capture's record again if it has changed, and latest.json when that points at it."""
+        """Write the capture's record again if it has changed, and latest.json when that points at it.
+
+        A write that fails is tried again from the loop (`_poll_unsaved`).
+        Until one goes through, the file says what it said before.
+        """
         if not capture.unwritten:
             return
-        capture.unwritten = False
         try:
             rewrite_selection(capture.record, latest=capture.record.get("id") == self.latest_id)
         except Exception as e:
             self._say_reading_failed(e)
+            if self.unsaved is not capture:
+                self.unsaved, self.unsaved_due = capture, self.clock() + WRITE_AGAIN_S
+                capture.write_retries = 0
+            return
+        capture.unwritten = False
+        if self.unsaved is capture:
+            self.unsaved = None
+
+    def _poll_unsaved(self, now: float) -> None:
+        """Try again to write a record that could not be written, a few times and no more."""
+        capture = self.unsaved
+        if capture is None or now < self.unsaved_due:
+            return
+        capture.write_retries += 1
+        self._write(capture)  # which forgets about it when the write goes through
+        if self.unsaved is capture:
+            if capture.write_retries >= WRITE_TRIES:
+                self.unsaved = None
+            else:
+                self.unsaved_due = now + WRITE_AGAIN_S
 
     def _next_generation(self) -> None:
         """A new selection or a cancel: whatever is still on its way for the selection before is stale."""
@@ -951,8 +1008,10 @@ class GazeboxApp:
     def _abandon_capture(self, reason: str) -> None:
         """Stop waiting for the latest capture's reading. A result that arrives after this is never looked at.
 
-        Its record must not go on saying that more is on its way, so it gets
-        the outcome it had reached, or `reason` for having none.
+        Its record must not go on saying that more is on its way. It gets the
+        outcome it had reached. With the lookup in and the text not, that is
+        "done" with the text left out for `reason`; with nothing in, it is
+        skipped for `reason`.
         """
         capture, self.capture = self.capture, None
         reading, self.reading = self.reading, None
@@ -961,32 +1020,56 @@ class GazeboxApp:
         if capture is None:
             return
         if is_pending(capture.record):
-            capture.record["enrichment"] = capture.outcome or skipped(reason)
+            outcome = capture.outcome
+            if outcome is None and capture.lookup is not None:
+                left_out = dict(capture.lookup.get("left_out", {}))
+                left_out.setdefault("ocr", reason)
+                outcome = {"status": "done", "left_out": left_out}
+            capture.record["enrichment"] = outcome or skipped(reason)
             capture.unwritten = True
         self._write(capture)
 
     def _poll_capture(self, now: float) -> None:
-        """Carry the latest capture on: its follow-up when that is due, then what the reading found."""
+        """Carry the latest capture on: its follow-up when that is due, then what the reading finds.
+
+        The reading answers twice: with what the lookup found (the window,
+        the control) as soon as that is known, and with everything once the
+        text has been read too. The first answer is acted on when it comes,
+        so the marker and the clipboard move onto a control a moment after
+        the release, and not whenever the text happens to be done.
+        """
         capture = self.capture
         if capture is None:
             return
         if not capture.followed_up and now >= capture.due:
             self._follow_up()
         reading = self.reading
-        if reading is None or not reading.done():
-            return
-        if self.machine.holding:
-            # The key is down. If this turns into a new selection the reading
+        if reading is None or self.machine.holding:
+            # With the key down: if this turns into a new selection the reading
             # is stale; if it is a tap on the marker, the marker goes first.
             return
-        self.reading = None
-        took = None
-        try:
-            took = self._describe(capture, reading.result())
-        except Exception as e:  # collect does not raise, but nothing from a worker may reach the Qt loop
-            capture.outcome = skipped(f"Reading the screen failed ({e}).")
-            self._say_reading_failed(e)
-        self._reading_over(capture, took)
+        if reading.done():
+            self.reading = None
+            try:
+                found = reading.result()
+                self._take_lookup(capture, found)  # unless it was handed over ahead of the text
+                self._take_text(capture, found)
+            except Exception as e:  # collect does not raise, but nothing from a worker may reach the Qt loop
+                self._reading_broke(capture, e)
+            self._reading_over(capture)
+        elif capture.lookup is None:
+            try:
+                found = capture.early.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                self._take_lookup(capture, found)
+            except Exception as e:
+                self.reading = None  # the text that follows is not waited for
+                self._reading_broke(capture, e)
+                self._reading_over(capture)
+                return
+            self._write(capture)  # what the lookup found is there for a reader while the text is read
 
     def _follow_up(self) -> None:
         """Once the marker is up: keep the screen around the selection, and start reading what is under the gaze.
@@ -1006,27 +1089,33 @@ class GazeboxApp:
         if capture.outcome is None:
             try:
                 self.reading = self.reader.submit(
-                    context.collect, capture.centre, capture.rect, capture.png, error_px=self.model.error_px
+                    context.collect,
+                    capture.centre,
+                    capture.rect,
+                    capture.png,
+                    error_px=self.model.error_px,
+                    early=capture.early.put,
                 )
             except Exception as e:
-                capture.outcome = skipped(f"Reading the screen failed ({e}).")
-                self._say_reading_failed(e)
+                self._reading_broke(capture, e)
         if self.reading is not None:
             self._write(capture)
         else:
-            self._reading_over(capture, None)
+            self._reading_over(capture)
 
-    def _reading_over(self, capture: Capture, took: tuple[Rect, np.ndarray, dict] | None) -> None:
-        """The reading has ended, or there was none: show what it changed, and give Claude its turn if it waited."""
+    def _reading_broke(self, capture: Capture, error: Exception) -> None:
+        capture.outcome = skipped(f"Reading the screen failed ({error}).")
+        self._say_reading_failed(error)
+
+    def _reading_over(self, capture: Capture) -> None:
+        """The reading has ended, or there was none: Claude gets its turn if it is still waiting, and the record settles."""
         capture.frame = None  # nothing more is cut from the screenshot
-        waited, capture.claude_waits = capture.claude_waits, False
-        try:
-            if took is not None:
-                self._show_element(*took, fresh=waited)
-            elif waited:
+        if capture.claude_waits:  # the lookup never had its say
+            capture.claude_waits = False
+            try:
                 self._ask_claude()
-        except Exception as e:
-            self._say_reading_failed(e)
+            except Exception as e:
+                self._say_reading_failed(e)
         self._settle()
         self._write(capture)  # not final yet: what was read is there for a reader while Claude looks
 
@@ -1051,20 +1140,40 @@ class GazeboxApp:
         self._follow_up()
         self._settle()
 
-    def _describe(self, capture: Capture, found: dict) -> tuple[Rect, np.ndarray, dict] | None:
-        """Put what `context.collect` found into the capture's record (in memory; `_write` saves it).
+    def _region_reading(self) -> dict:
+        """What a target says of the reading of the region it was picked in. A target is final when it is saved.
+
+        A target carries the app, the window and the page or file, which the
+        lookup finds. So once the lookup is in the region's record the
+        target has all it will get, whether or not the region's text has been
+        read yet. A lookup that has not come back by now is not waited for.
+        """
+        region = self.region_record or {}
+        status = region.get("enrichment")
+        if isinstance(status, dict) and not is_pending(region):
+            return dict(status)
+        capture = self.capture
+        if capture is not None and capture.record is self.region_record and capture.lookup is not None:
+            return dict(capture.lookup)
+        return skipped(TARGET_FIRST)
+
+    def _take_lookup(self, capture: Capture, found: dict) -> None:
+        """Put what the lookup found into the capture's record and act on it, once for each capture.
 
         When it names a control and the selection may become one, the record
-        becomes that control: its frame, its label, a crop of it. The box
-        stays in the record as the wider region. Returns (frame, crop,
-        element) then, and None when the selection stays the box.
+        becomes that control: its frame, its label, a crop of it, with the
+        box kept as the wider region. The control then takes the box's place
+        in front of the user (`_show_element`). When it names none, Claude
+        gets its turn if it was waiting for this. The record changes in
+        memory only; the caller writes it.
         """
+        if capture.lookup is not None:
+            return
         record = capture.record
-        new = {**record, **{key: found.get(key) for key in CONTEXT_FIELDS}}
-        if found.get("timing_ms"):
-            new["enrichment_ms"] = found["timing_ms"]
+        new = {**record, **{key: found.get(key) for key in LOOKUP_FIELDS}}
         left_out = found.get("skipped")
-        outcome = {"status": "done", **({"left_out": dict(left_out)} if left_out else {})}
+        lookup = {"status": "done", **({"left_out": dict(left_out)} if left_out else {})}
+        storable(new, lookup)
         took = None
         element = found.get("element")
         target = self._control_frame(capture, element) if self.settings.snap_elements else None
@@ -1084,8 +1193,26 @@ class GazeboxApp:
                     new["context_rect"] = context_image.box_in_image(target, new["context_scale"])
                 took = (target, rgb, element)
         record.update(new)
+        capture.lookup, capture.unwritten = lookup, True
+        capture.frame = None  # nothing more is cut from the screenshot
+        waited, capture.claude_waits = capture.claude_waits, False
+        try:
+            if took is not None:
+                self._show_element(*took, fresh=waited)
+            elif waited:
+                self._ask_claude()
+        except Exception as e:
+            self._say_reading_failed(e)
+
+    def _take_text(self, capture: Capture, found: dict) -> None:
+        """The reading is over: add the text it read to the record, and what the whole reading came to."""
+        left_out = found.get("skipped")
+        outcome = {"status": "done", **({"left_out": dict(left_out)} if left_out else {})}
+        storable(outcome, found.get("text_lines"), found.get("timing_ms"))
+        capture.record["text_lines"] = found.get("text_lines")
+        if found.get("timing_ms"):
+            capture.record["enrichment_ms"] = found["timing_ms"]
         capture.outcome, capture.unwritten = outcome, True
-        return took
 
     def _control_frame(self, capture: Capture, element) -> Rect | None:
         """The frame the selection takes when it becomes `element`, or None when it stays the box.
@@ -1110,26 +1237,48 @@ class GazeboxApp:
         return None if apart else target
 
     def _show_element(self, target: Rect, rgb: np.ndarray, element: dict, fresh: bool) -> None:
-        """The selection has become a control: copy its crop, and move the marker (or the flash) onto it.
+        """The selection has become a control: the control takes the box's place in front of the user.
 
-        `fresh` says that nothing was marked yet, because the region was
-        still waiting for this. Otherwise the marker moves only when it is
-        still up: one the user has tapped away stays away.
+        `fresh` says that nothing was marked or pointed at yet, because the
+        region was still waiting for this. Otherwise the user has been shown
+        the box, has its crop on the clipboard and may have gone on since.
+        The control then takes over only what is still there and still
+        gazebox's own:
+
+          - Nothing, once the box has left the screen: its marker was tapped
+            away or ran out, its flash is over, or a notice or the re-centre
+            dot is up. The record alone says that the selection is the
+            control.
+          - The marker or the flash otherwise.
+          - The clipboard as well, while it still holds the crop gazebox put
+            there. Someone who has copied something else since is at work
+            elsewhere, so their clipboard is left alone, and their pointer
+            too.
         """
-        self._to_clipboard(rgb)
-        self._point_at(target)
         if fresh:  # the region and its "reading" text make way
             self.candidates = []
             self.state = self._State()
             self._dirty = True
         if self.recentering is not None or self.invite_until:
             return  # the re-centre dot has the screen
-        pinned = self.settings.pin_s > 0
-        if pinned and not fresh and self.state.pin is None:
+        if not fresh and self.state.pin is None and self.state.flash is None:
             return
+        copied = self._still_copied()
+        if copied:
+            self._to_clipboard(rgb)
+        pointed = self.settings.warp and (copied or fresh)
+        if pointed:
+            self._point_at(target)
+        pinned = self.settings.pin_s > 0
         now = self.clock()
         frame = marker_rect(target, self.screen_w, self.screen_h)
-        text = self._done_text(f"{element.get('label') or 'Control'} copied")
+        label = str(element.get("label") or "Control")
+        done = [f"{label} copied" if copied else label]  # what is shown says what was done, and no more
+        if pointed:
+            done.append("pointer moved")
+        if pinned:
+            done.append("marked")
+        text = " · ".join(done)
         if pinned:
             self.state = self._State(pin=frame, pin_label=context.element_name(element), status=text)
             if fresh or not self.pin_until:
@@ -1194,8 +1343,6 @@ class GazeboxApp:
             self._finish_region()
             region = self.region_record or {}
             shared = {key: region[key] for key in SHARED_FIELDS if region.get(key) is not None}
-            status = region.get("enrichment")
-            read = isinstance(status, dict) and not is_pending(region)
             record = self.committed[index] = self._save(
                 encode_png(sub),
                 {
@@ -1209,9 +1356,7 @@ class GazeboxApp:
                     **self._box_meta(),
                     **context_image.reuse_context(self.region_record, target),
                     **shared,
-                    # A target is final when it is saved: a reading of the region that
-                    # has not ended by now is not waited for.
-                    "enrichment": dict(status) if read else skipped(TARGET_FIRST),
+                    "enrichment": self._region_reading(),
                 },
             )
         else:
@@ -1311,6 +1456,31 @@ class GazeboxApp:
         h, w = rgb.shape[:2]
         img = QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
         QGuiApplication.clipboard().setImage(img)
+        self._copied = img
+
+    def _still_copied(self) -> bool:
+        """Whether the clipboard still holds the picture gazebox put there last.
+
+        The clipboard is read and compared, because Qt does not say when
+        another app has taken it: on macOS it only looks when its own app
+        comes to the front, which gazebox never does. Reading it does look.
+        When that cannot be done the answer is no, and the clipboard is left
+        as it is.
+        """
+        from PySide6.QtGui import QGuiApplication
+
+        mine = self._copied
+        if mine is None:
+            return False
+        try:
+            there = QGuiApplication.clipboard().image()
+            if there.isNull() or there.size() != mine.size():
+                return False
+            if there.format() != mine.format():  # the same pixels may come back in the clipboard's own format
+                there = there.convertToFormat(mine.format())
+            return there == mine
+        except Exception:
+            return False
 
 
 def run_app(settings: config.Settings) -> int:

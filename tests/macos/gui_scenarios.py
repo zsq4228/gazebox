@@ -723,7 +723,8 @@ def app_quartz(out_dir: Path) -> dict:
 
 HOLD_S = 1.2  # how long right Option is held: long enough for the box to settle on the gaze
 HEAD = (0.5, 0.45, 0.0, 0.6)  # the head features of someone sitting still in front of the camera
-SELECTION_STOP_MS = 75000  # this scenario waits for text recognition to load, so it may take longer than the others
+# This scenario waits for text recognition to load and makes two selections, so it may take longer than the others.
+SELECTION_STOP_MS = 90000
 
 
 def gaze_features(point, screen):
@@ -813,14 +814,28 @@ def marker_pixels(frame, rect, scale: float, pad: int = 60) -> int:
 
 
 def app_selection(out_dir: Path) -> dict:
-    """One selection through the whole app: hold right Option with the gaze 40 px under a button, and let go.
+    """Two selections through the whole app: hold right Option with the gaze 40 px under a button, and let go.
 
     The overlay, the key listener, the screen capture and the reading of the
     screen are the real ones. Only the camera is not: a tracker that reports
     a steady gaze stands in, with a calibration made to map it to the pixel.
     Anywhere but a Mac the keys are put on the app's queue and the screenshot
     is made up, so that the same steps run as far as they can.
+
+    The app starts as `gazebox run` starts it: nothing here imports a macOS
+    framework before it does, so what start-up prints and how long its
+    warm-up takes are what a user gets.
+
+    The first selection is the one the smoke test asserts on. The helper
+    window has been sent one accessibility message by then, with two seconds
+    to answer, because the first message to an app is the slow one. The
+    second selection is made in a new helper that nobody has asked anything,
+    which is how the first selection in every app goes in real use. Whether
+    its button is named in the tenth of a second gazebox gives a message is
+    reported and not asserted.
     """
+    import contextlib
+    import io
     import os
     import shutil
     import threading
@@ -849,25 +864,18 @@ def app_selection(out_dir: Path) -> dict:
         app_mod.grab_primary = lambda: made_up_screen(*screen)
     out: dict = {
         "screen": list(screen),
-        "accessibility": permissions.accessibility(),
-        "screen_recording": permissions.screen_recording(),
-        "ocr_available": context.ocr_available(),
         "hide_dock_icon": macos.hide_dock_icon(),  # as run_app does for a menu bar app
         "steps": [],
     }
     document = (out_dir / "invoice.txt").resolve()
     document.write_text("Quarterly invoice total\n")
     helper, widgets = start_helper_window(document)
+    helpers = [helper]
     done = {"finished": False}
     try:
         time.sleep(SETTLE_S)
         gaze = gaze_point(widgets)
         out["helper_pid"], out["widgets"], out["gaze"] = helper.pid, widgets, list(gaze)
-        button = widgets["button"]
-        # The first message to an app sets up the connection and is the slow one, as in gaze_context.
-        out["first_contact"] = timed(
-            lambda: context.element_chain(helper.pid, button[0] + button[2] / 2, button[1] + button[3] / 2, deadline_s=2.0)
-        )
 
         SteadyGaze.features = gaze_features(gaze, screen)
         model = synthetic_calibration(screen, ERROR_PX, BOX_PX)
@@ -876,6 +884,7 @@ def app_selection(out_dir: Path) -> dict:
         out["box_wh"] = list(gazebox_app.box_wh)
 
         heard: list = []
+        saves: list = []
         handle, save = gazebox_app.handle, gazebox_app._save
 
         def note(action, t):
@@ -884,18 +893,23 @@ def app_selection(out_dir: Path) -> dict:
 
         def note_save(png, meta):
             record = save(png, meta)
-            out.setdefault("saved_at_release", dict(record))  # as it is the moment the key comes up
+            saves.append(dict(record))  # as it is the moment the key comes up
             return record
 
         gazebox_app.handle, gazebox_app._save = note, note_save
-        gazebox_app.start()
+        said = io.StringIO()
+        started = time.monotonic()
+        with contextlib.redirect_stdout(said):
+            gazebox_app.start()
+        out["start_s"], out["start_text"] = round(time.monotonic() - started, 2), said.getvalue()
         out["listener"] = {"active": gazebox_app.listener.active, "problem": gazebox_app.listener.problem}
 
         phase = {"name": "start", "since": time.monotonic(), "key_up_sent": False}
+        second: dict = {}
 
         def go(name: str) -> None:
             out["steps"].append([phase["name"], round(time.monotonic() - phase["since"], 2)])
-            phase.update(name=name, since=time.monotonic())
+            phase.update(name=name, since=time.monotonic(), key_up_sent=False)
 
         def press() -> None:
             if on_a_mac:
@@ -903,6 +917,12 @@ def app_selection(out_dir: Path) -> dict:
                 threading.Thread(target=lambda: post_right_option(HOLD_S), daemon=True).start()
             else:
                 gazebox_app.keys.put(("down", time.monotonic()))
+
+        def let_go_when_due(waited: float) -> None:
+            """Anywhere but a Mac, where nothing posts the key-up: put it on the app's queue when the hold is over."""
+            if not on_a_mac and not phase["key_up_sent"] and waited >= HOLD_S:
+                phase["key_up_sent"] = True
+                gazebox_app.keys.put(("up", time.monotonic()))
 
         def tap_the_key() -> None:
             if on_a_mac:
@@ -914,6 +934,10 @@ def app_selection(out_dir: Path) -> dict:
 
         def pin() -> list | None:
             return gazebox_app.state.pin.as_list() if gazebox_app.state.pin is not None else None
+
+        def on_the_clipboard() -> list:
+            image = app.clipboard().image()
+            return [image.width(), image.height()]
 
         def grab(name: str, around) -> dict:
             frame = app_mod.grab_primary()
@@ -933,17 +957,40 @@ def app_selection(out_dir: Path) -> dict:
             # The spread of the pixel values is 0 for a blank image.
             return {"path": path, "wh": [image.shape[1], image.shape[0]], "spread": round(float(image.std()), 2)}
 
-        def finish() -> None:
-            if done["finished"]:
-                return
-            done["finished"] = True
-            watch.stop()
+        def settled(record) -> bool:
+            """Whether the app has nothing more to add to its latest selection."""
+            return record is not None and not app_mod.is_pending(record) and gazebox_app.capture is None
+
+        def first_is_over() -> None:
+            """Keep what the first selection left behind, before the second one adds to it."""
             out["heard"] = list(heard)
             record = out.get("record") or {}
             out["crops"] = guarded(
                 lambda: {key: crop_report(record.get(key)) for key in ("image", "region_image", "context_image")}
             )
             out["home"] = sorted(str(path.relative_to(home)) for path in home.rglob("*") if path.is_file())
+
+        def new_helper() -> None:
+            """Close the helper and open another in its place: the same window, in an app nobody has asked anything."""
+            helper.terminate()
+            try:
+                helper.wait(10)
+            except subprocess.TimeoutExpired:
+                helper.kill()
+            other, other_widgets = start_helper_window(document)
+            helpers.append(other)
+            other_gaze = gaze_point(other_widgets)
+            SteadyGaze.features = gaze_features(other_gaze, screen)
+            second.update(helper_pid=other.pid, widgets=other_widgets, gaze=list(other_gaze))
+
+        def finish() -> None:
+            if done["finished"]:
+                return
+            done["finished"] = True
+            watch.stop()
+            if "heard" not in out:
+                first_is_over()
+            out["second"] = second
             guarded(gazebox_app.shutdown)
             app.quit()
 
@@ -956,40 +1003,81 @@ def app_selection(out_dir: Path) -> dict:
                 # that is done would wait for it, so the key is not pressed until it is.
                 warming = gazebox_app.warming
                 if warming is None or not warming.is_alive() or waited >= 30:
-                    out["warm_up"] = {"started": warming is not None, "finished": warming is None or not warming.is_alive()}
+                    out["warm_up"] = {
+                        "started": warming is not None,
+                        "finished": warming is None or not warming.is_alive(),
+                        "s": round(time.monotonic() - started, 2),
+                    }
+                    # Asked only now, so that the app was the first to load what these need.
+                    out["accessibility"] = permissions.accessibility()
+                    out["screen_recording"] = permissions.screen_recording()
+                    out["ocr_available"] = context.ocr_available()
+                    # The first message to an app sets up the connection and is the slow one, as in gaze_context.
+                    x, y, w, h = widgets["button"]
+                    out["first_contact"] = timed(
+                        lambda: context.element_chain(helper.pid, x + w / 2, y + h / 2, deadline_s=2.0)
+                    )
                     out["post"] = guarded(press) or "posted"
                     go("hold")
             elif name == "hold":
                 if "box_while_held" not in out and waited >= HOLD_S * 0.75:
                     box = gazebox_app.state.box
                     out["box_while_held"] = box.as_list() if box is not None else None
-                if not on_a_mac and not phase["key_up_sent"] and waited >= HOLD_S:
-                    phase["key_up_sent"] = True
-                    gazebox_app.keys.put(("up", time.monotonic()))
-                if "saved_at_release" in out or waited >= HOLD_S + 6:
+                let_go_when_due(waited)
+                if saves or waited >= HOLD_S + 6:
+                    if saves:
+                        out["saved_at_release"] = saves[0]
                     go("reading")
             elif name == "reading":
                 # Until the app has nothing more to add: the picture of the screen, and what it read there.
                 record = store.latest_selection()
-                final = record is not None and not app_mod.is_pending(record) and gazebox_app.capture is None
-                if final or waited >= 10:
+                if "named_s" not in out and record is not None and record.get("kind") == "element":
+                    out["named_s"] = round(waited, 2)  # how long after the release the selection became the button
+                if settled(record) or waited >= 10:
                     out["record"], out["read_s"] = record, round(waited, 2)
                     go("marked")
             elif name == "marked" and waited >= 0.7:  # time for the marker to be painted where it now belongs
                 around = pin() or (out.get("record") or {}).get("rect")
                 phase["around"] = around
                 out["marked"] = guarded(lambda: grab("selection_marked.png", around))
+                out["clipboard_wh"] = guarded(on_the_clipboard)
                 out["tap"] = guarded(tap_the_key) or "posted"
                 go("tapped")
             elif name == "tapped" and waited >= 0.9:
                 out["cleared"] = guarded(lambda: grab("selection_cleared.png", phase.get("around")))
-                finish()
+                first_is_over()
+                go("second_helper")
+                new_helper()
+                phase["since"] = time.monotonic()  # the new window gets its time to reach the screen from here
+            elif name == "second_helper" and waited >= SETTLE_S:
+                second["post"] = guarded(press) or "posted"
+                go("second_hold")
+            elif name == "second_hold":
+                let_go_when_due(waited)
+                if len(saves) > 1 or waited >= HOLD_S + 6:
+                    go("second_reading")
+            elif name == "second_reading":
+                record = store.latest_selection() if len(saves) > 1 else None
+                if "named_s" not in second and record is not None and record.get("kind") == "element":
+                    second["named_s"] = round(waited, 2)
+                if settled(record) or waited >= 10:
+                    second.update(
+                        record=record,
+                        read_s=round(waited, 2),
+                        named=bool(record) and record.get("kind") == "element",
+                        heard=heard[len(out["heard"]) :],
+                        pin=pin(),
+                        pin_label=gazebox_app.state.pin_label,
+                    )
+                    finish()
 
         def safely() -> None:
             try:
                 tick()
             except Exception as e:
-                out["failed"] = {"in": phase["name"], "error": repr(e), "trace": traceback.format_exc()[-1500:]}
+                failure = {"in": phase["name"], "error": repr(e), "trace": traceback.format_exc()[-1500:]}
+                # What the first selection showed still stands when only the second one went wrong.
+                (second if phase["name"].startswith("second") else out)["failed"] = failure
                 finish()
 
         watch = QTimer()
@@ -999,11 +1087,13 @@ def app_selection(out_dir: Path) -> dict:
         app.exec()
         out["steps"].append([phase["name"], round(time.monotonic() - phase["since"], 2)])
     finally:
-        helper.terminate()
-        try:
-            helper.wait(10)
-        except subprocess.TimeoutExpired:
-            helper.kill()
+        for process in helpers:
+            process.terminate()
+        for process in helpers:
+            try:
+                process.wait(10)
+            except subprocess.TimeoutExpired:
+                process.kill()
     return out
 
 

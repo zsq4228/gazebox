@@ -1120,7 +1120,9 @@ def test_off_macos_everything_is_empty_and_no_framework_is_touched(monkeypatch):
     assert context.ocr_lines(b"\x89PNG") == []
     assert context.ocr_available() is False
     assert context.warm_up() is None
-    record = context.collect((409, 370), [229, 190, 360, 360], b"\x89PNG")
+    early = []
+    record = context.collect((409, 370), [229, 190, 360, 360], b"\x89PNG", early=early.append)
+    assert early == []  # nothing is looked up here, so there is nothing to hand over ahead of the text
     assert record["gaze_point"] == [409, 370]
     assert [record[k] for k in ("app", "window_title", "url", "document", "element", "element_path")] == [None] * 6
     assert record["candidates"] == [] and record["text_lines"] == []
@@ -1704,8 +1706,46 @@ def test_collect_without_vision_says_how_to_get_it(mac):
     helper_mac(mac, vision=False)
     record = context.collect(BELOW_BUTTON, CROP, b"\x89PNG", error_px=120)
     assert record["text_lines"] == []
-    assert record["skipped"] == {"ocr": "Text recognition is not installed. Run: pip install 'gazebox[ocr]'"}
+    assert record["skipped"] == {"ocr": f"Text recognition is not installed. Run: {context.ocr_install_command()}"}
+    assert record["skipped"]["ocr"] == context._NO_OCR
     assert record["element"]["label"] == "Export report (button)"
+
+
+def test_the_command_for_text_recognition_names_this_python_and_the_package(monkeypatch):
+    """Not `pip install 'gazebox[ocr]'`: an install made from a clone before the extra existed does not know
+    it, pip then installs nothing, and the `pip` on the path may belong to another Python altogether."""
+    monkeypatch.setattr(context.sys, "executable", "/Users/me/gazebox/.venv/bin/python")
+    monkeypatch.setattr(context, "_has_pip", lambda: True)
+    assert context.ocr_install_command() == "/Users/me/gazebox/.venv/bin/python -m pip install pyobjc-framework-Vision"
+    # The package is the one the `ocr` extra names.
+    pyproject = (ROOT / "pyproject.toml").read_text()
+    assert f'ocr = ["{context.OCR_PACKAGE}; ' in pyproject
+    # A path with a space in it is still one argument when the line is pasted into a shell.
+    monkeypatch.setattr(context.sys, "executable", "/Users/me/My Code/gazebox/.venv/bin/python")
+    assert context.ocr_install_command().startswith("'/Users/me/My Code/gazebox/.venv/bin/python' -m pip install ")
+
+
+def test_an_environment_without_pip_gets_the_command_that_works_there(monkeypatch):
+    """uv makes environments with no pip in them, where `python -m pip` only says "No module named pip"."""
+    monkeypatch.setattr(context.sys, "executable", "/Users/me/gazebox/.venv/bin/python")
+    monkeypatch.setattr(context, "_has_pip", lambda: False)
+    assert context.ocr_install_command() == (
+        "uv pip install --python /Users/me/gazebox/.venv/bin/python pyobjc-framework-Vision"
+    )
+
+
+def test_whether_pip_is_there_is_asked_of_this_python(monkeypatch):
+    asked = []
+    monkeypatch.setattr(context.importlib.util, "find_spec", lambda name: asked.append(name) or object())
+    assert context._has_pip() is True and asked == ["pip"]
+    monkeypatch.setattr(context.importlib.util, "find_spec", lambda name: None)
+    assert context._has_pip() is False
+
+    def broken(name):
+        raise ValueError("pip.__spec__ is None")
+
+    monkeypatch.setattr(context.importlib.util, "find_spec", broken)
+    assert context._has_pip() is True  # when that cannot be told, the usual command is the better guess
 
 
 def test_collect_without_accessibility_still_names_the_window_and_reads_the_text(mac):
@@ -1717,6 +1757,53 @@ def test_collect_without_accessibility_still_names_the_window_and_reads_the_text
     assert record["text_lines"][0] == "Export report"
     assert record["skipped"] == {"elements": context._NO_PERMISSION}
     assert "System Settings" in context._NO_PERMISSION
+
+
+def trusting(ax, trusted):
+    """Give the stand-in the call that says, without a prompt, whether macOS lets this process ask. Returns what
+    it was asked with."""
+    asked = []
+    ax.kAXTrustedCheckOptionPrompt = "AXTrustedCheckOptionPrompt"
+    ax.AXIsProcessTrustedWithOptions = lambda options: asked.append(dict(options)) or trusted
+    return asked
+
+
+def test_with_accessibility_off_no_message_is_sent_to_any_app(mac):
+    """What macOS does with an accessibility message from a process it does not trust has only been read
+    about, never seen. So the permission is asked for first, with the call that never prompts, and when the
+    answer is no nothing is sent at all."""
+    app, ax = helper_mac(mac)
+    asked = trusting(ax, False)
+    record = context.collect(BELOW_BUTTON, CROP, b"\x89PNG", error_px=120)
+    assert asked == [{"AXTrustedCheckOptionPrompt": False}]  # once for the whole lookup, and told not to prompt
+    assert ax.log == [] and ax.timeouts == []
+    assert record["skipped"] == {"elements": context._NO_PERMISSION}
+    assert record["element"] is None and record["candidates"] == []
+    # What needs no accessibility is all there.
+    assert record["app"]["name"] == "Python" and record["window_title"] == "Probe Window - invoice.txt"
+    assert record["text_lines"][0] == "Export report"
+    assert context.element_chain(HELPER_PID, *ON_BUTTON) == [] and ax.log == []
+    assert context.candidates_near(HELPER_PID, BELOW_BUTTON, 60) == [] and ax.log == []
+
+
+def test_with_accessibility_on_the_lookup_goes_ahead(mac):
+    app, ax = helper_mac(mac)
+    asked = trusting(ax, True)
+    record = context.collect(BELOW_BUTTON, CROP, None, error_px=120)
+    assert len(asked) == 1 and ax.count("hit") == 25
+    assert record["element"]["label"] == "Export report (button)" and record["skipped"] == {}
+
+
+def test_a_permission_that_cannot_be_read_does_not_stop_the_lookup(mac, monkeypatch):
+    from gazebox import permissions
+
+    def broken():
+        raise RuntimeError("tccd is not answering")
+
+    app, ax = helper_mac(mac)
+    monkeypatch.setattr(permissions, "accessibility", broken)
+    record = context.collect(BELOW_BUTTON, CROP, None, error_px=120)
+    assert record["element"]["label"] == "Export report (button)"
 
 
 def test_collect_on_the_desktop(mac):
@@ -1930,6 +2017,49 @@ def test_text_recognition_gets_its_own_longer_deadline(mac):
     record = context.collect(BELOW_BUTTON, CROP, b"\x89PNG", error_px=120)
     assert context.DEADLINE_S < 0.4 < context.OCR_DEADLINE_S
     assert record["text_lines"][0] == "Export report" and record["timing_ms"]["ocr"] >= 400
+
+
+def test_collect_hands_over_what_the_lookup_found_while_the_text_is_still_being_read(mac):
+    """The control is known in a few hundredths of a second and the text in a few tenths, or in two seconds
+    the first time. Whoever acts on the control (the app moves its marker and the clipboard onto it) must
+    not be kept waiting for the text."""
+    helper_mac(mac, FakeVision(CROP_OCR, delay=0.6), document="file:///Users/me/Documents/invoice.txt")
+    early = []
+    start = time.monotonic()
+    record = context.collect(
+        BELOW_BUTTON, CROP, b"\x89PNG", error_px=120, early=lambda seen: early.append((time.monotonic() - start, seen))
+    )
+    ((at, seen),) = early  # once
+    assert at < 0.4 <= time.monotonic() - start
+    assert seen["element"]["label"] == "Export report (button)"
+    assert seen["text_lines"] == [] and set(seen["timing_ms"]) == {"elements"} and seen["skipped"] == {}
+    json.dumps(seen)
+    # The record returned at the end is the same one with the text in it.
+    assert record["text_lines"] == ["Export report", "Probe Window - invoice.txt", "refund amount 30.00"]
+    assert set(record["timing_ms"]) == {"elements", "ocr"}
+    rest = [key for key in record if key not in ("text_lines", "timing_ms")]
+    assert {key: seen[key] for key in rest} == {key: record[key] for key in rest} and set(seen) == set(record)
+
+
+def test_what_is_handed_over_early_says_why_a_part_is_missing(mac):
+    app, ax = helper_mac(mac, vision=False)
+    ax.errors[HELPER_PID] = -25211
+    early = []
+    record = context.collect(BELOW_BUTTON, CROP, b"\x89PNG", error_px=120, early=early.append)
+    (seen,) = early
+    assert seen["skipped"] == {"ocr": context._NO_OCR, "elements": context._NO_PERMISSION} == record["skipped"]
+    assert seen["window_title"] == "Probe Window - invoice.txt" and seen["element"] is None
+
+
+def test_a_listener_that_raises_costs_collect_nothing(mac):
+    helper_mac(mac)
+
+    def broken(seen):
+        raise RuntimeError("the app has gone")
+
+    record = context.collect(BELOW_BUTTON, CROP, b"\x89PNG", error_px=120, early=broken)
+    assert record["element"]["label"] == "Export report (button)" and record["text_lines"][0] == "Export report"
+    assert record["skipped"] == {}
 
 
 def test_collect_returns_on_time_when_an_app_never_answers(mac):
