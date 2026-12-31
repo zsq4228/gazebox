@@ -1,0 +1,17 @@
+{
+  "marker.png": {
+    "box": [
+      360,
+      360
+    ],
+    "overlay": "eb18cf26e6f2a936"
+  },
+  "social-preview.png": {
+    "box": [
+      360,
+      360
+    ],
+    "overlay": "eb18cf26e6f2a936",
+    "tagline": "A macOS tool that captures the part of the screen you are looking at and hands it to an AI agent."
+  }
+}

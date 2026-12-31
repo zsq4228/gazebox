@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "gazebox"
 version = "0.3.0"
-description = "Look at something on screen, hold a key, and hand that region to AI. Webcam-only gaze selection for macOS."
+description = "A macOS tool that captures the part of the screen you are looking at and hands it to an AI agent. Webcam-only gaze selection."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -39,6 +39,11 @@ mcp = ["mcp>=2.3"]
 ocr = ["pyobjc-framework-Vision; sys_platform == 'darwin'"]
 all = ["anthropic>=2.22", "mcp>=2.3", "pyobjc-framework-Vision; sys_platform == 'darwin'"]
 dev = ["pytest>=8", "anthropic>=2.22", "mcp>=2.3"]
+
+[project.urls]
+Homepage = "https://github.com/zsq4228/gazebox"
+Issues = "https://github.com/zsq4228/gazebox/issues"
+Changelog = "https://github.com/zsq4228/gazebox/blob/main/CHANGELOG.md"
 
 [project.scripts]
 gazebox = "gazebox.cli:main"
