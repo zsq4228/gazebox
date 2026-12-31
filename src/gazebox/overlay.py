@@ -8,6 +8,7 @@ from PySide6.QtCore import QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
+from gazebox import marker
 from gazebox.config import MARKER_RGB, MARKER_TAG, marker_tag
 from gazebox.selection import Rect
 
@@ -28,7 +29,7 @@ class OverlayState:
     active: int = 0
     status: str = ""
     flash: Rect | None = None  # green box on what was just captured, or on the AI candidate taken
-    pin: Rect | None = None  # marker left on the selection for screen agents (--pin / --skydive)
+    pin: Rect | None = None  # marker left on the selection for agents that watch the screen (Skydive, --pin)
     pin_label: str = ""  # the name of the control the marker frames, for its tag; empty when it frames a box
     gaze: tuple[float, float] | None = None  # debug dot (--show-gaze)
     dot: tuple[float, float] | None = None  # the dot to look at during a re-centre
@@ -37,8 +38,10 @@ class OverlayState:
 
 
 class Overlay(QWidget):
-    def __init__(self, screen):
+    def __init__(self, screen, marker_scale: float = 1.0):
+        """`marker_scale` makes the marker's line and tag larger or smaller than they are for this screen (marker.py)."""
         super().__init__(None)
+        self.marker_scale = marker_scale
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -104,13 +107,19 @@ class Overlay(QWidget):
                 self._pill(p, self._q(chosen), text)
         if s.flash is not None:
             self._box(p, self._q(s.flash), CONFIRM, 3, 40)
+        marked: list[QRectF] = []  # where the marker is, tag included
         if s.pin is not None:
-            tag = self._marker(p, self._q(s.pin), marker_tag(s.pin_label))
+            frame = self._q(s.pin)
+            tag = self._marker(p, frame, marker_tag(s.pin_label))
+            reach = self._reach()
+            marked = [frame.adjusted(-reach, -reach, reach, reach), tag]
             if marked_label:
                 self._pill_beside(p, tag, marked_label)
         if s.status:
             anchor = s.region or s.box or s.flash or s.pin
-            if anchor is not None:
+            if anchor is not None and marked:
+                self._pill_clear_of(p, self._q(anchor), marked, s.status)
+            elif anchor is not None:
                 q = self._q(anchor)
                 self._pill(p, QRectF(q.left(), q.bottom() + 36, q.width(), 0), s.status)
             else:
@@ -154,47 +163,59 @@ class Overlay(QWidget):
         p.setBrush(fill)
         p.drawRoundedRect(r, 10, 10)
 
+    def _stroke(self) -> float:
+        """The width of the marker's coloured line on this screen."""
+        return marker.stroke_px(self.width(), self.height(), self.marker_scale)
+
+    def _reach(self) -> int:
+        """How far the marker's frame is painted to either side of its rectangle."""
+        return marker.reach_px(self.width(), self.height(), self.marker_scale)
+
     def _marker(self, p: QPainter, r: QRectF, text: str = MARKER_TAG) -> QRectF:
         """A frame and a tag that a model watching the screen can pick out.
 
-        No fill, so what is inside stays readable. The white line under the
-        coloured one keeps the frame visible on light and dark backgrounds, and
-        the colour is one that app UIs rarely use. `text` is what the tag
-        reads (config.marker_tag). Returns where the tag went.
+        The model sees the screen scaled down, so the line and the tag's text
+        are as large as marker.py says for this screen. No fill, so what is
+        inside stays readable. The white line under the coloured one keeps
+        the frame visible on light and dark backgrounds, and the colour is
+        one that app UIs rarely use. `text` is what the tag reads
+        (config.marker_tag). Returns where the tag went.
         """
+        stroke = self._stroke()
+        corner = stroke * marker.CORNER
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(255, 255, 255, 235), 8))
-        p.drawRoundedRect(r, 10, 10)
-        p.setPen(QPen(MARK, 4))
-        p.drawRoundedRect(r, 10, 10)
+        p.setPen(QPen(QColor(255, 255, 255, 235), 2 * stroke))
+        p.drawRoundedRect(r, corner, corner)
+        p.setPen(QPen(MARK, stroke))
+        p.drawRoundedRect(r, corner, corner)
 
         tag = self._tag_rect(r, text)
-        p.setPen(QPen(QColor(255, 255, 255, 235), 2))
+        p.setPen(QPen(QColor(255, 255, 255, 235), stroke / 3))
         p.setBrush(MARK)
-        p.drawRoundedRect(tag, 6, 6)
+        p.drawRoundedRect(tag, stroke, stroke)
         p.setPen(TEXT)
         p.setFont(self._tag_font())
         p.drawText(tag, Qt.AlignmentFlag.AlignCenter, text)
         return tag
 
-    @staticmethod
-    def _tag_font() -> QFont:
+    def _tag_font(self) -> QFont:
         font = QFont()
-        font.setPointSize(13)
+        font.setPointSizeF(marker.tag_pt(self.width(), self.height(), self.marker_scale))
         font.setBold(True)
         return font
 
     def _tag_rect(self, r: QRectF, text: str = MARKER_TAG) -> QRectF:
         """Where the marker's tag goes for a frame at `r`, when the tag reads `text`."""
         fm = QFontMetrics(self._tag_font())
-        w, h = fm.horizontalAdvance(text) + 18, fm.height() + 8
+        stroke, reach = self._stroke(), self._reach()
+        w, h = fm.horizontalAdvance(text) + 4.5 * stroke, fm.height() + 2 * stroke
         # The tag goes outside the frame so it never covers what was selected:
         # above it, or below when the frame touches the top of the screen.
-        x, y = r.left() - 2, r.top() - h - 5
+        x, y = r.left() - reach, r.top() - reach - 1 - h
         if y < 2:
-            y = r.bottom() + 5
+            y = r.bottom() + reach + 1
         if y + h > self.height() - 2:  # a frame as tall as the screen: inside is all that is left
-            x, y = r.left() + 8, r.top() + 8
+            x, y = r.left() + reach + 2, r.top() + reach + 2
         x = max(2.0, min(x, self.width() - w - 2.0))
         return QRectF(x, y, w, h)
 
@@ -207,6 +228,29 @@ class Overlay(QWidget):
         x = max(4.0, min(x, self.width() - w - 4.0))
         y = max(4.0, min(y, self.height() - h - 4.0))
         self._draw_pill(p, x, y, w, h, text)
+
+    def _pill_clear_of(self, p: QPainter, anchor: QRectF, marked: list[QRectF], text: str) -> None:
+        """A pill under `anchor`, or wherever near it covers nothing of the marker.
+
+        The marker is what a model watching the screen goes by, and the app
+        compares what is inside its frame with what was there before
+        (marker.ContentWatch). Text that lay on the frame for a moment
+        would spoil both. So the pill goes under the anchor, or under the
+        marker, or above either, whichever comes first that is on the
+        screen and touches neither the frame nor the tag.
+        """
+        text, w, h = self._pill_size(text)
+        gap, edge = 4.0, 4.0
+        x = max(edge, min(anchor.left(), self.width() - w - edge))
+        beside = [anchor, *marked]
+        spots = [r.bottom() + gap for r in beside] + [r.top() - gap - h for r in beside]
+        for y in spots:
+            pill = QRectF(x, y, w, h)
+            if edge <= y <= self.height() - h - edge and not any(pill.intersects(r) for r in marked):
+                self._draw_pill(p, x, y, w, h, text)
+                return
+        # No room that is clear of the marker: as near under the anchor as the screen allows.
+        self._draw_pill(p, x, max(edge, min(anchor.bottom() + gap, self.height() - h - edge)), w, h, text)
 
     def _pill_beside(self, p: QPainter, tag: QRectF, text: str) -> None:
         """A pill on the same line as the marker's tag, never on top of it.

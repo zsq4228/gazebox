@@ -12,7 +12,7 @@ from typing import Iterable
 
 import numpy as np
 
-from gazebox import config
+from gazebox import config, marker
 from gazebox.context_image import drop_unused_context_images
 from gazebox.filters import StickyBox
 from gazebox.store import latest_selection  # noqa: F401  (reading lives in store.py; the name stays importable here)
@@ -20,12 +20,10 @@ from gazebox.store import latest_selection  # noqa: F401  (reading lives in stor
 KEEP_SELECTIONS = 50
 # The crop of the control a selection was narrowed to, beside the selection's own image.
 ELEMENT_SUFFIX = ".element.png"
-# The marker around a control is at least this many px on a side, so that the
-# frame of a small one (a checkbox, an icon) can still be seen, and it stands
-# this far outside the control, so that its line does not cover the control's
-# own edge.
-MARKER_MIN_PX = 24
-MARKER_OUTSET_PX = 4
+# The marker around a control is at least this many times as large, on each
+# side, as its line reaches into it, so that the frame of a small control (a
+# checkbox, an icon) still has an inside.
+MARKER_MIN_REACHES = 4
 # A median over fewer samples than this is too easily one stray frame.
 MIN_SETTLE_SAMPLES = 3
 # What to read when the window holds too few samples: the last few frames, from
@@ -273,10 +271,16 @@ def element_rect(frame, screen_w: int, screen_h: int) -> Rect | None:
     return Rect(x0, y0, x1 - x0, y1 - y0)
 
 
-def marker_rect(rect: Rect, screen_w: int, screen_h: int) -> Rect:
-    """Where the marker's frame goes for a control at `rect`: just outside it, never too small to see, on the screen."""
-    w = max(rect.w + 2 * MARKER_OUTSET_PX, MARKER_MIN_PX)
-    h = max(rect.h + 2 * MARKER_OUTSET_PX, MARKER_MIN_PX)
+def marker_rect(rect: Rect, screen_w: int, screen_h: int, scale: float = 1.0) -> Rect:
+    """Where the marker's frame goes for a control at `rect`: just outside it, never too small to see, on the screen.
+
+    It stands as far outside the control as its line reaches inwards, so
+    that the line does not cover the control's own edge. How far that is
+    follows from the screen and from `scale`, the user's marker_scale.
+    """
+    reach = marker.reach_px(screen_w, screen_h, scale)
+    w = max(rect.w + 2 * reach, MARKER_MIN_REACHES * reach)
+    h = max(rect.h + 2 * reach, MARKER_MIN_REACHES * reach)
     return box_around(rect.center, (w, h), screen_w, screen_h)
 
 

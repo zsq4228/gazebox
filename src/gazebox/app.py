@@ -6,6 +6,11 @@ screen around it is kept and what is under the gaze is read in words
 control; otherwise, with --snap, Claude is asked to pick a target in the box.
 The control is taken as soon as it is known, a few hundredths of a second on,
 and the text in the box is added when it has been read.
+
+While selections are marked for Skydive, or with --pin, a marker stays on the
+selection for an agent that watches the screen. It goes with the next
+selection, a tap of the key, when its time is up, or when what it frames has
+been replaced (marker.py).
 """
 
 from __future__ import annotations
@@ -22,7 +27,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from gazebox import config, context, context_image, trace
+from gazebox import config, context, context_image, macos, marker, trace
 from gazebox.calibration import RecenterSession, recenter_look
 from gazebox.capture import crop, encode_png, grab_primary
 from gazebox.features import FEATURE_NAMES, HEAD_FEATURES
@@ -97,6 +102,27 @@ CALIBRATING_TEXT = "Calibration is running: gazebox carries on when its window c
 # A problem with the camera or the key stays on the overlay this long: it has
 # to be noticed by someone who is not looking for it.
 PROBLEM_S = 8.0
+# In auto mode, how often gazebox looks whether the Skydive app is running.
+SKYDIVE_CHECK_S = 3.0
+SKYDIVE_HINT = (
+    "Select first, then tell Skydive what to do with it. "
+    "Run `gazebox skydive` once for the custom instructions to paste into Skydive."
+)
+NO_WARP_WHY = "Skydive takes a moving pointer for you taking over"
+# What is inside a marker's frame is looked at this often (marker.ContentWatch),
+# and this often while something else is there and it is not yet known
+# whether it stays.
+LOOK_S = 0.5
+LOOK_AGAIN_S = 0.2
+# The first look, which is what later ones are compared with, waits this long
+# after the marker went up. By then the overlay has painted it where it now
+# is. Sooner, the look could still show what gazebox itself had on screen a
+# moment before: the marker where it was before it moved onto a control.
+FIRST_LOOK_S = 0.25
+CONTENT_GONE_TEXT = (
+    "The marker went because what it framed had changed. "
+    "--no-marker-follows-content keeps a marker until its time is up."
+)
 
 
 def can_enrich() -> bool:
@@ -211,6 +237,12 @@ class Capture:
     lookup: dict | None = None
 
 
+def look_inside(rect: Rect, screen_w: int) -> np.ndarray:
+    """A small picture of what is on screen in `rect` now, for marker.ContentWatch. It runs on a thread of its own."""
+    frame = grab_primary()
+    return marker.thumbnail(crop(frame, rect, frame.shape[1] / screen_w), rect.w, rect.h)
+
+
 def headline(text: str) -> str:
     """The first line of a message, which says what is wrong; the lines after it say what to do."""
     return text.split("\n", 1)[0]
@@ -248,6 +280,8 @@ class GazeboxApp:
 
         if settings.recenter not in RECENTER_MODES:
             raise ValueError(f"recenter must be one of {', '.join(RECENTER_MODES)}; got {settings.recenter!r}")
+        if settings.mode not in config.MODES:
+            raise ValueError(f"mode must be one of {', '.join(config.MODES)}; got {settings.mode!r}")
         self._State = OverlayState
         self.settings = settings
         self.model = model
@@ -256,7 +290,7 @@ class GazeboxApp:
         geo = qt_app.primaryScreen().geometry()
         self.screen_w, self.screen_h = geo.width(), geo.height()
 
-        self.overlay = Overlay(qt_app.primaryScreen())
+        self.overlay = Overlay(qt_app.primaryScreen(), settings.marker_scale)
         self.tracker = GazeTracker(settings.camera_index)
         self.keys: "queue.SimpleQueue[tuple[str, float]]" = queue.SimpleQueue()
         self.listener = HotkeyListener(settings.hotkey, self.keys, settings.hotkey_backend)
@@ -300,9 +334,20 @@ class GazeboxApp:
         self.menu = None  # the menu bar item, once start() has made one
         # Why the hold key is not heard, as last reported; None while it is.
         self._hotkey_problem: str | None = None
-        # The marker time was not set by the user, so it goes with Skydive mode
-        # when that is switched in the menu.
-        self._pin_follows_mode = settings.pin_s == config.default_pin_s(settings.skydive)
+        # Whether selections are being marked for Skydive now. In auto mode it
+        # follows the Skydive app, looked for at start and then every few seconds.
+        self.skydive_on = settings.mode == "skydive"
+        self.skydive_check_due = 0.0
+        # Looking at what a marker frames has a worker of its own: a screen
+        # grab must not hold up the Qt thread twice a second.
+        self.sampler = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gazebox-marker")
+        self.watch: marker.ContentWatch | None = None  # for the marker now on screen
+        self.watched: Rect | None = None  # that marker's frame
+        self.look_due = 0.0
+        self.looking: Future | None = None  # a look on its way
+        self.looked_at = 0.0  # when it was asked for
+        self._look_failed = False
+        self._said_content_gone = False
 
         self.generation = 0  # bumps on every new selection or cancel; stale work is dropped
         self.pending: Future | None = None
@@ -366,6 +411,9 @@ class GazeboxApp:
         self.overlay.show()
         self.timer.start(16)
         signal.signal(signal.SIGINT, lambda *_: self.qt_app.quit())
+        if self.settings.mode == "auto":
+            self.skydive_on = self._skydive_running()
+            self.skydive_check_due = self.clock() + SKYDIVE_CHECK_S
         menu_line = self._make_menu() if self.settings.menu_bar else ""
         reads = self._reads_screen()
         # Asked here, before the warm-up below has a thread: both import the macOS frameworks,
@@ -394,26 +442,15 @@ class GazeboxApp:
                 if self.settings.snap
                 else "AI snap is off (use --snap to turn it on).\n"
             )
-            + ("The pointer moves to each selection (--warp).\n" if self.settings.warp else "")
+            + self._pointer_notice()
             + (
                 f"Tracing is on: every selection writes a small file to {config.traces_dir()} "
                 "(gaze points and key timing, no pixels).\n"
                 if self.settings.trace
                 else ""
             )
-            + (
-                f"Each selection stays marked for {self.settings.pin_s:.0f} s "
-                f'({config.MARKER_COLOR_NAME} box tagged "{config.MARKER_TAG}"). '
-                "Tap the key or press Esc to clear it.\n"
-                if self.settings.pin_s > 0
-                else ""
-            )
-            + (
-                "Skydive: select first, then tell Skydive what to do with it. "
-                "Run `gazebox skydive` once for the custom instructions to paste into Skydive.\n"
-                if self.settings.skydive
-                else ""
-            )
+            + self._marker_notice()
+            + self._skydive_notice()
             + stored_notice(self.settings, reads, blocked)
             + menu_line
             + "Ctrl+C to quit."
@@ -440,6 +477,7 @@ class GazeboxApp:
             self._write(self.unsaved)  # the last chance for one that could not be written before
         self.executor.shutdown(wait=False, cancel_futures=True)
         self.reader.shutdown(wait=False, cancel_futures=True)
+        self.sampler.shutdown(wait=False, cancel_futures=True)
         if self.menu is not None:
             self.menu.close()
         if self.calibrating is not None and self.calibrating.poll() is None:
@@ -466,7 +504,8 @@ class GazeboxApp:
 
     @property
     def skydive(self) -> bool:
-        return self.settings.skydive
+        """Whether selections are being marked for Skydive now: what the menu's switch shows."""
+        return self.skydive_on
 
     @property
     def status_text(self) -> str:
@@ -564,23 +603,22 @@ class GazeboxApp:
         self._resume()
 
     def set_skydive(self, on: bool) -> None:
-        """Switch Skydive mode for the rest of this run: the marker on each selection, and the hints."""
-        self.settings.skydive = bool(on)
-        if self._pin_follows_mode:
-            self.settings.pin_s = config.default_pin_s(self.settings.skydive)
-        pin = self.settings.pin_s
-        if pin <= 0:
-            self._unpin()
-        marked = f"each selection stays marked for {pin:.0f} s" if pin > 0 else "selections are not marked"
-        if self.settings.skydive:
+        """Mark selections for Skydive, or stop, for the rest of this run, whether or not Skydive is running.
+
+        It sets what the config file's `mode` sets: "skydive" or "plain".
+        """
+        self.settings.mode = "skydive" if on else "plain"
+        self._mark_for_skydive(bool(on))
+        if self.skydive_on:
             print(
-                f"Skydive mode on: {marked}. Select first, then tell Skydive what to do with it. "
-                "Run `gazebox skydive` once for the custom instructions to paste into Skydive.\n"
+                f"Skydive mode on: {self._marked_text()}. {SKYDIVE_HINT}\n"
                 'It stays on until gazebox quits. To start in it every time, set mode = "skydive" in the config file.'
             )
         else:
-            print(f"Skydive mode off: {marked}. It stays off until gazebox quits.")
-        self._refresh_menu()
+            print(
+                f"Skydive mode off: {self._marked_text()}. "
+                "It stays off until gazebox quits, whether or not Skydive is running."
+            )
 
     def open_config(self) -> None:
         from gazebox.cli import edit_config
@@ -590,6 +628,79 @@ class GazeboxApp:
     def quit(self) -> None:
         print("Quitting gazebox.")
         self.qt_app.quit()
+
+    # ---- marking selections for Skydive ---------------------------------------
+
+    @property
+    def pin_s(self) -> float:
+        """How long a marker stays on a selection as things are now. 0: selections are not marked."""
+        return config.pin_seconds(self.settings, self.skydive_on)
+
+    def _warps(self) -> bool:
+        """Whether the pointer goes to a selection: with --warp, and never while selections are marked for Skydive."""
+        return self.settings.warp and not self.skydive_on
+
+    def _skydive_running(self) -> bool:
+        try:
+            return bool(macos.skydive_running())
+        except Exception:
+            return False
+
+    def _mark_for_skydive(self, on: bool) -> None:
+        self.skydive_on = on
+        if self.pin_s <= 0:
+            self._unpin()  # the marker of the last selection goes with the marking
+        self._refresh_menu()
+
+    def _poll_mode(self, now: float) -> None:
+        """In auto mode: look every few seconds whether Skydive is running, and say so when that has changed."""
+        if self.settings.mode != "auto" or now < self.skydive_check_due:
+            return
+        self.skydive_check_due = now + SKYDIVE_CHECK_S
+        running = self._skydive_running()
+        if running == self.skydive_on:
+            return
+        self._mark_for_skydive(running)
+        if running:
+            pointer = " The pointer is not moved while it runs." if self.settings.warp else ""
+            print(f"Skydive is running: {self._marked_text()}. {SKYDIVE_HINT}{pointer}")
+        else:
+            pointer = " The pointer moves to each selection again." if self.settings.warp else ""
+            print(f"Skydive is no longer running: {self._marked_text()}.{pointer}")
+
+    def _marked_text(self) -> str:
+        pin = self.pin_s
+        return f"each selection stays marked for up to {pin:.0f} s" if pin > 0 else "selections are not marked"
+
+    def _marker_notice(self) -> str:
+        """A line for start-up about the marker, when selections are marked as gazebox starts."""
+        pin = self.pin_s
+        if pin <= 0:
+            return ""
+        sooner = ", or until what it frames changes" if self.settings.marker_follows_content else ""
+        return (
+            f"Each selection stays marked for up to {pin:.0f} s{sooner} "
+            f'({config.MARKER_COLOR_NAME} frame tagged "{config.MARKER_TAG}"). Tap the key to clear it.\n'
+        )
+
+    def _skydive_notice(self) -> str:
+        """A line for start-up about Skydive: what gazebox does for it now, or will once it runs."""
+        if self.skydive_on:
+            why = "Skydive is running, so selections are marked for it" if self.settings.mode == "auto" else "Skydive mode"
+            return f"{why}. {SKYDIVE_HINT}\n"
+        if self.settings.mode == "auto" and self.settings.pin_s is None:
+            return "When Skydive is running, each selection stays marked for it (--mode plain: never).\n"
+        return ""
+
+    def _pointer_notice(self) -> str:
+        """A line for start-up about --warp, which never moves the pointer while selections are marked for Skydive."""
+        if not self.settings.warp:
+            return ""
+        if self.settings.mode == "plain":
+            return "The pointer moves to each selection (--warp).\n"
+        if self.settings.mode == "skydive":
+            return f"The pointer is not moved in Skydive mode, even with --warp: {NO_WARP_WHY}.\n"
+        return f"The pointer moves to each selection (--warp), but never while Skydive is running: {NO_WARP_WHY}.\n"
 
     # ---- problems with the key ---------------------------------------------
 
@@ -640,6 +751,7 @@ class GazeboxApp:
     def step(self) -> None:
         now = self.clock()
         self._poll_calibration()
+        self._poll_mode(now)
         samples = self.tracker.drain()
         if self.paused:
             samples = []  # frames that were on their way when the tracker was stopped
@@ -680,11 +792,11 @@ class GazeboxApp:
             else:
                 self._stop_recenter()  # Esc skips the dot
                 actions = self.machine.escape(t)
-                # Esc also cancels while Claude is still looking, and clears a pinned
-                # marker (the key machine is idle in both cases).
-                if not actions and (
-                    self.pending is not None or self.state.region is not None or self.state.pin is not None
-                ):
+                # Esc also cancels while Claude is still looking (the key machine
+                # is idle then). It does not clear a marker: Esc is how Skydive
+                # is stopped, and nobody should have to press it for gazebox
+                # while Skydive is at work. A tap of the hold key clears one.
+                if not actions and (self.pending is not None or self.state.region is not None):
                     actions = [Action.CANCEL]
             for a in actions:
                 self.handle(a, t)
@@ -720,6 +832,7 @@ class GazeboxApp:
 
         if self.pin_until and now >= self.pin_until:
             self._unpin()
+        self._poll_marker(now)
 
         if self._dirty:
             self.overlay.set_state(self.state)
@@ -771,6 +884,12 @@ class GazeboxApp:
             if self.candidates and self.region is not None:
                 self._back_to_region()  # Esc while the candidates are on screen
                 return
+            if self.state.pin is not None:
+                # Esc in the moment after the key went down, before a hold has
+                # begun (a hold takes the marker down as it starts, and Claude
+                # is never looking while one is up). There is nothing to
+                # cancel, and Esc does not clear a marker.
+                return
             self._next_generation()
             self.candidates = []
             self.pin_until = 0.0
@@ -793,6 +912,60 @@ class GazeboxApp:
             # that Claude is looking at, and no dot that is up already.
             if self.recentering is None and self.state.pin is None and self.state.region is None:
                 self._start_recenter(t)
+
+    # ---- a marker goes when what it frames has been replaced ----------------
+
+    def _poll_marker(self, now: float) -> None:
+        """Look at what the marker frames from time to time, and take the marker down when that has been replaced.
+
+        Which marker is up is read from what the overlay shows, so every way
+        a marker comes and goes is covered: a box, a control, a candidate,
+        and a marker that moves from one to the other starts afresh. The
+        looks are taken on a worker and compared by marker.ContentWatch. A
+        look that fails is said once; the marker then stays until its time
+        is up, as with --no-marker-follows-content.
+        """
+        pin = self.state.pin if self.settings.marker_follows_content else None
+        if pin != self.watched:
+            # Another marker, or none: a look that is on its way was of the one before.
+            self.watched, self.looking = pin, None
+            self.watch = marker.ContentWatch(now) if pin is not None else None
+            self.look_due = now + FIRST_LOOK_S
+        if self.watch is None:
+            return  # no marker, nothing inside this one to look at, or looking failed
+        if self.looking is not None:
+            if not self.looking.done():
+                return
+            looking, self.looking = self.looking, None
+            try:
+                picture = looking.result()
+            except Exception as e:
+                self.watch = None
+                if not self._look_failed:  # once is enough; the selections go on
+                    print(f"Could not look at the screen under the marker ({e}), so the marker stays until its time is up.")
+                    self._look_failed = True
+                return
+            if self.watch.feed(self.looked_at, picture):
+                self._unpin()
+                if not self._said_content_gone:
+                    print(CONTENT_GONE_TEXT)
+                    self._said_content_gone = True
+                return
+        if now < self.look_due or self.machine.holding:
+            # With the key down the marker is about to go, to a tap or to a new hold.
+            return
+        inset = marker.inset_px(self.screen_w, self.screen_h, self.settings.marker_scale)
+        inside = Rect(pin.x + inset, pin.y + inset, pin.w - 2 * inset, pin.h - 2 * inset)
+        if inside.w < 1 or inside.h < 1:
+            self.watch = None
+            return
+        try:
+            self.looking = self.sampler.submit(look_inside, inside, self.screen_w)
+        except Exception:  # the worker is gone: gazebox is quitting
+            self.watch = None
+            return
+        self.looked_at = now
+        self.look_due = now + (LOOK_AGAIN_S if self.watch.unsettled else LOOK_S)
 
     # ---- box size, posture, re-centre ------------------------------------
 
@@ -1266,12 +1439,12 @@ class GazeboxApp:
         copied = self._still_copied()
         if copied:
             self._to_clipboard(rgb)
-        pointed = self.settings.warp and (copied or fresh)
+        pointed = self._warps() and (copied or fresh)
         if pointed:
             self._point_at(target)
-        pinned = self.settings.pin_s > 0
+        pinned = self.pin_s > 0
         now = self.clock()
-        frame = marker_rect(target, self.screen_w, self.screen_h)
+        frame = marker_rect(target, self.screen_w, self.screen_h, self.settings.marker_scale)
         label = str(element.get("label") or "Control")
         done = [f"{label} copied" if copied else label]  # what is shown says what was done, and no more
         if pointed:
@@ -1282,7 +1455,7 @@ class GazeboxApp:
         if pinned:
             self.state = self._State(pin=frame, pin_label=context.element_name(element), status=text)
             if fresh or not self.pin_until:
-                self.pin_until = now + self.settings.pin_s
+                self.pin_until = now + self.pin_s
         else:
             self.state = self._State(flash=frame, status=text)
         self.flash_until = now + FLASH_S
@@ -1364,7 +1537,7 @@ class GazeboxApp:
             self._make_latest(record)
         self._to_clipboard(sub)
         self._point_at(target)
-        pinned = self.settings.pin_s > 0
+        pinned = self.pin_s > 0
         self.state = self._State(
             region=self.region,
             candidates=[
@@ -1376,7 +1549,7 @@ class GazeboxApp:
             pin=target if pinned else None,
             flash=None if pinned else target,
         )
-        self.pin_until = self.clock() + self.settings.pin_s if pinned else 0.0
+        self.pin_until = self.clock() + self.pin_s if pinned else 0.0
         self.flash_until = 0.0  # the green box stays for as long as the candidates do
         self._dirty = True
 
@@ -1404,8 +1577,8 @@ class GazeboxApp:
                 self._trace_failed = True
 
     def _point_at(self, rect: Rect | None) -> None:
-        """Move the system pointer to the selection (--warp)."""
-        if rect is None or not self.settings.warp:
+        """Move the system pointer to the selection (--warp), unless selections are being marked for Skydive."""
+        if rect is None or not self._warps():
             return
         try:
             warp_cursor(*rect.center)
@@ -1413,9 +1586,9 @@ class GazeboxApp:
             print(f"could not move the pointer: {e}")
 
     def _done_text(self, text: str) -> str:
-        if self.settings.warp:
+        if self._warps():
             text += " · pointer moved"
-        if self.settings.pin_s > 0:
+        if self.pin_s > 0:
             text += " · marked"
         return text
 
@@ -1428,9 +1601,9 @@ class GazeboxApp:
         off because the caller has printed the longer version.
         """
         now = self.clock()
-        if pin and rect is not None and self.settings.pin_s > 0:
+        if pin and rect is not None and self.pin_s > 0:
             self.state = self._State(pin=rect, status=text)
-            self.pin_until = now + self.settings.pin_s
+            self.pin_until = now + self.pin_s
         else:
             self.state = self._State(flash=rect, status=text)
             self.pin_until = 0.0
@@ -1484,7 +1657,7 @@ class GazeboxApp:
 
 
 def run_app(settings: config.Settings) -> int:
-    from gazebox import macos, setup
+    from gazebox import setup
 
     other = setup.other_instance()
     if other is not None:

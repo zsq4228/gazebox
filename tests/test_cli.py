@@ -124,7 +124,8 @@ def test_gazebox_alone_runs_with_what_the_config_file_says(monkeypatch):
     write_config(EVERYTHING)
     for argv in ([], ["run"]):
         s = run_settings(monkeypatch, argv)
-        assert (s.hotkey, s.camera_index, s.skydive, s.pin_s) == ("f13", 1, True, config.SKYDIVE_PIN_S)
+        assert (s.hotkey, s.camera_index, s.mode, s.pin_s) == ("f13", 1, "skydive", None)
+        assert config.pin_seconds(s, skydive=True) == config.SKYDIVE_PIN_S  # the marker time goes by the mode
         assert (s.snap, s.model, s.effort, s.warp) == (True, "claude-haiku-4-5", "high", True)
         assert (s.recenter, s.box_follow, s.box_coverage, s.trace) == ("off", "drag", 0.9, True)
         assert s == config.load_settings()
@@ -198,42 +199,77 @@ def test_a_flag_overrides_the_file_and_a_flag_left_out_does_not(monkeypatch):
         ("--box-follow", "steady"): ("box_follow", "steady"),
         ("--box-coverage", "0.8"): ("box_coverage", 0.8),
         ("--no-trace",): ("trace", False),
-        ("--mode", "plain"): ("skydive", False),
+        ("--mode", "plain"): ("mode", "plain"),
+        ("--mode", "auto"): ("mode", "auto"),
         ("--pin", "5"): ("pin_s", 5.0),
+        ("--marker-scale", "1.5"): ("marker_scale", 1.5),
+        ("--no-marker-follows-content",): ("marker_follows_content", False),
     }
     from_file = config.load_settings()
     for flags, (field, value) in overrides.items():
         s = run_settings(monkeypatch, ["run", *flags])
         assert getattr(s, field) == value != getattr(from_file, field), flags
-        changed = {"pin_s"} if field == "skydive" else set()
         for other in dataclasses.fields(config.Settings):
-            if other.name not in changed | {field}:
+            if other.name != field:
                 assert getattr(s, other.name) == getattr(from_file, other.name), (flags, other.name)
 
     # And the other way round: the file says nothing, the flags switch things on.
     config.config_path().unlink()
     s = run_settings(monkeypatch, ["run", "--snap", "--warp", "--trace", "--no-recenter", "--skydive"])
-    assert s.snap and s.warp and s.trace and s.recenter == "off" and s.skydive and s.pin_s == config.SKYDIVE_PIN_S
+    assert s.snap and s.warp and s.trace and s.recenter == "off" and s.mode == "skydive" and s.pin_s is None
+
+
+def test_the_mode_is_auto_unless_the_file_or_a_flag_says_otherwise(monkeypatch):
+    def mode(file_text, *flags):
+        write_config(file_text)
+        return run_settings(monkeypatch, ["run", *flags]).mode
+
+    assert config.MODES == ("auto", "skydive", "plain") and config.Settings().mode == "auto"
+    assert mode("") == "auto"
+    assert mode("", "--skydive") == "skydive" == mode("", "--mode", "skydive")  # --skydive still forces it
+    assert mode("", "--mode", "plain") == "plain"
+    assert mode('mode = "skydive"') == "skydive" and mode('mode = "plain"') == "plain" and mode('mode = "auto"') == "auto"
+    assert mode('mode = "skydive"', "--mode", "plain") == "plain" and mode('mode = "skydive"', "--mode", "auto") == "auto"
+    assert mode('mode = "plain"', "--skydive") == "skydive"
+    with pytest.raises(SystemExit):
+        cli.main(["run", "--mode", "freefall"])
 
 
 def test_the_marker_time_follows_the_mode_unless_someone_set_it(monkeypatch):
     def pin(file_text, *flags):
+        """What was set, then how long a marker stays with Skydive marking off and on."""
         write_config(file_text)
         s = run_settings(monkeypatch, ["run", *flags])
-        return s.pin_s, s.skydive
+        return s.pin_s, config.pin_seconds(s, skydive=False), config.pin_seconds(s, skydive=True)
 
-    assert pin("") == (0.0, False)
-    assert pin("", "--skydive") == (20.0, True) == pin("", "--mode", "skydive")
-    assert pin("", "--skydive", "--pin", "3") == (3.0, True)
-    assert pin("", "--pin", "-4") == (0.0, False)
-    assert pin('mode = "skydive"') == (20.0, True)
-    assert pin('mode = "skydive"', "--mode", "plain") == (0.0, False)
-    assert pin('mode = "skydive"\npin_seconds = 5') == (5.0, True)
-    assert pin('mode = "skydive"\npin_seconds = 0') == (0.0, True)  # Skydive hints, no marker: they asked for it
-    assert pin("pin_seconds = 7") == (7.0, False)
-    assert pin("pin_seconds = 7", "--skydive") == (7.0, True)
-    assert pin("pin_seconds = 7", "--pin", "0") == (0.0, False)
-    assert pin("pin_seconds = 7.5", "--mode", "plain") == (7.5, False)
+    # Nobody said: no marker, and a minute while selections are marked for Skydive.
+    assert pin("") == (None, 0.0, 60.0) == pin("", "--skydive") == pin("", "--mode", "plain")
+    assert pin('mode = "skydive"') == (None, 0.0, 60.0)
+    # Somebody said, on the command line or in the file: that figure, whatever the mode.
+    assert pin("", "--pin", "8") == (8.0, 8.0, 8.0) == pin("", "--skydive", "--pin", "8")
+    assert pin("", "--pin", "0") == (0.0, 0.0, 0.0) == pin("", "--skydive", "--pin", "0")  # no marker: they asked
+    assert pin("", "--pin", "-4") == (0.0, 0.0, 0.0)
+    assert pin('mode = "skydive"\npin_seconds = 5') == (5.0, 5.0, 5.0)
+    assert pin('mode = "skydive"\npin_seconds = 0') == (0.0, 0.0, 0.0)
+    assert pin("pin_seconds = 7") == (7.0, 7.0, 7.0) == pin("pin_seconds = 7", "--skydive")
+    assert pin("pin_seconds = 7", "--pin", "0") == (0.0, 0.0, 0.0)
+    assert pin("pin_seconds = 7.5", "--mode", "plain") == (7.5, 7.5, 7.5)
+
+
+def test_the_marker_s_size_and_whether_it_follows_the_screen_can_be_set(monkeypatch, capsys):
+    s = run_settings(monkeypatch, ["run"])
+    assert s.marker_scale == 1.0 and s.marker_follows_content is True
+    s = run_settings(monkeypatch, ["run", "--marker-scale", "0.65", "--no-marker-follows-content"])
+    assert s.marker_scale == 0.65 and s.marker_follows_content is False
+    write_config("marker_scale = 2\nmarker_follows_content = false\n")
+    s = run_settings(monkeypatch, ["run"])
+    assert s.marker_scale == 2.0 and isinstance(s.marker_scale, float) and s.marker_follows_content is False
+    s = run_settings(monkeypatch, ["run", "--marker-scale", "1", "--marker-follows-content"])
+    assert s.marker_scale == 1.0 and s.marker_follows_content is True
+    for bad in ("0", "0.1", "-1", "9", "nan", "inf"):
+        with pytest.raises(SystemExit):
+            cli.main(["run", "--marker-scale", bad])
+        assert "--marker-scale must be from 0.25 to 4, for example 1.5" in capsys.readouterr().err
 
 
 def test_calibrate_takes_its_camera_from_the_file_too(monkeypatch):
@@ -266,7 +302,13 @@ def config_error(argv, capsys):
         ('camera = "auto"', 'camera must be a camera number (0 is the first camera), not "auto"'),
         ("camera = -1", "camera must be a camera number (0 is the first camera), not -1"),
         ("camera = true", "camera must be a camera number (0 is the first camera), not true"),
-        ('mode = "freefall"', 'mode must be "plain" or "skydive", not "freefall"'),
+        ('mode = "freefall"', 'mode must be "auto" or "skydive" or "plain", not "freefall"'),
+        ("mode = true", 'mode must be "auto" or "skydive" or "plain", not true'),
+        ("marker_scale = 0", "marker_scale must be a number from 0.25 to 4, such as 1.5, not 0"),
+        ("marker_scale = 10", "marker_scale must be a number from 0.25 to 4, such as 1.5, not 10"),
+        ('marker_scale = "big"', 'marker_scale must be a number from 0.25 to 4, such as 1.5, not "big"'),
+        ("marker_scale = nan", "marker_scale must be a number from 0.25 to 4, such as 1.5, not nan"),
+        ('marker_follows_content = "no"', 'marker_follows_content must be true or false, not "no"'),
         ('pin_seconds = "twenty"', 'pin_seconds must be a number of seconds, 0 or more, not "twenty"'),
         ("pin_seconds = -1", "pin_seconds must be a number of seconds, 0 or more, not -1"),
         ("pin_seconds = inf", "pin_seconds must be a number of seconds, 0 or more, not inf"),
@@ -315,7 +357,7 @@ def test_a_file_that_is_not_toml_says_where_it_goes_wrong(capsys):
 
 def test_a_broken_file_does_not_stop_the_commands_that_do_not_read_it(monkeypatch, capsys):
     path = write_config("snap = maybe\n")
-    monkeypatch.setattr("gazebox.skydive.main", lambda raw=False: 0)
+    monkeypatch.setattr("gazebox.skydive.main", lambda **said: 0)
     assert cli.main(["skydive"]) == 0
     assert cli.main(["config", "--edit"]) == 0  # least of all the one that opens it
     assert f"Edit {path} in a text editor" in capsys.readouterr().out
@@ -351,11 +393,16 @@ def test_config_prints_the_path_and_each_value_with_where_it_came_from(capsys):
     assert out.startswith(f"Config file: {path}  (not there yet; `gazebox config --edit` creates it)\n")
     rows = {line.split()[0]: line.split() for line in out.splitlines() if line.startswith("  ")}
     assert list(rows) == [key.name for key in config.CONFIG_KEYS] == [
-        "hotkey", "hotkey_backend", "camera", "mode", "pin_seconds", "snap", "model", "effort", "warp", "recenter",
-        "box_follow", "box_coverage", "trace", "menu_bar", "context", "snap_elements",
+        "hotkey", "hotkey_backend", "camera", "mode", "pin_seconds", "marker_scale", "marker_follows_content",
+        "snap", "model", "effort", "warp", "recenter", "box_follow", "box_coverage", "trace", "menu_bar", "context",
+        "snap_elements",
     ]  # fmt: skip
     assert rows["hotkey"][:4] == ["hotkey", "=", '"alt_r"', "default"] and rows["hotkey"][-1] == "--key"
-    assert rows["pin_seconds"][:4] == ["pin_seconds", "=", "0", "default"]
+    assert rows["mode"][:4] == ["mode", "=", '"auto"', "default"] and rows["mode"][-1] == "--mode"
+    # The marker time has no figure of its own: the row says what it comes to, and when.
+    assert " ".join(rows["pin_seconds"][:7]) == "pin_seconds = 60 default while Skydive runs"
+    assert rows["marker_scale"][:4] == ["marker_scale", "=", "1", "default"]
+    assert rows["marker_follows_content"][2:] == ["true", "default", "--marker-follows-content", "/", "--no-marker-follows-content"]
     assert rows["snap"][:4] == ["snap", "=", "false", "default"] and rows["box_coverage"][2] == "0.95"
     assert all(row[3] == "default" for row in rows.values())
     assert not path.exists()  # looking creates nothing
@@ -367,10 +414,19 @@ def test_config_prints_the_path_and_each_value_with_where_it_came_from(capsys):
     rows = {line.split()[0]: line.split(None, 3) for line in out.splitlines() if line.startswith("  ")}
     assert rows["hotkey"][2] == '"right_command"' and rows["hotkey"][3].startswith("file ")
     assert rows["mode"][2] == '"skydive"' and rows["mode"][3].startswith("file ")
-    assert rows["pin_seconds"][2] == "20" and rows["pin_seconds"][3].startswith("default in skydive mode ")
+    assert rows["pin_seconds"][2] == "60" and rows["pin_seconds"][3].startswith("default in skydive mode ")
     assert rows["trace"][2] == "true" and rows["trace"][3].startswith("file ")
     assert rows["snap"][3].startswith("default ")
     assert "A flag given to `gazebox run` overrides the file for that run." in out
+
+    write_config('mode = "plain"\n')
+    assert cli.main(["config"]) == 0
+    rows = {line.split()[0]: line.split() for line in capsys.readouterr().out.splitlines() if line.startswith("  ")}
+    assert rows["pin_seconds"][:5] == ["pin_seconds", "=", "0", "default", "--pin"]  # plain mode: no marker
+    write_config("pin_seconds = 12\n")
+    assert cli.main(["config"]) == 0
+    rows = {line.split()[0]: line.split() for line in capsys.readouterr().out.splitlines() if line.startswith("  ")}
+    assert rows["pin_seconds"][:5] == ["pin_seconds", "=", "12", "file", "--pin"]
 
 
 def test_every_key_has_a_flag_that_overrides_it(capsys):
@@ -689,7 +745,7 @@ def test_gazebox_setup_walks_thoroughly_and_then_starts(monkeypatch, nothing_mis
     assert cli.main(["setup"]) == 0
     [(settings, thorough)] = nothing_missing
     assert thorough is True and settings == config.load_settings() and ran == [settings]
-    assert settings.skydive and settings.pin_s == config.SKYDIVE_PIN_S and settings.camera_index == 1
+    assert settings.mode == "skydive" and settings.pin_s is None and settings.camera_index == 1
     assert cli.main(["setup", "--camera", "2"]) == 0 and ran[-1].camera_index == 2
     with pytest.raises(SystemExit):
         cli.main(["setup", "--snap"])  # the flags of a run belong to `gazebox`, which sets up as well

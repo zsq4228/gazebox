@@ -138,5 +138,5 @@ def test_the_app_shows_its_menu_hears_the_key_and_pauses(backend):
     actions = result["menu_actions"]
     assert actions["paused"] == [True, "Resume tracking", "Paused", ["start", "stop"]], explain(result)
     assert actions["resumed"] == [False, "Pause tracking", ["start", "stop", "start"]], explain(result)
-    assert actions["skydive"] == [True, 20.0, True], explain(result)
+    assert actions["skydive"] == [True, 60.0, True], explain(result)
     assert result["visible_after_shutdown"] is False, explain(result)

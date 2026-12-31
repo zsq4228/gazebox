@@ -697,7 +697,7 @@ def app_shell(out_dir: Path, backend: str) -> dict:
             menu.actions["pause"].trigger()
             seen["resumed"] = [gazebox_app.paused, menu.actions["pause"].text(), list(NoCamera.calls)]
             menu.actions["skydive"].trigger()
-            seen["skydive"] = [gazebox_app.skydive, gazebox_app.settings.pin_s, menu.actions["skydive"].isChecked()]
+            seen["skydive"] = [gazebox_app.skydive, gazebox_app.pin_s, menu.actions["skydive"].isChecked()]
             return seen
 
         out["menu_actions"] = guarded(use_menu)
@@ -722,6 +722,11 @@ def app_quartz(out_dir: Path) -> dict:
 # ---- one selection, end to end ---------------------------------------------------------------
 
 HOLD_S = 1.2  # how long right Option is held: long enough for the box to settle on the gaze
+# How long the second selection's marker is left up before the window under it is closed: longer than a marker
+# has to be up before the screen may take it down, and long enough for the app to have looked at what it frames.
+MARKED_S = 2.0
+# How long the marker is then given to go. It needs a look that shows the window gone, and 0.6 s of that staying.
+GONE_WITHIN_S = 6.0
 HEAD = (0.5, 0.45, 0.0, 0.6)  # the head features of someone sitting still in front of the camera
 # This scenario waits for text recognition to load and makes two selections, so it may take longer than the others.
 SELECTION_STOP_MS = 90000
@@ -833,6 +838,11 @@ def app_selection(out_dir: Path) -> dict:
     which is how the first selection in every app goes in real use. Whether
     its button is named in the tenth of a second gazebox gives a message is
     reported and not asserted.
+
+    The second selection's marker is then left up for two seconds, and the
+    window under it is closed. On a Mac the app sees that on the screen and
+    takes the marker down. Where the screenshot is made up nothing changes
+    under the marker, and it stays.
     """
     import contextlib
     import io
@@ -879,7 +889,8 @@ def app_selection(out_dir: Path) -> dict:
 
         SteadyGaze.features = gaze_features(gaze, screen)
         model = synthetic_calibration(screen, ERROR_PX, BOX_PX)
-        settings = config.Settings(hotkey="right_option", recenter="off", menu_bar=True, pin_s=20.0)
+        # A marker for a minute: longer than both selections take, so that none runs out while it is looked at.
+        settings = config.Settings(hotkey="right_option", recenter="off", menu_bar=True, pin_s=60.0)
         gazebox_app = app_mod.GazeboxApp(settings, model, app)
         out["box_wh"] = list(gazebox_app.box_wh)
 
@@ -939,11 +950,21 @@ def app_selection(out_dir: Path) -> dict:
             image = app.clipboard().image()
             return [image.width(), image.height()]
 
+        def watch() -> dict:
+            """How the app's looking at what the marker frames is going."""
+            watching = gazebox_app.watch
+            return {
+                "watching": watching is not None,
+                "has_reference": watching is not None and watching.reference is not None,
+                "look_failed": gazebox_app._look_failed,
+            }
+
         def grab(name: str, around) -> dict:
             frame = app_mod.grab_primary()
             scale = frame.shape[1] / screen[0]
             cv2.imwrite(str(out_dir / name), cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
             seen = {"scale": scale, "frame": list(frame.shape), "pin": pin(), "pin_label": gazebox_app.state.pin_label}
+            seen["watch"] = watch()
             if around is not None:
                 seen["marker_pixels"] = marker_pixels(frame, around, scale)
             return seen
@@ -987,7 +1008,7 @@ def app_selection(out_dir: Path) -> dict:
             if done["finished"]:
                 return
             done["finished"] = True
-            watch.stop()
+            ticker.stop()
             if "heard" not in out:
                 first_is_over()
             out["second"] = second
@@ -1069,6 +1090,21 @@ def app_selection(out_dir: Path) -> dict:
                         pin=pin(),
                         pin_label=gazebox_app.state.pin_label,
                     )
+                    go("second_marked")
+            elif name == "second_marked" and waited >= MARKED_S:
+                # The window was there all this time, and so the marker should be.
+                second["watch"], second["pin_before_close"] = watch(), pin()
+                helpers[-1].terminate()  # the window under the marker closes
+                go("window_closed")
+            elif name == "window_closed":
+                if pin() is None or waited >= (GONE_WITHIN_S if on_a_mac else 1.0):
+                    second.update(
+                        pin_after_close=pin(),
+                        waited_s=round(waited, 2),
+                        said_why=gazebox_app._said_content_gone,
+                        watch_after_close=watch(),
+                    )
+                    guarded(lambda: grab("selection_window_closed.png", None))
                     finish()
 
         def safely() -> None:
@@ -1080,9 +1116,9 @@ def app_selection(out_dir: Path) -> dict:
                 (second if phase["name"].startswith("second") else out)["failed"] = failure
                 finish()
 
-        watch = QTimer()
-        watch.timeout.connect(safely)
-        watch.start(50)
+        ticker = QTimer()
+        ticker.timeout.connect(safely)
+        ticker.start(50)
         QTimer.singleShot(SELECTION_STOP_MS, finish)
         app.exec()
         out["steps"].append([phase["name"], round(time.monotonic() - phase["since"], 2)])

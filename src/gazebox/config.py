@@ -28,7 +28,11 @@ FACE_MODEL_ENV = "GAZEBOX_FACE_MODEL"
 MARKER_TAG = "gazebox: this"
 MARKER_RGB = (255, 0, 170)
 MARKER_COLOR_NAME = "magenta"
-SKYDIVE_PIN_S = 20.0
+# How long a marker stays for Skydive when nothing takes it away sooner: the
+# next selection, a tap of the key, or the screen changing under it. Skydive
+# often starts on a request while it is still being spoken, and a marker that
+# was only up for a moment has been seen not to be picked up at all.
+SKYDIVE_PIN_S = 60.0
 # A control's name goes on the tag only when it is this short. A tag has to be
 # read at a glance, and by a model that sees the screen scaled down.
 TAG_NAME_CHARS = 32
@@ -205,14 +209,30 @@ class Settings:
     effort: str = "low"
     show_gaze: bool = False
     # Move the system pointer to each finished selection (MAGIC pointing), so any
-    # tool that treats the pointer as "here" gets it.
+    # tool that treats the pointer as "here" gets it. Never while selections
+    # are being marked for Skydive, which takes a moving pointer for the user
+    # taking over.
     warp: bool = False
-    # Keep a marker on each finished selection for this many seconds (0 = off).
-    # A screen agent that watches the display, such as Skydive, sees the marker
-    # and knows what "this" means.
-    pin_s: float = 0.0
-    # Skydive preset: pin the marker and print Skydive hints.
-    skydive: bool = False
+    # Whether selections are marked for Skydive, OpenAI's agent that watches
+    # the screen: a marker stays on each one, so that "this" has something to
+    # mean, and the pointer is left alone.
+    #   "auto"     While the Skydive app is running.
+    #   "skydive"  Always.
+    #   "plain"    Never.
+    mode: str = "auto"
+    # Keep a marker on each finished selection for this many seconds, for any
+    # agent that watches the screen. 0 is no marker. None leaves it to the
+    # mode: SKYDIVE_PIN_S while selections are marked for Skydive, and no
+    # marker otherwise.
+    pin_s: float | None = None
+    # The marker's line and tag are this many times the size marker.py works
+    # out for the screen. Below 1 they are less in the way, and less sure to
+    # be read by a model that sees the screen scaled down.
+    marker_scale: float = 1.0
+    # Take the marker away when what it frames has been replaced (a scroll, a
+    # page change, a dialog that closed), so that it never points at the
+    # wrong thing. Off, it stays until its time is up.
+    marker_follows_content: bool = True
     # Write a small file about every selection to traces_dir(): gaze points,
     # key timing and the box, no pixels (see trace.py).
     trace: bool = False
@@ -239,7 +259,7 @@ class Settings:
 # the file, then flags on the command line (cli.py builds its flag defaults
 # from what is loaded here).
 
-MODES = ("plain", "skydive")
+MODES = ("auto", "skydive", "plain")
 HOTKEY_BACKENDS = ("pynput", "quartz", "auto")
 EFFORTS = ("low", "medium", "high")
 RECENTER_MODES = ("start", "off")
@@ -253,6 +273,11 @@ class ConfigError(ValueError):
 def default_pin_s(skydive: bool) -> float:
     """How long the marker stays when nobody said: Skydive needs one to see, plain use has none."""
     return SKYDIVE_PIN_S if skydive else 0.0
+
+
+def pin_seconds(settings: Settings, skydive: bool) -> float:
+    """How long a marker stays on a selection, given whether selections are being marked for Skydive now. 0: none."""
+    return default_pin_s(skydive) if settings.pin_s is None else settings.pin_s
 
 
 def _is_number(value) -> bool:
@@ -303,6 +328,19 @@ def _share(value):
     raise ValueError("a share between 0 and 1, such as 0.95")
 
 
+MARKER_SCALES = (0.25, 4.0)
+
+
+def marker_scale_ok(value) -> bool:
+    return _is_number(value) and MARKER_SCALES[0] <= value <= MARKER_SCALES[1]
+
+
+def _marker_scale(value):
+    if marker_scale_ok(value):
+        return float(value)
+    raise ValueError(f"a number from {MARKER_SCALES[0]:g} to {MARKER_SCALES[1]:g}, such as 1.5")
+
+
 @dataclass(frozen=True)
 class ConfigKey:
     name: str  # as it is written in config.toml
@@ -334,19 +372,37 @@ CONFIG_KEYS = (
     ConfigKey("camera", "camera_index", _camera, "Which camera to use, as a number. 0 is the first one."),
     ConfigKey(
         "mode",
-        "skydive",
+        "mode",
         _choice(MODES),
-        '"plain", or "skydive" to work with OpenAI Skydive: each selection stays\n'
-        "marked so that Skydive can see it, and gazebox prints Skydive hints when\n"
-        "it starts.",
+        "Whether selections are marked for OpenAI Skydive, which watches the\n"
+        "screen: each one keeps a marker that Skydive can see, and the pointer is\n"
+        'left where it is. "auto" does that while the Skydive app is running,\n'
+        '"skydive" always, "plain" never.',
     ),
     ConfigKey(
         "pin_seconds",
         "pin_s",
         _seconds,
-        "How long the marker stays on a selection, in seconds. 0 means no marker.\n"
-        f"Leave this out to get {SKYDIVE_PIN_S:.0f} in skydive mode and no marker in plain mode.",
+        "How long the marker stays on a selection at most, in seconds, for any\n"
+        "agent that watches the screen. 0 means no marker. Leave this out to get\n"
+        f"{SKYDIVE_PIN_S:.0f} while selections are marked for Skydive, and no marker otherwise.",
         example=SKYDIVE_PIN_S,
+    ),
+    ConfigKey(
+        "marker_scale",
+        "marker_scale",
+        _marker_scale,
+        "The size of the marker's frame line and tag: 1 is a 6 px line and a\n"
+        "20 pt tag on a laptop screen, about the smallest a screen agent has been\n"
+        "seen to read. A lower figure is less in the way and less sure to be read.",
+    ),
+    ConfigKey(
+        "marker_follows_content",
+        "marker_follows_content",
+        _flag,
+        "Take the marker away when what it frames has been replaced: after a\n"
+        "scroll, a page change, a dialog that closed. false keeps it until its\n"
+        "time is up, whatever is under it by then.",
     ),
     ConfigKey(
         "snap",
@@ -357,7 +413,14 @@ CONFIG_KEYS = (
     ),
     ConfigKey("model", "model", _text("a model name in quotes"), "The Claude model that snap asks."),
     ConfigKey("effort", "effort", _choice(EFFORTS), 'How hard that model thinks: "low", "medium" or "high".'),
-    ConfigKey("warp", "warp", _flag, "Move the mouse pointer to each selection."),
+    ConfigKey(
+        "warp",
+        "warp",
+        _flag,
+        "Move the mouse pointer to each selection, for tools that take the pointer\n"
+        "for what you mean. It is never moved while selections are marked for\n"
+        "Skydive, which takes a moving pointer for you taking over.",
+    ),
     ConfigKey(
         "recenter",
         "recenter",
@@ -495,16 +558,7 @@ def read_config(path: Path | None = None) -> dict:
 
 def settings_from(values: dict) -> Settings:
     """The built-in defaults with `values` (what read_config returned) on top."""
-    changes = {}
-    for name, value in values.items():
-        if name == "mode":
-            changes["skydive"] = value == "skydive"
-        else:
-            changes[_KEYS[name].field] = value
-    settings = replace(Settings(), **changes)
-    if "pin_seconds" not in values:
-        settings.pin_s = default_pin_s(settings.skydive)
-    return settings
+    return replace(Settings(), **{_KEYS[name].field: value for name, value in values.items()})
 
 
 def load_settings(path: Path | None = None) -> Settings:
@@ -517,10 +571,12 @@ def effective(values: dict) -> list[tuple[str, object, str]]:
     settings = settings_from(values)
     rows = []
     for key in CONFIG_KEYS:
-        value = ("skydive" if settings.skydive else "plain") if key.name == "mode" else getattr(settings, key.field)
+        value = getattr(settings, key.field)
         source = "file" if key.name in values else "default"
-        if key.name == "pin_seconds" and source == "default" and settings.skydive:
-            source = "default in skydive mode"
+        if key.name == "pin_seconds" and value is None:
+            # No figure of its own: it goes by the mode, so the row says what that comes to.
+            value = default_pin_s(settings.mode != "plain")
+            source = {"skydive": "default in skydive mode", "auto": "default while Skydive runs"}.get(settings.mode, source)
         rows.append((key.name, value, source))
     return rows
 

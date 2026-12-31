@@ -148,11 +148,12 @@ def test_the_app_scenario_runs_to_the_end(tmp_path, backend):
     actions = result["menu_actions"]
     assert actions["paused"] == [True, "Resume tracking", "Paused", ["start", "stop"]]
     assert actions["resumed"] == [False, "Pause tracking", ["start", "stop", "start"]]
-    assert actions["skydive"] == [True, 20.0, True]
+    assert actions["skydive"] == [True, 60.0, True]  # the switch in the menu: marked for Skydive, for a minute
 
 
 SELECTION_STEPS = [
     "start", "warm_up", "hold", "reading", "marked", "tapped", "second_helper", "second_hold", "second_reading",
+    "second_marked", "window_closed",
 ]  # fmt: skip
 
 
@@ -203,6 +204,9 @@ def test_the_selection_scenario_runs_to_the_end(scenarios, selection_run):
     # The marker went up on the selection and the tap took it down. A made-up screenshot shows neither.
     assert result["marked"]["pin"] == saved["rect"] and result["marked"]["pin_label"] == ""
     assert result["cleared"]["pin"] is None
+    # While the marker was up the app looked at what it framed, on its own thread, and the look came back.
+    looked = {"watching": True, "has_reference": True, "look_failed": False}
+    assert result["marked"]["watch"] == looked
     assert result["marked"]["scale"] == 2.0 and result["marked"]["marker_pixels"] == 0
     for name in ("selection_marked.png", "selection_cleared.png"):
         assert (tmp_path / name).read_bytes().startswith(b"\x89PNG\r\n")
@@ -216,6 +220,12 @@ def test_the_selection_scenario_runs_to_the_end(scenarios, selection_run):
     assert again["id"] != record["id"] and again["kind"] == "region" and again["rect"] == saved["rect"]
     assert again["enrichment"]["status"] == "skipped" and second["named"] is False and "named_s" not in second
     assert second["pin"] == again["rect"]
+    # Its marker stayed for the two seconds it was left up. Then the window was closed, which a made-up
+    # screenshot does not show: the marker is still there, and nothing was said about it going.
+    assert second["watch"] == looked and second["pin_before_close"] == second["pin"]
+    assert second["pin_after_close"] == second["pin"] and second["said_why"] is False
+    assert second["watch_after_close"] == looked and second["waited_s"] >= 1.0
+    assert (tmp_path / "selection_window_closed.png").read_bytes().startswith(b"\x89PNG\r\n")
 
 
 def as_on_a_mac(linux: dict) -> dict:
@@ -284,6 +294,8 @@ def as_on_a_mac(linux: dict) -> dict:
     late = {"elements": "The app did not answer in time, so no single element is named. If it was busy, select again."}
     report["second"]["record"].update(read, element=None, element_path=None, candidates=[])
     report["second"]["record"]["enrichment"] = {"status": "done", "left_out": late}
+    # On a real screen the window that was closed is gone from under the marker, and the marker with it.
+    report["second"].update(pin_after_close=None, waited_s=1.35, said_why=True)
     return report
 
 
@@ -297,7 +309,7 @@ def test_the_selection_smoke_tests_hold_together_on_a_report_shaped_like_a_mac_s
 
     good = as_on_a_mac(selection_run[0])
     tests = {name: fn for name, fn in vars(smoke).items() if name.startswith("test_")}
-    assert len(tests) == 8
+    assert len(tests) == 9
 
     def failing(report) -> set:
         monkeypatch.setitem(smoke._reports, "app_selection", report)
@@ -325,6 +337,15 @@ def test_the_selection_smoke_tests_hold_together_on_a_report_shaped_like_a_mac_s
     assert broken(lambda r: r["record"].update(kind="region", label=None)) == {
         "test_the_record_names_the_window_and_then_the_button"
     }
+    # The marker and the screen under it: a look that failed, a marker that went by itself, one that never went.
+    closed = "test_the_marker_stays_while_the_window_is_there_and_goes_when_it_is_closed"
+    assert broken(lambda r: r["marked"]["watch"].update(look_failed=True)) == {
+        "test_the_marker_is_on_the_button_and_a_tap_takes_it_away"
+    }
+    assert broken(lambda r: r["second"]["watch"].update(has_reference=False)) == {closed}
+    assert broken(lambda r: r["second"].update(pin_before_close=None)) == {closed}
+    assert broken(lambda r: r["second"].update(pin_after_close=r["second"]["pin"], said_why=False)) == {closed}
+    assert broken(lambda r: r["second"]["watch_after_close"].update(look_failed=True)) == {closed}
     assert "test_the_marker_is_on_the_button_and_a_tap_takes_it_away" in broken(
         lambda r: r["cleared"].update(marker_pixels=5000)
     )
@@ -338,12 +359,13 @@ def test_the_selection_smoke_tests_hold_together_on_a_report_shaped_like_a_mac_s
     assert broken(lambda r: r["second"]["record"].update(enrichment={"status": "pending"})) == {
         "test_the_first_selection_in_an_app_nobody_has_asked_before_is_saved_and_settled"
     }
+    # What went wrong with the second selection is said by the two tests that need it, and by no other.
     assert broken(lambda r: r["second"].update(failed={"in": "second_helper", "error": "the helper did not start"})) == {
-        "test_the_first_selection_in_an_app_nobody_has_asked_before_is_saved_and_settled"
+        "test_the_first_selection_in_an_app_nobody_has_asked_before_is_saved_and_settled", closed
     }
-    # A run that was stopped before the second selection began says so in that test, and only there.
+    # So is a run that was stopped before the second selection began.
     assert broken(lambda r: r.update(second={})) == {
-        "test_the_first_selection_in_an_app_nobody_has_asked_before_is_saved_and_settled"
+        "test_the_first_selection_in_an_app_nobody_has_asked_before_is_saved_and_settled", closed
     }
     assert "test_the_scenario_ran_to_its_end_on_a_mac_that_lets_it" in broken(
         lambda r: r.update(listener={"active": None, "problem": "gazebox cannot see the hold key"})

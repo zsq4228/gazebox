@@ -11,7 +11,8 @@ The app starts cold, as `gazebox run` does. The first selection is made in a
 window that has answered one accessibility message already and is asserted
 on in full. The second is made in a window nobody has asked anything, as the
 first selection in any app is, and what gazebox could name there in time is
-printed for whoever reads the run.
+printed for whoever reads the run. Its marker is then left up, and the window
+is closed under it: the marker has to stay until then and go after.
 """
 
 import json
@@ -134,6 +135,23 @@ def test_the_marker_is_on_the_button_and_a_tap_takes_it_away():
     # The screen's account: the marker's colour is there, a frame and a tag's worth of it, and gone after the tap.
     assert marked["marker_pixels"] >= 500, explain(run)
     assert cleared["pin"] is None and cleared["marker_pixels"] <= marked["marker_pixels"] // 50, explain(run)
+    # All this while the app was looking at what the marker frames, and that did not take the marker down.
+    assert marked["watch"]["watching"] is True and marked["watch"]["look_failed"] is False, explain(run)
+
+
+def test_the_marker_stays_while_the_window_is_there_and_goes_when_it_is_closed():
+    """The second selection's marker is left up for two seconds and then the window under it is closed. The app
+    looks at the screen inside the frame from a thread of its own, about twice a second. This is the only place
+    where that look is at a real screen: it has to come back, to leave the marker alone while nothing changes,
+    and to take it down when what it framed is gone."""
+    run = report("app_selection")
+    second = run["second"]
+    assert "failed" not in second and "watch_after_close" in second, explain(run)  # the scenario got that far
+    assert second["watch"] == {"watching": True, "has_reference": True, "look_failed": False}, explain(second)
+    assert second["pin_before_close"] is not None, explain(second)  # two seconds and more, and still there
+    assert second["pin_after_close"] is None, explain(second)
+    assert second["said_why"] is True and second["watch_after_close"]["look_failed"] is False, explain(second)
+    print("the marker went", second["waited_s"], "s after the window under it was closed")
 
 
 def test_the_clipboard_holds_the_button_s_crop():

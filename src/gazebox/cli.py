@@ -24,6 +24,8 @@ FLAGS = {
     "camera": "--camera",
     "mode": "--mode",
     "pin_seconds": "--pin",
+    "marker_scale": "--marker-scale",
+    "marker_follows_content": "--marker-follows-content / --no-marker-follows-content",
     "snap": "--snap / --no-snap",
     "model": "--model",
     "effort": "--effort",
@@ -47,7 +49,7 @@ def build_parser(defaults: config.Settings, in_file: dict) -> argparse.ArgumentP
     mode), so only a figure from the file may stand in for --pin.
     """
     switch = argparse.BooleanOptionalAction
-    mode = "skydive" if defaults.skydive else "plain"
+    mode = defaults.mode
     parser = argparse.ArgumentParser(prog="gazebox", description=DESCRIPTION)
     parser.add_argument("--version", action="version", version=f"gazebox {__version__}")
     sub = parser.add_subparsers(dest="cmd")
@@ -154,16 +156,23 @@ def build_parser(defaults: config.Settings, in_file: dict) -> argparse.ArgumentP
         "when your head has not moved",
     )
     run.add_argument("--show-gaze", action="store_true", help="draw a debug dot at the gaze point")
-    run.add_argument("--warp", action=switch, default=defaults.warp, help="move the mouse pointer to each selection")
+    run.add_argument(
+        "--warp",
+        action=switch,
+        default=defaults.warp,
+        help="move the mouse pointer to each selection, for tools that take the pointer for what you mean. It is "
+        "never moved while selections are marked for Skydive, which takes a moving pointer for you taking over",
+    )
     pin_in_file = in_file.get("pin_seconds")
     run.add_argument(
         "--pin",
         type=float,
         default=pin_in_file,
         metavar="SECONDS",
-        help="keep a marker on each selection this long, for agents that watch the screen "
+        help="keep a marker on each selection for at most this long, for any agent that watches the screen; 0 is "
+        "no marker "
         + (
-            f"(when left out: {config.SKYDIVE_PIN_S:.0f} in skydive mode, no marker otherwise)"
+            f"(when left out: {config.SKYDIVE_PIN_S:.0f} while selections are marked for Skydive, no marker otherwise)"
             if pin_in_file is None
             else f"(default {pin_in_file:g}, from the config file)"
         ),
@@ -172,11 +181,29 @@ def build_parser(defaults: config.Settings, in_file: dict) -> argparse.ArgumentP
         "--mode",
         default=mode,
         choices=config.MODES,
-        help=f"skydive: work with OpenAI Skydive. Each selection stays marked for {config.SKYDIVE_PIN_S:.0f} s "
-        f"so that Skydive can see it, and gazebox prints Skydive hints. plain: neither (default {mode})",
+        help="whether selections are marked for OpenAI Skydive, which watches the screen: each one keeps a marker "
+        f"for up to {config.SKYDIVE_PIN_S:.0f} s, and the pointer is left alone. auto: while the Skydive app is "
+        f"running. skydive: always. plain: never (default {mode})",
     )
     run.add_argument(
         "--skydive", dest="mode", action="store_const", const="skydive", default=mode, help="the same as --mode skydive"
+    )
+    low, high = config.MARKER_SCALES
+    run.add_argument(
+        "--marker-scale",
+        type=float,
+        default=defaults.marker_scale,
+        metavar="FACTOR",
+        help=f"the size of the marker's frame line and tag, from {low:g} to {high:g} (default "
+        f"{defaults.marker_scale:g}). 1 is a 6 px line and a 20 pt tag on a laptop screen, about the smallest a "
+        "screen agent has been seen to read; lower is less in the way and less sure to be read",
+    )
+    run.add_argument(
+        "--marker-follows-content",
+        action=switch,
+        default=defaults.marker_follows_content,
+        help="take the marker away when what it frames has been replaced (a scroll, a page change, a dialog that "
+        "closed). --no-marker-follows-content keeps it until its time is up",
     )
     run.add_argument(
         "--trace",
@@ -224,8 +251,13 @@ def build_parser(defaults: config.Settings, in_file: dict) -> argparse.ArgumentP
     ev = sub.add_parser("eval", help="refit a recording from `gazebox calibrate --record` and print its error")
     ev.add_argument("file", help="a .npz file from the recordings folder")
 
-    sky = sub.add_parser("skydive", help="print the custom instructions to paste into Skydive")
+    sky = sub.add_parser("skydive", help="print the custom instructions to paste into Skydive, and how to use them")
     sky.add_argument("--raw", action="store_true", help="print only the instruction text")
+    sky.add_argument(
+        "--open",
+        action="store_true",
+        help="also open Skydive, through a link the ChatGPT app does not document; when that does not work it says so",
+    )
 
     sub.add_parser("mcp", help="run the MCP server (stdio) for Codex, ChatGPT and Claude Code")
     doc = sub.add_parser(
@@ -245,7 +277,9 @@ def run_settings(parser: argparse.ArgumentParser, args: argparse.Namespace, defa
         parser.error("--box-coverage must be between 0 and 1, for example 0.95")
     if not 0.0 < args.box_max_frac <= 1.0:
         parser.error("--box-max-frac must be above 0 and at most 1, for example 0.6")
-    skydive = args.mode == "skydive"
+    if not config.marker_scale_ok(args.marker_scale):
+        low, high = config.MARKER_SCALES
+        parser.error(f"--marker-scale must be from {low:g} to {high:g}, for example 1.5")
     return dataclasses.replace(
         defaults,
         camera_index=args.camera,
@@ -264,8 +298,11 @@ def run_settings(parser: argparse.ArgumentParser, args: argparse.Namespace, defa
         chord_cancel=not args.no_chord_cancel,
         show_gaze=args.show_gaze,
         warp=args.warp,
-        pin_s=max(0.0, args.pin) if args.pin is not None else config.default_pin_s(skydive),
-        skydive=skydive,
+        # Left out, the marker time stays open: it goes by whether selections are marked for Skydive.
+        pin_s=max(0.0, args.pin) if args.pin is not None else None,
+        mode=args.mode,
+        marker_scale=args.marker_scale,
+        marker_follows_content=args.marker_follows_content,
         trace=args.trace,
         menu_bar=args.menu,
         context=args.context,
@@ -327,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "skydive":
         from gazebox.skydive import main as skydive_main
 
-        return skydive_main(raw=args.raw)
+        return skydive_main(raw=args.raw, open_app=args.open, key=defaults.hotkey)
     if args.cmd == "mcp":
         from gazebox.mcp_server import main as mcp_main
 

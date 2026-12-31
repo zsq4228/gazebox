@@ -236,7 +236,8 @@ def test_the_app_and_the_real_collect_on_a_made_up_mac_make_the_selection_the_bu
     assert record["kind"] == "element" and record["label"] == "Export report (button)"
     assert record["rect"] == [220, 241, 380, 32] and record["region_rect"] == [210, 113, 400, 400]
     assert clipboard_size() == (760, 64)
-    assert a.state.pin == Rect(216, 237, 388, 40) and a.state.pin_label == "Export report"
+    # The marker stands as far outside the button as its line reaches inwards: 6 px on this screen.
+    assert a.state.pin == Rect(214, 235, 392, 44) and a.state.pin_label == "Export report"
     # The app asked about the gaze point it captured and the rings around it, with the calibration's error.
     asked = [detail for what, _, detail in ax.log if what == "hit"]
     assert np.allclose(asked, context.look_points(BELOW_BUTTON, 120.0))
@@ -840,33 +841,89 @@ def test_a_selection_overtaken_while_its_text_is_read_keeps_its_control_and_says
     assert on_disk(first) == overtaken and latest_selection()["id"] != first["id"]
 
 
-def test_escape_drops_a_reading_that_is_still_on_its_way(monkeypatch, qt_app, model):
+def test_escape_leaves_a_marked_selection_and_its_reading_alone(monkeypatch, qt_app, model):
+    """Esc is for Skydive when Skydive is at work. To gazebox it is not a sign that the selection is unwanted:
+    the marker stays, and the reading that is on its way is taken in when it comes."""
     reader = Reader(in_box(), held=True)
     a = make_app(monkeypatch, qt_app, model, collect=reader, pin_s=20.0)
-    rect = select_region(a, monkeypatch)
+    x, y, w, h = select_region(a, monkeypatch)
     follow_up(a)
-    a.keys.put(("esc", a.clock.t))
-    a.step()
-    assert a.state.pin is None and a.reading is None
+    for _ in range(2):
+        a.keys.put(("esc", a.clock.t))
+        a.step()
+    assert a.state.pin.as_list() == [x, y, w, h] and a.reading is not None and a.capture is not None
     reader.let_go()
-    a.clock.t += 1.0
-    a.step()
+    read_screen(a)
     record = latest_selection()
-    assert record["kind"] == "region" and record["rect"] == rect and "app" not in record
-    assert record["enrichment"] == {"status": "skipped", "reason": app_mod.SUPERSEDED}
-    assert record["context_image"] and a.state.pin is None  # the marker does not come back
+    assert record["kind"] == "element" and record["rect"] == [x + 100, y + 120, 120, 32]
+    assert record["enrichment"] == {"status": "done"} and record["context_image"]
+    assert a.state.pin == marker_rect(Rect(*record["rect"]), a.screen_w, a.screen_h)
 
 
-def test_escape_before_the_follow_up_drops_that_too(monkeypatch, qt_app, model):
+def test_escape_before_the_follow_up_leaves_that_alone_too(monkeypatch, qt_app, model):
     reader = Reader(in_box())
     a = make_app(monkeypatch, qt_app, model, collect=reader, pin_s=20.0)
     select_region(a, monkeypatch)
     a.keys.put(("esc", a.clock.t))
     a.step()
+    assert a.state.pin is not None and a.capture is not None
     read_screen(a)
     record = latest_selection()
-    assert reader.calls == [] and context_images() == [] and "context_image" not in record
-    assert record["enrichment"] == {"status": "skipped", "reason": app_mod.SUPERSEDED}
+    assert len(reader.calls) == 1 and len(context_images()) == 1
+    assert record["kind"] == "element" and record["enrichment"] == {"status": "done"}
+
+
+def test_the_marker_on_a_control_is_watched_where_the_control_is(monkeypatch, qt_app, model, capsys):
+    """Once the marker has moved from the box onto the control, what counts is the inside of the control's frame:
+    the rest of the box may change, and the marker goes when the control does."""
+    a = make_app(monkeypatch, qt_app, model, collect=Reader(in_box()), pin_s=20.0)
+    a.shown.frame = test_app.picture(a, 1)
+    x, y, w, h = select_region(a, monkeypatch)
+    a.step()
+    box = a.state.pin
+    assert a.watched == box
+    read_screen(a)
+    control = Rect(x + 100, y + 120, 120, 32)
+    frame = marker_rect(control, a.screen_w, a.screen_h)
+    assert a.state.pin == frame and a.watched == frame and a.watch.reference is None  # looked at afresh
+    test_app.pass_time(a, 2.0)
+    assert a.watch.reference is not None
+
+    def cut(rect):
+        return (slice(2 * rect.y, 2 * (rect.y + rect.h)), slice(2 * rect.x, 2 * (rect.x + rect.w)))
+
+    scrolled = test_app.picture(a, 2)
+    around = scrolled.copy()
+    around[cut(frame)] = a.shown.frame[cut(frame)]  # everything but the control changes
+    a.shown.frame = around
+    test_app.pass_time(a, 5.0)
+    assert a.state.pin == frame
+    a.shown.frame = scrolled  # and now the control too
+    test_app.pass_time(a, 1.5)
+    assert a.state.pin is None and app_mod.CONTENT_GONE_TEXT in capsys.readouterr().out
+    assert latest_selection()["kind"] == "element"  # the selection is what it was; only the marker went
+
+
+def test_in_skydive_mode_a_control_that_takes_over_does_not_move_the_pointer(monkeypatch, qt_app, model):
+    reader = Reader(in_box(), held=True, early=True)
+    a = make_app(monkeypatch, qt_app, model, collect=reader, mode="skydive", warp=True)
+    x, y, _, _ = select_region(a, monkeypatch)
+    lookup_arrives(a)
+    assert latest_selection()["kind"] == "element" and clipboard_size() == (240, 64)
+    assert a.state.pin == marker_rect(Rect(x + 100, y + 120, 120, 32), a.screen_w, a.screen_h)
+    assert a.moved == [] and a.state.status == "Export report (button) copied · marked"
+    reader.let_go()
+    text_arrives(a)
+    assert a.moved == []
+
+
+def test_the_marker_on_a_control_follows_the_marker_scale(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, collect=Reader(in_box()), pin_s=20.0, marker_scale=2.0)
+    x, y, _, _ = select_region(a, monkeypatch)
+    read_screen(a)
+    control = Rect(x + 100, y + 120, 120, 32)
+    doubled, usual = marker_rect(control, a.screen_w, a.screen_h, 2.0), marker_rect(control, a.screen_w, a.screen_h)
+    assert a.state.pin == doubled and doubled.w > usual.w and doubled.h > usual.h  # a wider line stands further out
 
 
 def test_a_marker_tapped_away_before_the_name_arrives_stays_away(monkeypatch, qt_app, model):

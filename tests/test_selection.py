@@ -490,13 +490,16 @@ def test_a_control_frame_becomes_whole_pixels_on_the_screen():
 
 
 def test_the_marker_around_a_control_stands_just_outside_it_and_is_never_too_small():
-    from gazebox.selection import MARKER_MIN_PX, MARKER_OUTSET_PX, marker_rect
+    from gazebox import marker
+    from gazebox.selection import MARKER_MIN_REACHES, marker_rect
 
-    assert (MARKER_MIN_PX, MARKER_OUTSET_PX) == (24, 4)
-    assert marker_rect(Rect(200, 300, 120, 32), 1440, 900) == Rect(196, 296, 128, 40)
+    # The frame's line reaches 6 px to either side on this screen, so that is how far out the frame stands.
+    assert marker.reach_px(1440, 900) == 6 and MARKER_MIN_REACHES == 4
+    assert marker_rect(Rect(200, 300, 120, 32), 1440, 900) == Rect(194, 294, 132, 44)
     # A checkbox, an icon: padded to a frame that can be seen, around the same centre.
-    assert marker_rect(Rect(500, 400, 14, 14), 1440, 900) == Rect(495, 395, 24, 24)
-    assert marker_rect(Rect(500, 400, 6, 60), 1440, 900) == Rect(491, 396, 24, 68)
+    assert marker_rect(Rect(500, 400, 14, 14), 1440, 900) == Rect(494, 394, 26, 26)
+    assert marker_rect(Rect(500, 400, 6, 6), 1440, 900) == Rect(491, 391, 24, 24)
+    assert marker_rect(Rect(500, 400, 6, 60), 1440, 900) == Rect(491, 394, 24, 72)
     # At the edge of the screen it stays on the screen.
     assert marker_rect(Rect(0, 0, 10, 10), 1440, 900) == Rect(0, 0, 24, 24)
-    assert marker_rect(Rect(1380, 880, 60, 20), 1440, 900) == Rect(1372, 872, 68, 28)
+    assert marker_rect(Rect(1380, 880, 60, 20), 1440, 900) == Rect(1368, 868, 72, 32)

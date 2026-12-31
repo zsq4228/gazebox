@@ -6,6 +6,7 @@ import queue
 import re
 import sys
 import types
+from concurrent.futures import Future
 
 import numpy as np
 import pytest
@@ -48,6 +49,21 @@ class Clock:
 
     def __call__(self):
         return self.t
+
+
+class Inline:
+    """Stands in for the worker that looks at the screen under a marker: each look is done at once, in the test's thread."""
+
+    def submit(self, fn, *args, **kwargs):
+        future = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except Exception as e:
+            future.set_exception(e)
+        return future
+
+    def shutdown(self, *args, **kwargs):
+        pass
 
 
 class FakeKeys:
@@ -109,13 +125,16 @@ class OtherScreen:
 
 
 def make_app(
-    monkeypatch, qt_app, model, snap=False, candidates=None, warp=False, pin_s=0.0, screen=None, collect=None, **settings
+    monkeypatch, qt_app, model, snap=False, candidates=None, warp=False, pin_s=None, screen=None, collect=None, **settings
 ):
     """The app with stand-ins for the camera, the keys, the screenshot and Claude.
 
     `collect` stands in for context.collect, and with it the app believes it
     is on a Mac where the screen can be read. Without it there is nothing to
     read, as on any machine that is not a Mac.
+
+    Skydive is not running until a test sets `a.mac.skydive_running`, and the
+    screen shows `a.shown.frame`, which a test may replace.
     """
     monkeypatch.setattr(app_mod, "HotkeyListener", FakeKeys)
     settings.setdefault("menu_bar", False)  # the tests of the menu ask for it
@@ -130,6 +149,8 @@ def make_app(
     monkeypatch.setattr(app_mod, "text_blocked", lambda: "")
     moved = []
     monkeypatch.setattr(app_mod, "warp_cursor", lambda x, y: moved.append((x, y)))
+    mac = types.SimpleNamespace(skydive_running=False)
+    monkeypatch.setattr(app_mod.macos, "skydive_running", lambda: mac.skydive_running)
     import gazebox.tracker
 
     monkeypatch.setattr(gazebox.tracker, "GazeTracker", FakeTracker)
@@ -139,7 +160,8 @@ def make_app(
     screen_h = qt_app.primaryScreen().geometry().height()
     frame = np.zeros((screen_h * 2, screen_w * 2, 3), dtype=np.uint8)
     frame[:, :, 1] = 120
-    monkeypatch.setattr(app_mod, "grab_primary", lambda: frame)
+    shown = types.SimpleNamespace(frame=frame)
+    monkeypatch.setattr(app_mod, "grab_primary", lambda: shown.frame)
     if candidates is not None:
         import gazebox.snap
 
@@ -148,7 +170,8 @@ def make_app(
         config.Settings(snap=snap, min_hold_s=0.1, warp=warp, pin_s=pin_s, **settings), model, qt_app
     )
     a.clock = Clock()
-    a.moved = moved
+    a.sampler = Inline()
+    a.moved, a.mac, a.shown = moved, mac, shown
     return a
 
 
@@ -645,7 +668,7 @@ def test_no_marker_without_pin(monkeypatch, qt_app, model):
     assert a.state.pin is None and a.state.flash is not None and a.state.status == "Region copied"
 
 
-def test_tap_escape_and_a_new_selection_all_clear_the_marker(monkeypatch, qt_app, model):
+def test_a_tap_and_a_new_selection_clear_the_marker(monkeypatch, qt_app, model):
     a = make_app(monkeypatch, qt_app, model, pin_s=20.0)
     select_region(a, monkeypatch)
     a.clock.t += 1.0
@@ -654,16 +677,51 @@ def test_tap_escape_and_a_new_selection_all_clear_the_marker(monkeypatch, qt_app
 
     select_region(a, monkeypatch)
     assert a.state.pin is not None
-    a.keys.put(("esc", a.clock.t))
-    a.step()
-    assert a.state.pin is None
-
-    select_region(a, monkeypatch)
-    assert a.state.pin is not None
     a.keys.put(("down", a.clock.t))
     a.clock.t += 0.2
     a.step()  # a new hold starts: the old marker must not end up in the next screenshot
     assert a.state.pin is None and a.machine.selecting
+
+
+@pytest.mark.parametrize("mode", ["plain", "skydive"])
+def test_escape_does_not_clear_a_marker(monkeypatch, qt_app, model, mode):
+    """Two Esc presses stop Skydive, and gazebox sees every Esc the user gives it. A marker goes to a tap."""
+    a = make_app(monkeypatch, qt_app, model, pin_s=20.0, mode=mode)
+    rect = select_region(a, monkeypatch)
+    for _ in range(2):  # as someone stopping Skydive presses it
+        a.clock.t += 0.3
+        a.keys.put(("esc", a.clock.t))
+        a.step()
+        assert a.state.pin.as_list() == rect and a.pin_until > a.clock.t
+
+    # Not in the moment after the key has gone down either, before that has become a hold.
+    a.keys.put(("down", a.clock.t))
+    a.clock.t += 0.05
+    a.step()
+    a.keys.put(("esc", a.clock.t))
+    a.step()
+    assert a.state.pin.as_list() == rect and not a.machine.holding
+    a.keys.put(("up", a.clock.t + 0.02))  # the rest of that press is nothing: no tap, no selection
+    a.clock.t += 0.5
+    a.step()
+    assert a.state.pin.as_list() == rect and latest_selection()["rect"] == rect
+
+    tap(a)
+    assert a.state.pin is None
+
+
+def test_escape_still_cancels_a_hold(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, pin_s=20.0)
+    first = select_region(a, monkeypatch)
+    look_and_hold(a, a.screen_w * 0.7, a.screen_h * 0.3)
+    assert a.state.box is not None and a.state.pin is None  # the hold took the marker down as it began
+    a.keys.put(("esc", a.clock.t))
+    a.step()
+    assert a.state.box is None and not a.machine.holding
+    a.keys.put(("up", a.clock.t + 0.1))
+    a.clock.t += 0.2
+    a.step()
+    assert latest_selection()["rect"] == first  # nothing new was captured
 
 
 def test_the_marker_follows_each_candidate_taken(monkeypatch, qt_app, model):
@@ -713,9 +771,262 @@ def test_escape_during_review_moves_the_marker_back_to_the_region(monkeypatch, q
     a.step()
     assert latest_selection()["kind"] == "region"
     assert a.state.pin.as_list() == region and a.state.status == "Region copied · marked"
-    a.keys.put(("esc", a.clock.t))  # a second Esc clears the marker, as it always did
+    a.keys.put(("esc", a.clock.t))  # a second Esc has nothing left to cancel, and the marker is not its to clear
     a.step()
-    assert a.state.pin is None and latest_selection()["kind"] == "region"
+    assert a.state.pin.as_list() == region and latest_selection()["kind"] == "region"
+
+
+# ---- a marker goes when what it frames has been replaced ----------------------------------
+
+
+def picture(a, seed):
+    """A screenshot with something else on it everywhere for each `seed`: blocks of colour, 2 px to the point."""
+    rng = np.random.default_rng(seed)
+    cells = rng.integers(0, 256, (a.screen_h // 20 + 1, a.screen_w // 20 + 1, 3), dtype=np.uint8)
+    full = np.kron(cells, np.ones((40, 40, 1), dtype=np.uint8))
+    return np.ascontiguousarray(full[: a.screen_h * 2, : a.screen_w * 2])
+
+
+def pass_time(a, seconds, each=0.05, change=None):
+    """Run the loop for `seconds`. `change(i)`, when given, is called before each turn of it."""
+    for i in range(round(seconds / each)):
+        if change is not None:
+            change(i)
+        a.clock.t += each
+        a.step()
+
+
+def mark(a, monkeypatch, seed=1):
+    """Put `picture(a, seed)` on the screen and select a region of it. Returns the marker's rect."""
+    a.shown.frame = picture(a, seed)
+    rect = select_region(a, monkeypatch)
+    a.step()  # the turn of the loop in which the marker is first seen to be up
+    assert a.state.pin.as_list() == rect
+    return rect
+
+
+def test_the_marker_stays_while_what_it_frames_stays(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, mode="skydive")
+    rect = mark(a, monkeypatch)
+    looks = []
+    monkeypatch.setattr(app_mod, "grab_primary", lambda: looks.append(a.clock.t) or a.shown.frame)
+    pass_time(a, 30.0, each=0.1)
+    assert a.state.pin.as_list() == rect and capsys.readouterr().out.count("The marker went") == 0
+    # It was looked at about twice a second, and a look is a thumbnail of the inside of the frame.
+    assert 50 <= len(looks) <= 62
+    from gazebox import marker
+
+    inside = rect[2] - 2 * marker.inset_px(a.screen_w, a.screen_h)  # what the marker's own line leaves free
+    cells = round(inside / marker.CELL_PX)
+    assert a.watch.reference.shape == (cells, cells, 3) and cells < 100 and a.watched == a.state.pin
+
+
+def test_the_marker_goes_once_what_it_framed_has_been_replaced_and_the_new_picture_has_settled(
+    monkeypatch, qt_app, model, capsys
+):
+    a = make_app(monkeypatch, qt_app, model, mode="skydive")
+    mark(a, monkeypatch)
+    pass_time(a, 3.0)
+    capsys.readouterr()
+    a.shown.frame = picture(a, 2)  # the page changed, or scrolled
+    pass_time(a, 0.55)
+    assert a.state.pin is not None  # not at once: it may be on its way somewhere else
+    pass_time(a, 0.75)
+    assert a.state.pin is None and a.pin_until == 0.0 and a.state.status == ""
+    assert capsys.readouterr().out == app_mod.CONTENT_GONE_TEXT + "\n"
+    assert "--no-marker-follows-content" in app_mod.CONTENT_GONE_TEXT
+
+    # The next selection is marked on what is there now, and why a marker went is only said the first time.
+    rect = select_region(a, monkeypatch)
+    pass_time(a, 3.0)
+    assert a.state.pin.as_list() == rect
+    a.shown.frame = picture(a, 3)
+    pass_time(a, 1.5)
+    assert a.state.pin is None and capsys.readouterr().out == ""
+
+
+def test_the_marker_never_goes_in_its_first_second_and_a_half(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, mode="skydive")
+    mark(a, monkeypatch)
+    went_up = a.clock.t
+    pass_time(a, 0.3)  # long enough for the first look, which is what the later ones are compared with
+    a.shown.frame = picture(a, 2)
+    while a.clock.t < went_up + 1.45:
+        pass_time(a, 0.05)
+        assert a.state.pin is not None, a.clock.t - went_up
+    pass_time(a, 0.5)
+    assert a.state.pin is None
+
+
+def test_a_video_under_the_marker_does_not_clear_it_and_the_end_of_the_video_does(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, mode="skydive")
+    rect = mark(a, monkeypatch)
+    frames = [picture(a, seed) for seed in range(10, 22)]
+
+    def play(i):
+        a.shown.frame = frames[i % len(frames)]
+
+    pass_time(a, 20.0, each=0.1, change=play)
+    assert a.state.pin.as_list() == rect
+    pass_time(a, 1.5)  # it stops on a frame that is not what was marked
+    assert a.state.pin is None
+
+
+def test_a_small_change_inside_the_frame_does_not_clear_the_marker(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, mode="skydive")
+    x, y, w, h = mark(a, monkeypatch)
+    pass_time(a, 2.0)
+    hovered = a.shown.frame.copy()
+    hovered[2 * (y + 60) : 2 * (y + 92), 2 * (x + 40) : 2 * (x + 160)] = (64, 156, 255)  # a button lights up
+    a.shown.frame = hovered
+    pass_time(a, 10.0, each=0.1)
+    assert a.state.pin.as_list() == [x, y, w, h]
+    # Nor does anything that happens outside the frame, right up to its line.
+    around = picture(a, 5)
+    around[2 * y : 2 * (y + h), 2 * x : 2 * (x + w)] = hovered[2 * y : 2 * (y + h), 2 * x : 2 * (x + w)]
+    a.shown.frame = around
+    pass_time(a, 10.0, each=0.1)
+    assert a.state.pin.as_list() == [x, y, w, h]
+
+
+def test_with_marker_follows_content_off_the_marker_stays_its_time_and_the_screen_is_not_looked_at(
+    monkeypatch, qt_app, model, capsys
+):
+    assert config.Settings().marker_follows_content is True
+    a = make_app(monkeypatch, qt_app, model, mode="skydive", marker_follows_content=False)
+    rect = mark(a, monkeypatch)
+    looks = []
+    monkeypatch.setattr(app_mod, "grab_primary", lambda: looks.append(1) or picture(a, 2))
+    pass_time(a, 50.0, each=0.25)
+    assert a.state.pin.as_list() == rect and looks == [] and a.watch is None
+    pass_time(a, 11.0, each=0.25)
+    assert a.state.pin is None and "The marker went" not in capsys.readouterr().out  # its minute was up
+
+
+def test_a_screen_that_cannot_be_looked_at_leaves_the_marker_its_time_and_is_said_once(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, pin_s=8.0)
+    rect = mark(a, monkeypatch)
+    tries = []
+
+    def refused():
+        tries.append(1)
+        raise RuntimeError("the screen could not be grabbed")
+
+    capsys.readouterr()
+    monkeypatch.setattr(app_mod, "grab_primary", refused)
+    pass_time(a, 5.0)
+    assert a.state.pin.as_list() == rect and len(tries) == 1  # it is not tried over and over for this marker
+    said = capsys.readouterr().out
+    assert said == (
+        "Could not look at the screen under the marker (the screen could not be grabbed), "
+        "so the marker stays until its time is up.\n"
+    )
+    pass_time(a, 4.0)
+    assert a.state.pin is None and capsys.readouterr().out == ""
+
+
+def test_the_first_look_waits_for_the_marker_to_be_painted_and_none_is_taken_with_the_key_down(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, pin_s=20.0)
+    a.shown.frame = picture(a, 1)
+    select_region(a, monkeypatch)
+    looks = []
+    monkeypatch.setattr(app_mod, "grab_primary", lambda: looks.append(a.clock.t) or a.shown.frame)
+    went_up = a.clock.t
+    pass_time(a, 0.2, each=0.02)
+    assert looks == [] and a.watch.reference is None
+    pass_time(a, 0.1, each=0.02)
+    assert len(looks) == 1 and looks[0] - went_up >= app_mod.FIRST_LOOK_S and a.watch.reference is not None
+
+    pass_time(a, 2.0)
+    seen = len(looks)
+    a.keys.put(("down", a.clock.t))  # a press that may be a tap on the marker, or the next hold
+    a.machine.min_hold = 5.0  # for as long as this test holds it
+    pass_time(a, 2.0)
+    assert len(looks) == seen and a.state.pin is not None
+
+
+def test_a_look_that_was_on_its_way_for_another_marker_is_not_taken_for_this_one(monkeypatch, qt_app, model):
+    class Slow:
+        """A worker whose looks come back when the test says so."""
+
+        def __init__(self):
+            self.asked = []
+
+        def submit(self, fn, *args, **kwargs):
+            self.asked.append((Future(), lambda: fn(*args, **kwargs)))
+            return self.asked[-1][0]
+
+        def shutdown(self, *args, **kwargs):
+            pass
+
+    a = make_app(monkeypatch, qt_app, model, pin_s=20.0)
+    a.sampler = Slow()
+    a.shown.frame = picture(a, 1)
+    first = select_region(a, monkeypatch)
+    pass_time(a, 0.5)
+    (future, look), = a.sampler.asked  # one look, still on its way; nothing more is asked meanwhile
+    assert a.looking is future
+
+    a.shown.frame = picture(a, 2)
+    assert select_region(a, monkeypatch) == first  # the same place again, with something else on the screen
+    a.step()
+    assert a.looking is None and a.watch.reference is None  # a new marker, to be looked at afresh
+    future.set_result(look())
+    pass_time(a, 0.5)
+    late = a.sampler.asked[1:]
+    assert len(late) == 1 and a.watch.reference is None  # the old look is no part of it
+    late[0][0].set_result(late[0][1]())
+    pass_time(a, 5.0)
+    assert a.state.pin.as_list() == first  # and so the marker stays on what it was put on
+
+
+def test_a_candidate_s_marker_is_watched_too_and_leaves_the_other_candidates_up(monkeypatch, qt_app, model):
+    cands = [Candidate("OK button", 20, 40, 120, 60), Candidate("Cancel button", 220, 40, 120, 60)]
+    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=cands, pin_s=20.0, review_timeout_s=30.0)
+    a.shown.frame = picture(a, 1)
+    select_and_snap(a, monkeypatch)
+    marked = a.state.pin
+    assert marked is not None and len(a.state.candidates) == 2
+    pass_time(a, 2.0)
+    assert a.watched == marked
+    a.shown.frame = picture(a, 2)
+    pass_time(a, 1.5)
+    assert a.state.pin is None and len(a.state.candidates) == 2  # only the marker goes
+
+
+def test_quitting_ends_the_worker_that_looks_under_the_marker(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, pin_s=20.0)
+    ended = []
+    a.sampler.shutdown = lambda *args, **kwargs: ended.append(kwargs)
+    a.shutdown()
+    assert ended == [{"wait": False, "cancel_futures": True}]
+
+
+def test_looking_under_the_marker_runs_on_a_thread_of_its_own(monkeypatch, qt_app, model):
+    """With the real worker: the grab is made off the thread the app runs on, and its answer is taken in."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    a = make_app(monkeypatch, qt_app, model, pin_s=20.0)
+    a.sampler = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gazebox-marker")
+    a.shown.frame = picture(a, 1)
+    rect = select_region(a, monkeypatch)
+    threads = []
+    monkeypatch.setattr(app_mod, "grab_primary", lambda: threads.append(threading.current_thread().name) or a.shown.frame)
+
+    def run(seconds):
+        for _ in range(round(seconds / 0.1)):
+            pass_time(a, 0.1)
+            if a.looking is not None:
+                a.looking.result(timeout=5)  # the worker's answer is there before the loop turns again
+
+    run(1.0)
+    assert a.watch.reference is not None and a.state.pin.as_list() == rect
+    assert threads and all(name.startswith("gazebox-marker") for name in threads)
+    a.shown.frame = picture(a, 2)
+    run(4.0)
+    assert a.state.pin is None
+    a.shutdown()
 
 
 def test_escape_cancels_while_claude_is_looking(monkeypatch, qt_app, model):
@@ -775,14 +1086,184 @@ def test_marker_is_an_unfilled_frame_with_a_tag(qt_app):
     assert any(img.pixelColor(315, y).alpha() == 255 for y in range(126, 160))
 
 
-def render(o):
+def render(o, background=(0, 0, 0, 0), pixels_per_point=1):
+    """What the overlay paints, over `background`. With 2 pixels to the point it is painted as on a Retina screen."""
     from PySide6.QtCore import QPoint
     from PySide6.QtGui import QColor, QImage, QRegion
 
-    img = QImage(o.size(), QImage.Format.Format_ARGB32_Premultiplied)
-    img.fill(QColor(0, 0, 0, 0))
+    img = QImage(o.size() * pixels_per_point, QImage.Format.Format_ARGB32_Premultiplied)
+    img.setDevicePixelRatio(pixels_per_point)
+    img.fill(QColor(*background))
     o.render(img, QPoint(), QRegion(), QtWidgets.QWidget.RenderFlag.DrawChildren)
+    img.setDevicePixelRatio(1)
     return img
+
+
+def in_marker_colour(colour) -> bool:
+    """The marker's own colour, and not that colour thinned out into what is next to it."""
+    r, g, b = config.MARKER_RGB
+    return abs(colour.red() - r) + abs(colour.green() - g) + abs(colour.blue() - b) <= 30
+
+
+def longest_run(img, x, y0, y1) -> int:
+    """How many pixels in a row are in the marker's colour, going down column `x` from `y0` to `y1`."""
+    best = run = 0
+    for y in range(y0, y1):
+        run = run + 1 if in_marker_colour(img.pixelColor(x, y)) else 0
+        best = max(best, run)
+    return best
+
+
+VIDEO_SCALE = 0.44  # what is left of a Retina screen, each way, in the picture a model is given of it
+
+
+def as_a_model_sees_it(o, pin, background, pixels_per_point):
+    """The marker on `pin`, scaled down as a screen video is: (how wide its line is, how tall its tag is), in px."""
+    from PySide6.QtCore import Qt
+
+    from gazebox.overlay import OverlayState
+
+    o.state = OverlayState(pin=pin)
+    full = render(o, background, pixels_per_point)
+    small = full.scaled(
+        round(full.width() * VIDEO_SCALE),
+        round(full.height() * VIDEO_SCALE),
+        Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    k = pixels_per_point * VIDEO_SCALE
+    tag = o._tag_rect(o._q(pin))
+    assert tag.right() < pin.x + pin.w - 60, "the line is measured to the right of the tag"
+    line = longest_run(small, round((pin.x + pin.w - 30) * k), round((pin.y - 20) * k), round((pin.y + 20) * k))
+    # Down the tag's left padding, where no letter is in the way.
+    tall = longest_run(small, round((tag.left() + 1.2 * o._stroke()) * k), round((tag.top() - 10) * k), round((tag.bottom() + 10) * k))
+    return line, tall
+
+
+def at_five_heights(overlay, background, pixels_per_point):
+    """(line, tag) in px for a frame at each of five heights, so that the line falls on the pixels every way."""
+    x, y = overlay.width() // 2 - 250, overlay.height() // 2 - 100
+    return [as_a_model_sees_it(overlay, Rect(x, y + down, 500, 200), background, pixels_per_point) for down in range(5)]
+
+
+BACKGROUNDS = pytest.mark.parametrize(
+    "background", [(255, 255, 255, 255), (30, 31, 36, 255), (128, 128, 128, 255)], ids=["light", "dark", "grey"]
+)
+
+
+@BACKGROUNDS
+@pytest.mark.parametrize("screen", [(1512, 982), (2560, 1440)], ids=lambda s: f"{s[0]}x{s[1]}")
+def test_the_marker_is_still_there_in_a_screen_video_scaled_down(qt_app, background, screen):
+    """A model that watches the screen gets it scaled down. A 14 pt label has been seen not to be read by
+    Skydive, and a 20 pt label on a 6 pt line to be read, so those are the sizes."""
+    from gazebox import marker
+    from gazebox.overlay import Overlay
+
+    o = Overlay(qt_app.primaryScreen())
+    o.resize(*screen)
+    assert o._stroke() == marker.stroke_px(*screen) >= 6.0 and o._tag_font().pointSizeF() == marker.tag_pt(*screen) >= 20.0
+    assert o._tag_font().bold()
+    # A Retina screen: after the downscale the line is still 3 px of its own colour and the tag 10 px tall.
+    assert all(line >= 3 and tall >= 10 for line, tall in at_five_heights(o, background, 2))
+    # A screen with one pixel to the point, or a video made from points: thinner. Wherever the line falls it
+    # keeps a row of its own colour, and mostly two.
+    at_one = at_five_heights(o, background, 1)
+    assert all(line >= 1 and tall >= 10 for line, tall in at_one) and max(line for line, _ in at_one) >= 2
+
+
+@BACKGROUNDS
+def test_at_two_thirds_of_its_size_the_line_is_one_row_at_most(qt_app, background):
+    """What marker_scale costs when it is turned down. A 4 px line on a laptop screen is never more than one
+    row of the marker's colour in the scaled-down picture, where the 6 px line is two in most places."""
+    from gazebox.overlay import Overlay
+
+    small, full = Overlay(qt_app.primaryScreen(), marker_scale=0.65), Overlay(qt_app.primaryScreen())
+    small.resize(1512, 982)
+    full.resize(1512, 982)
+    assert small._stroke() == pytest.approx(3.9) and small._tag_font().pointSizeF() == pytest.approx(13.0)
+    thin = [line for line, _ in at_five_heights(small, background, 1)]
+    thick = [line for line, _ in at_five_heights(full, background, 1)]
+    assert max(thin) <= 1 and sum(thin) < sum(thick) and max(thick) == 2
+
+
+def test_marker_scale_scales_the_line_and_the_tag_together(qt_app):
+    from gazebox.overlay import Overlay
+
+    sizes = {}
+    for scale in (0.5, 1.0, 2.0):
+        o = Overlay(qt_app.primaryScreen(), marker_scale=scale)
+        o.resize(800, 600)
+        sizes[scale] = (o._stroke(), o._tag_font().pointSizeF(), o._tag_rect(o._q(Rect(200, 300, 300, 200))).height())
+    assert sizes[1.0][:2] == (6.0, 20.0) and sizes[0.5][:2] == (3.0, 10.0) and sizes[2.0][:2] == (12.0, 40.0)
+    assert sizes[0.5][2] < sizes[1.0][2] < sizes[2.0][2]
+    assert Overlay(qt_app.primaryScreen()).marker_scale == 1.0 == config.Settings().marker_scale
+
+
+def test_the_app_draws_the_marker_at_the_size_the_settings_ask_for(monkeypatch, qt_app, model):
+    assert make_app(monkeypatch, qt_app, model).overlay.marker_scale == 1.0
+    assert make_app(monkeypatch, qt_app, model, marker_scale=1.5).overlay.marker_scale == 1.5
+
+
+def test_the_marker_keeps_its_inside_clear_its_tag_outside_and_its_light_edge(qt_app):
+    from gazebox import marker
+    from gazebox.overlay import Overlay, OverlayState
+
+    o = Overlay(qt_app.primaryScreen())
+    o.resize(800, 600)
+    pin = Rect(200, 200, 300, 200)
+    o.state = OverlayState(pin=pin)
+    img = render(o)
+    reach, inset = marker.reach_px(800, 600), marker.inset_px(800, 600)
+    assert (reach, inset) == (6, 9)
+    # Nothing is painted further than `reach` from the frame's rectangle, the tag apart ...
+    tag = o._tag_rect(o._q(pin)).toAlignedRect()
+    assert tag.bottom() < pin.y - reach and tag.left() >= pin.x - reach  # above the frame, clear of its line
+    for x in range(0, 800, 3):
+        for y in range(0, 600, 3):
+            inside_tag = tag.left() - 2 <= x <= tag.right() + 2 and tag.top() - 2 <= y <= tag.bottom() + 2
+            outside = x < pin.x - reach - 1 or x > pin.x + pin.w + reach + 1 or y < pin.y - reach - 1 or y > pin.y + pin.h + reach + 1
+            if outside and not inside_tag:
+                assert img.pixelColor(x, y).alpha() == 0, (x, y)
+    # ... and nothing at all from `inset` inwards, the rounded corners included: that is where the app looks
+    # to see whether what was selected is still there.
+    for x in range(pin.x + inset, pin.x + pin.w - inset + 1):
+        for y in range(pin.y + inset, pin.y + pin.h - inset + 1):
+            if x in (pin.x + inset, pin.x + pin.w - inset) or y in (pin.y + inset, pin.y + pin.h - inset) or (x + y) % 7 == 0:
+                assert img.pixelColor(x, y).alpha() == 0, (x, y)
+    # The white under the colour shows on both sides of the line, for a frame on a dark or a magenta screen.
+    for y in (pin.y - reach + 1, pin.y + reach - 1):
+        edge = img.pixelColor(350, y)
+        assert (edge.red(), edge.green(), edge.blue()) == (255, 255, 255) and edge.alpha() > 200
+
+
+@pytest.mark.parametrize(
+    "pin",
+    [Rect(200, 200, 300, 200), Rect(300, 0, 200, 120), Rect(240, 380, 300, 220), Rect(100, 0, 300, 600), Rect(0, 560, 60, 40)],
+    ids=["in the middle", "at the top", "at the bottom", "as tall as the screen", "small, in the corner"],
+)
+def test_the_status_text_never_lies_on_the_marker(qt_app, pin):
+    """The text that says what was copied is up for a moment. On the frame it would be in the picture the app
+    keeps of what was selected, and on the tag it would hide what a screen agent looks for."""
+    from PySide6.QtCore import QRectF
+
+    from gazebox import marker
+    from gazebox.overlay import Overlay, OverlayState
+
+    o = Overlay(qt_app.primaryScreen())
+    o.resize(800, 600)
+    o.state = OverlayState(pin=pin)
+    alone = render(o)
+    o.state = OverlayState(pin=pin, status="Region copied · marked")
+    with_text = render(o)
+    changed = [(x, y) for x in range(800) for y in range(0, 600, 2) if alone.pixel(x, y) != with_text.pixel(x, y)]
+    assert changed, "the status text was not drawn"
+    reach = marker.reach_px(800, 600)
+    tag = o._tag_rect(o._q(pin))
+    frame = QRectF(pin.x - reach, pin.y - reach, pin.w + 2 * reach, pin.h + 2 * reach)
+    if pin.h < 600:
+        assert not any(frame.contains(x, y) or tag.contains(x, y) for x, y in changed)
+    else:  # no room above or below: the text may lie in the frame, and still never on the tag
+        assert not any(tag.contains(x, y) for x, y in changed)
 
 
 def test_a_candidate_label_never_covers_the_marker_tag(qt_app):
@@ -790,7 +1271,7 @@ def test_a_candidate_label_never_covers_the_marker_tag(qt_app):
 
     o = Overlay(qt_app.primaryScreen())
     o.resize(800, 600)
-    region = Rect(200, 150, 400, 300)
+    region = Rect(100, 150, 600, 300)  # wide enough for its own outline to pass clear of either tag
     candidates = [(Rect(40, 60, 120, 50), "Run button"), (Rect(220, 60, 120, 50), "Stop button")]
     for active, long_label in ((0, False), (1, False), (1, True)):
         if long_label:
@@ -2256,7 +2737,8 @@ def test_choosing_from_the_menu_reaches_the_app_and_the_menu_follows(monkeypatch
     assert actions["status"].text() == "gazebox: Ready, calibration error 80 px"
 
     actions["skydive"].trigger()
-    assert a.skydive and a.settings.pin_s == config.SKYDIVE_PIN_S and actions["skydive"].isChecked()
+    assert a.skydive and a.pin_s == config.SKYDIVE_PIN_S and actions["skydive"].isChecked()
+    assert a.settings.mode == "skydive"
     actions["recentre"].trigger()
     assert a.state.dot == dot_of(a)
     quits = []
@@ -2540,33 +3022,266 @@ def test_the_skydive_switch_turns_the_marker_on_and_off_for_this_run(monkeypatch
     start_app(a, monkeypatch)
     capsys.readouterr()
     a.set_skydive(True)
-    assert a.skydive and a.settings.pin_s == config.SKYDIVE_PIN_S
+    assert a.skydive and a.pin_s == config.SKYDIVE_PIN_S == 60.0
+    assert a.settings.mode == "skydive" and a.settings.pin_s is None  # what `mode` in the config file sets
     out = capsys.readouterr().out
-    assert out.startswith("Skydive mode on: each selection stays marked for 20 s.")
+    assert out.startswith("Skydive mode on: each selection stays marked for up to 60 s.")
     assert "`gazebox skydive`" in out
     assert 'It stays on until gazebox quits. To start in it every time, set mode = "skydive" in the config file.' in out
     select_region(a, monkeypatch)
     assert a.state.pin is not None
 
     a.set_skydive(False)
-    assert not a.skydive and a.settings.pin_s == 0.0
+    assert not a.skydive and a.pin_s == 0.0 and a.settings.mode == "plain"
     assert a.state.pin is None  # the marker of the last selection goes with the mode
-    assert capsys.readouterr().out == "Skydive mode off: selections are not marked. It stays off until gazebox quits.\n"
+    assert capsys.readouterr().out == (
+        "Skydive mode off: selections are not marked. "
+        "It stays off until gazebox quits, whether or not Skydive is running.\n"
+    )
 
 
 def test_a_marker_time_the_user_set_stays_whatever_the_switch_says(monkeypatch, qt_app, model, capsys):
     a = make_app(monkeypatch, qt_app, model, pin_s=5.0, recenter="off")
     a.set_skydive(True)
-    assert a.skydive and a.settings.pin_s == 5.0
-    assert "each selection stays marked for 5 s" in capsys.readouterr().out
+    assert a.skydive and a.pin_s == 5.0
+    assert "each selection stays marked for up to 5 s" in capsys.readouterr().out
     a.set_skydive(False)
-    assert a.settings.pin_s == 5.0
-    assert capsys.readouterr().out.startswith("Skydive mode off: each selection stays marked for 5 s.")
+    assert a.pin_s == 5.0
+    assert capsys.readouterr().out.startswith("Skydive mode off: each selection stays marked for up to 5 s.")
 
-    a = make_app(monkeypatch, qt_app, model, skydive=True, pin_s=0.0, recenter="off")  # --skydive --pin 0
+    a = make_app(monkeypatch, qt_app, model, mode="skydive", pin_s=0.0, recenter="off")  # --skydive --pin 0
     a.set_skydive(False)
     a.set_skydive(True)
-    assert a.settings.pin_s == 0.0 and "Skydive mode on: selections are not marked." in capsys.readouterr().out
+    assert a.pin_s == 0.0 and "Skydive mode on: selections are not marked." in capsys.readouterr().out
+    # --pin 0 says no marker, and that holds in every mode: the switch does not bring one back.
+    a = make_app(monkeypatch, qt_app, model, pin_s=0.0, recenter="off")
+    a.set_skydive(True)
+    assert a.skydive and a.pin_s == 0.0
+    select_region(a, monkeypatch)
+    assert a.state.pin is None and a.state.flash is not None
+
+
+# ---- marking selections for Skydive: the mode, and Skydive coming and going --------------------
+
+
+def wait_for_check(a):
+    """Let the time pass after which gazebox looks again whether Skydive is running."""
+    a.clock.t += app_mod.SKYDIVE_CHECK_S + 0.01
+    a.step()
+
+
+def test_skydive_mode_keeps_the_marker_for_a_minute_and_a_tap_or_a_selection_takes_it_sooner(monkeypatch, qt_app, model):
+    assert config.SKYDIVE_PIN_S == 60.0
+    a = make_app(monkeypatch, qt_app, model, mode="skydive")
+    rect = select_region(a, monkeypatch)
+    assert a.state.pin.as_list() == rect and a.state.status == "Region copied · marked"
+    a.clock.t += 59.0
+    a.step()
+    assert a.state.pin.as_list() == rect  # long after a spoken request has been heard and begun
+    a.clock.t += 1.1
+    a.step()
+    assert a.state.pin is None
+
+    select_region(a, monkeypatch)
+    a.clock.t += 5.0
+    tap(a)
+    assert a.state.pin is None
+    first = select_region(a, monkeypatch, 0.3, 0.3)
+    a.clock.t += 5.0
+    second = select_region(a, monkeypatch, 0.7, 0.7)
+    assert a.state.pin.as_list() == second != first
+
+
+def test_in_auto_mode_selections_are_marked_while_skydive_is_running(monkeypatch, qt_app, model, capsys):
+    assert config.Settings().mode == "auto" and config.Settings().pin_s is None
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    said = capsys.readouterr().out
+    assert "When Skydive is running, each selection stays marked for it (--mode plain: never).\n" in said
+    assert "stays marked for up to" not in said and "custom instructions" not in said
+    select_region(a, monkeypatch)
+    assert not a.skydive and a.state.pin is None and a.state.flash is not None  # as without Skydive
+
+    a.mac.skydive_running = True
+    wait_for_check(a)
+    assert a.skydive and a.pin_s == 60.0 and a.settings.mode == "auto"
+    said = capsys.readouterr().out
+    assert said == (
+        "Skydive is running: each selection stays marked for up to 60 s. Select first, then tell Skydive what to "
+        "do with it. Run `gazebox skydive` once for the custom instructions to paste into Skydive.\n"
+    )
+    rect = select_region(a, monkeypatch)
+    assert a.state.pin.as_list() == rect and a.state.status == "Region copied · marked"
+    for _ in range(3):
+        wait_for_check(a)
+    assert capsys.readouterr().out == "" and a.state.pin.as_list() == rect  # said once, and nothing changes
+
+    a.mac.skydive_running = False
+    wait_for_check(a)
+    assert not a.skydive and a.pin_s == 0.0
+    assert a.state.pin is None  # nobody is watching the screen for it any more
+    assert capsys.readouterr().out == "Skydive is no longer running: selections are not marked.\n"
+    select_region(a, monkeypatch)
+    assert a.state.pin is None and a.state.flash is not None
+    a.shutdown()
+
+
+def test_skydive_is_looked_for_every_few_seconds_and_not_on_every_frame(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model)
+    asked = []
+    monkeypatch.setattr(app_mod.macos, "skydive_running", lambda: asked.append(a.clock.t) or False)
+    for _ in range(10 * 60):  # ten seconds of the loop
+        a.clock.t += 1 / 60
+        a.step()
+    assert 3 <= len(asked) <= 5
+    assert all(later - earlier >= app_mod.SKYDIVE_CHECK_S for earlier, later in zip(asked, asked[1:]))
+
+
+def test_a_lookup_for_skydive_that_fails_counts_as_not_running(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model)
+
+    def broken():
+        raise OSError("no window server")
+
+    monkeypatch.setattr(app_mod.macos, "skydive_running", broken)
+    start_app(a, monkeypatch)
+    wait_for_check(a)
+    assert not a.skydive and "Traceback" not in capsys.readouterr().out
+    a.shutdown()
+
+
+def test_started_while_skydive_runs_gazebox_says_so_in_its_start_up_text_and_only_there(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    a.mac.skydive_running = True
+    start_app(a, monkeypatch)
+    said = capsys.readouterr().out
+    assert a.skydive
+    assert (
+        'Each selection stays marked for up to 60 s, or until what it frames changes (magenta frame tagged '
+        '"gazebox: this"). Tap the key to clear it.\n'
+    ) in said
+    assert "Skydive is running, so selections are marked for it. Select first, then tell Skydive" in said
+    assert "Esc to clear" not in said
+    wait_for_check(a)
+    assert capsys.readouterr().out == ""
+    a.shutdown()
+
+
+@pytest.mark.parametrize("mode, marked", [("skydive", True), ("plain", False)])
+def test_a_mode_that_was_chosen_does_not_ask_whether_skydive_is_running(monkeypatch, qt_app, model, capsys, mode, marked):
+    a = make_app(monkeypatch, qt_app, model, mode=mode, recenter="off")
+    monkeypatch.setattr(app_mod.macos, "skydive_running", lambda: pytest.fail("asked whether Skydive is running"))
+    a.mac.skydive_running = not marked  # whatever Skydive does, the mode stands
+    start_app(a, monkeypatch)
+    said = capsys.readouterr().out
+    assert ("Skydive mode. Select first" in said) is marked and "When Skydive is running" not in said
+    wait_for_check(a)
+    select_region(a, monkeypatch)
+    assert (a.state.pin is not None) is marked and a.skydive is marked
+    assert capsys.readouterr().out == ""
+    a.shutdown()
+
+
+def test_the_switch_in_the_menu_outlasts_what_skydive_does(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    a.mac.skydive_running = True
+    wait_for_check(a)
+    assert a.skydive
+    a.set_skydive(False)  # the user says no, with Skydive running
+    capsys.readouterr()
+    for _ in range(3):
+        wait_for_check(a)
+    assert not a.skydive and a.settings.mode == "plain" and capsys.readouterr().out == ""
+
+    b = make_app(monkeypatch, qt_app, model, recenter="off")
+    b.set_skydive(True)  # and yes, with Skydive not running
+    capsys.readouterr()
+    for _ in range(3):
+        wait_for_check(b)
+    assert b.skydive and b.settings.mode == "skydive" and capsys.readouterr().out == ""
+
+
+def test_pin_alone_marks_for_any_agent_and_a_pin_of_zero_never_marks(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, pin_s=8.0, mode="plain")
+    select_region(a, monkeypatch)
+    assert a.state.pin is not None and not a.skydive
+    a.clock.t += 8.1
+    a.step()
+    assert a.state.pin is None
+
+    # In auto mode too, and start-up then makes no promise about Skydive that the figure has already settled.
+    for seconds, line in ((8.0, "Each selection stays marked for up to 8 s"), (0.0, None)):
+        a = make_app(monkeypatch, qt_app, model, pin_s=seconds, recenter="off")
+        start_app(a, monkeypatch)
+        said = capsys.readouterr().out
+        assert "When Skydive is running" not in said and (line is None or line in said)
+        assert ("stays marked" in said) is (line is not None)
+        a.shutdown()
+
+    a = make_app(monkeypatch, qt_app, model, pin_s=0.0)  # --pin 0 in auto mode
+    a.mac.skydive_running = True
+    wait_for_check(a)
+    select_region(a, monkeypatch)
+    assert a.skydive and a.state.pin is None and a.state.status == "Region copied"
+
+
+def test_an_unknown_mode_is_refused(monkeypatch, qt_app, model):
+    with pytest.raises(ValueError, match="mode must be one of auto, skydive, plain"):
+        make_app(monkeypatch, qt_app, model, mode="freefall")
+
+
+# ---- the pointer stays where it is while selections are marked for Skydive ---------------------
+
+
+def test_the_pointer_is_never_moved_in_skydive_mode_even_with_warp(monkeypatch, qt_app, model, capsys):
+    cands = [Candidate("OK button", 20, 40, 60, 20), Candidate("Cancel button", 120, 40, 60, 20)]
+    a = make_app(monkeypatch, qt_app, model, warp=True, mode="skydive", recenter="off", snap=True, candidates=cands)
+    start_app(a, monkeypatch)
+    said = capsys.readouterr().out
+    line = "The pointer is not moved in Skydive mode, even with --warp: Skydive takes a moving pointer for you taking over.\n"
+    assert said.count(line) == 1 and "The pointer moves to each selection" not in said
+    select_and_snap(a, monkeypatch)
+    tap(a)  # the next candidate
+    a.keys.put(("esc", a.clock.t))  # and back to the whole region
+    a.step()
+    assert a.state.status == "Region copied · marked"  # and it does not claim to have moved it
+    assert a.moved == []
+    a.shutdown()
+
+
+def test_in_auto_mode_warp_moves_the_pointer_only_while_skydive_is_not_running(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, warp=True, recenter="off")
+    start_app(a, monkeypatch)
+    said = capsys.readouterr().out
+    assert (
+        "The pointer moves to each selection (--warp), but never while Skydive is running: "
+        "Skydive takes a moving pointer for you taking over.\n"
+    ) in said
+    rect = select_region(a, monkeypatch)
+    assert a.moved == [Rect(*rect).center] and a.state.status == "Region copied · pointer moved"
+
+    a.mac.skydive_running = True
+    wait_for_check(a)
+    assert capsys.readouterr().out.rstrip().endswith("The pointer is not moved while it runs.")
+    select_region(a, monkeypatch, 0.6, 0.6)
+    assert len(a.moved) == 1 and a.state.status == "Region copied · marked"
+
+    a.mac.skydive_running = False
+    wait_for_check(a)
+    assert capsys.readouterr().out.rstrip().endswith("The pointer moves to each selection again.")
+    select_region(a, monkeypatch, 0.5, 0.5)
+    assert len(a.moved) == 2
+    a.shutdown()
+
+
+def test_in_plain_mode_warp_is_as_it_was(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, warp=True, mode="plain", pin_s=8.0, recenter="off")
+    a.mac.skydive_running = True
+    start_app(a, monkeypatch)
+    assert "The pointer moves to each selection (--warp).\n" in capsys.readouterr().out
+    rect = select_region(a, monkeypatch)
+    assert a.moved == [Rect(*rect).center] and a.state.status == "Region copied · pointer moved · marked"
+    a.shutdown()
 
 
 def test_open_config_opens_the_file_the_way_gazebox_config_edit_does(monkeypatch, qt_app, model, capsys):
@@ -2606,6 +3321,7 @@ def running(monkeypatch, qt_app, model):
     monkeypatch.setattr(gazebox.tracker, "GazeTracker", FakeTracker)
     monkeypatch.setattr(app_mod.signal, "signal", lambda *args: None)
     monkeypatch.setattr(macos, "hide_dock_icon", lambda: seen_while_running.setdefault("dock_hidden", True))
+    monkeypatch.setattr(macos, "skydive_running", lambda: False)  # the app asks as it starts
 
     def go(settings=None, calibrated=True):
         if calibrated:

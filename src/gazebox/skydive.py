@@ -4,10 +4,11 @@ Skydive does not load plugins or MCP servers, so nothing can be handed to it
 through an API. It does watch the screen, and it has a Custom instructions
 field. gazebox uses those two things:
 
-  1. `gazebox run --skydive` leaves a marker on each selection (a magenta frame
-     tagged "gazebox: this", with the control's name after it when gazebox
-     could tell which control was meant). Skydive sees it like anything else
-     on screen.
+  1. While Skydive is running, gazebox leaves a marker on each selection (a
+     magenta frame tagged "gazebox: this", with the control's name after it
+     when gazebox could tell which control was meant). Skydive sees it like
+     anything else on screen. `gazebox run --skydive` does so whether or not
+     Skydive is running.
   2. `gazebox skydive` prints a short text for Skydive's Custom instructions
      that says what the marker means.
 
@@ -19,22 +20,35 @@ from __future__ import annotations
 
 import platform
 import subprocess
+import sys
 
-from gazebox.config import MARKER_COLOR_NAME, MARKER_TAG, SKYDIVE_PIN_S
+from gazebox import macos
+from gazebox.config import MARKER_COLOR_NAME, MARKER_TAG, SKYDIVE_PIN_S, marker_tag
 
+# What Skydive is told about the marker. It is kept short (INSTRUCTION_WORDS
+# at most): the longer a custom instruction, the less surely it is followed.
+# It has to say what the marker looks like in the words the overlay draws,
+# that it is gazebox's and not something Skydive drew itself or a control to
+# act on, that the frame comes from rough gaze tracking, and what to do when
+# more than one thing fits.
+INSTRUCTION_WORDS = 120
 INSTRUCTIONS = f"""\
-I use gazebox, an eye-tracking tool, to point at things on my screen by looking at them.
+I use gazebox to point at things on my screen by looking at them.
 
-When I pick something, gazebox draws a {MARKER_COLOR_NAME} frame around it with a small tag that reads "{MARKER_TAG}". The frame stays for a short while and then disappears on its own.
+gazebox draws a thick {MARKER_COLOR_NAME} frame around what I picked, with a tag reading "{MARKER_TAG}" (or, when it knows the control, "{marker_tag("Export report")}").
 
-- When I say "this", "that", "here" or "it" without naming the thing, I mean what is inside that frame.
-- The frame comes from webcam eye tracking, so it is approximate. The thing I mean is inside it or right next to it. Use what I say to work out which element.
-- When gazebox can tell which control I looked at, the frame sits on that control and the tag adds its name, for example "{MARKER_TAG} = Export report".
-- The frame and its tag are only drawn on top of the screen, and clicks pass through them. Act on what is under the frame. Don't click, close or drag the frame or the tag.
-- If there is no such frame on screen, go by my words alone, and ask me if it is unclear what I mean.
+- "This", "that", "here" and "it" mean what is inside that frame.
+- The frame is approximate. If more than one thing in or beside it fits what I said, ask me which.
+- gazebox draws the frame and tag, not you: they are not one of your own drawings or part of any app. Act on what is under them; do not click or close them.
+- With no such frame on screen, go by my words.
 """
 
 WHERE = "ChatGPT desktop app > Settings > Integrations > Skydive > Custom instructions > Edit"
+# What to say when Skydive does not act on the instructions: it names the marker itself.
+SPOKEN_FALLBACK = f"the thing inside the {MARKER_COLOR_NAME} frame"
+# The ChatGPT app opens Skydive for this link. It is in no list of the app's
+# links, so it may stop working with any update.
+OPEN_LINK = "codex://skydive"
 
 
 def copy_to_clipboard(text: str) -> bool:
@@ -48,22 +62,53 @@ def copy_to_clipboard(text: str) -> bool:
         return False
 
 
-def main(raw: bool = False) -> int:
-    """`gazebox skydive`: print (and copy) the custom instructions and the steps."""
+def open_skydive() -> bool:
+    """Ask the ChatGPT app to open Skydive. False when the link did not open, as anywhere but on a Mac."""
+    try:
+        return bool(macos.open_url(OPEN_LINK))
+    except Exception:
+        return False
+
+
+def main(raw: bool = False, open_app: bool = False, key: str = "alt_r") -> int:
+    """`gazebox skydive`: print (and copy) the custom instructions and the steps.
+
+    `key` is the hold key in use, for the steps. With `open_app`, Skydive is
+    opened as well; when that does not work, one line says so and that is all.
+    """
     if raw:
         print(INSTRUCTIONS, end="")
-        return 0
+    else:
+        print_steps(key)
+    if open_app and not open_skydive():
+        problem = f"Skydive did not open through {OPEN_LINK}. Open it from the ChatGPT app."
+        if raw:
+            print(problem, file=sys.stderr)  # what --raw prints is the text and nothing else
+        else:
+            print("\n" + problem)
+    return 0
+
+
+def print_steps(key: str) -> None:
+    from gazebox.hotkey import key_label
+
+    held = key_label(key)
     copied = copy_to_clipboard(INSTRUCTIONS)
     print("1. Paste this into Skydive's custom instructions" + (" (already copied to your clipboard):" if copied else ":"))
     print(f"   {WHERE}\n")
     for line in INSTRUCTIONS.splitlines():
         print(f"   | {line}")
     print(
-        "\n2. Start gazebox in Skydive mode:\n"
-        "   gazebox run --skydive\n\n"
-        f"3. Look at something, hold right Option, release. It stays marked for {SKYDIVE_PIN_S:.0f} s.\n"
-        '   Then tell Skydive what to do: "click this", "what is this", "rename this to draft".\n'
-        "   Tap right Option or press Esc to clear the marker early.\n\n"
-        "Select first, then speak: Skydive treats mouse and keyboard input as you taking over."
+        "\n2. Start gazebox:\n"
+        "   gazebox\n"
+        "   It marks your selections for as long as Skydive is running. `gazebox run --skydive` marks them\n"
+        "   whether or not it is.\n\n"
+        f"3. Look at something, hold {held}, release. The marker stays until your next selection, a tap of\n"
+        f"   {held}, or {SKYDIVE_PIN_S:.0f} s, and it goes when what it frames scrolls away or changes.\n"
+        '   Then tell Skydive what to do: "click this", "what is this", "rename this to draft".\n\n'
+        f'If Skydive does not go by the frame, name it: "click {SPOKEN_FALLBACK}".\n'
+        "Select first, then speak: Skydive often starts before you have finished the sentence, and it takes mouse\n"
+        "and keyboard input for you taking over.\n"
+        f"Do not hold {held} while Skydive is waiting for you to confirm an action: it may take a key press for\n"
+        "your answer."
     )
-    return 0
