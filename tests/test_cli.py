@@ -128,6 +128,49 @@ def test_the_first_run_check_has_one_place_to_go(monkeypatch):
     monkeypatch.setattr(cli, "run", lambda settings: seen.append(("run", settings)) or 0)
     assert cli.main([]) == 0 and cli.main(["run"]) == 0
     assert [name for name, _ in seen] == ["start", "run"] and seen[0][1] == seen[1][1] == config.Settings()
+    # Flags do not take `gazebox` past it: only the word `run` does.
+    assert cli.main(["--trace"]) == 0 and cli.main(["run", "--trace"]) == 0
+    assert [name for name, _ in seen[2:]] == ["start", "run"] and seen[2][1] == seen[3][1] != config.Settings()
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--skydive"],
+        ["--trace"],
+        ["--key", "right_shift"],  # the value of a flag is not to be taken for a command
+        ["--key=f14"],
+        ["--camera", "0", "--no-snap"],
+        ["--pin", "5", "--mode", "plain", "--box-follow", "steady"],
+        ["--show-gaze", "--effort", "low"],
+    ],
+    ids=" ".join,
+)
+def test_flags_with_no_command_are_the_flags_of_a_run(monkeypatch, flags):
+    took_effect = False
+    for text in ("", EVERYTHING):
+        write_config(text)
+        with_run = run_settings(monkeypatch, ["run", *flags])
+        assert run_settings(monkeypatch, flags) == with_run
+        took_effect = took_effect or with_run != config.load_settings()
+    assert took_effect  # the two agree on more than what the file says
+
+
+def test_help_and_version_with_no_command_are_about_gazebox_itself(capsys):
+    from gazebox import __version__
+
+    for flag in ("--version", "--vers"):  # argparse takes a flag cut short, and still does
+        with pytest.raises(SystemExit) as e:
+            cli.main([flag])
+        assert e.value.code == 0 and capsys.readouterr().out == f"gazebox {__version__}\n"
+    for flag in ("-h", "--help", "--he"):
+        with pytest.raises(SystemExit) as e:
+            cli.main([flag])
+        out = capsys.readouterr().out
+        assert e.value.code == 0 and out.startswith("usage: gazebox [-h] [--version]")
+        assert all(command in out for command in ("calibrate", "config", "eval", "doctor"))
+        # It says that the flags of a run can be given straight away, and where they are listed.
+        assert "gazebox run --help" in " ".join(out.split())
 
 
 def test_a_flag_overrides_the_file_and_a_flag_left_out_does_not(monkeypatch):
@@ -231,7 +274,7 @@ def config_error(argv, capsys):
 def test_a_mistake_in_the_file_is_one_clear_error_that_names_the_key_and_the_file(monkeypatch, capsys, text, says):
     path = write_config(text + "\n")
     monkeypatch.setattr("gazebox.app.run_app", lambda settings: pytest.fail("ran with a broken config"))
-    for argv in ([], ["run"], ["run", "--snap"]):
+    for argv in ([], ["run"], ["run", "--snap"], ["--snap"]):
         err = config_error(argv, capsys)
         assert f"gazebox: {path}: {says}" in err and err.count(str(path)) == 1
         assert "`gazebox config --edit` opens it" in err
@@ -383,16 +426,31 @@ def test_the_choices_in_the_file_are_the_ones_the_code_knows():
 # ---- running without a command, and mistakes on the way in --------------------------
 
 
-def test_a_flag_without_a_command_gets_a_hint(capsys):
+def refused(argv, capsys):
     with pytest.raises(SystemExit) as e:
-        cli.main(["--skydive"])
-    err = capsys.readouterr().err
-    assert e.value.code == 2 and "unrecognized arguments: --skydive" in err
-    assert "Flags go after a command, as in `gazebox run --snap`" in err
-    with pytest.raises(SystemExit):
-        cli.main(["run", "--no-such-flag"])
-    err = capsys.readouterr().err
-    assert "unrecognized arguments: --no-such-flag" in err and "Flags go after" not in err
+        cli.main(argv)
+    assert e.value.code == 2
+    return capsys.readouterr().err
+
+
+def test_a_flag_gazebox_does_not_know_is_refused_by_name(monkeypatch, capsys):
+    monkeypatch.setattr("gazebox.app.run_app", lambda settings: pytest.fail("ran"))
+    for argv in (["--no-such-flag"], ["run", "--no-such-flag"], ["--trace", "--no-such-flag"]):
+        err = refused(argv, capsys)
+        assert "unrecognized arguments: --no-such-flag" in err and "goes first" not in err
+    assert "argument --effort: invalid choice: 'max'" in refused(["--effort", "max"], capsys)
+    assert "--box-coverage must be between 0 and 1" in refused(["--box-coverage", "95"], capsys)
+
+
+def test_a_command_after_the_flags_gets_a_hint(monkeypatch, capsys):
+    monkeypatch.setattr("gazebox.app.run_app", lambda settings: pytest.fail("ran"))
+    monkeypatch.setattr("gazebox.calibration.run_calibration_window", lambda *a, **k: pytest.fail("calibrated"))
+    err = refused(["--camera", "1", "calibrate"], capsys)
+    assert "unrecognized arguments: calibrate" in err
+    assert "A command goes first, as in `gazebox calibrate --camera 1`" in err
+    # With the command in its place there is nothing to hint at.
+    err = refused(["run", "--camera", "1", "calibrate"], capsys)
+    assert "unrecognized arguments: calibrate" in err and "goes first" not in err
 
 
 def test_a_key_name_gazebox_does_not_know_ends_with_a_message_and_no_traceback(monkeypatch, capsys, fake_pynput):

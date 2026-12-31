@@ -67,9 +67,15 @@ def _download_face_model(path: Path, opener, live: bool, clock) -> None:
     mb = size / 1e6
     done, digest, started, complete = 0, hashlib.sha256(), clock(), False
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not live:
+        # Said before anything is asked of the network: a connection that does
+        # not come about keeps the user waiting right here, for as long as the
+        # timeout allows. On a terminal the line stays open and is flushed, so
+        # that it shows at once and each chunk can draw its progress over it.
+        if live:
+            print(f"{label}: 0.0 of {mb:.1f} MB", end="", flush=True)
+        else:
             print(f"{label}: {mb:.1f} MB ...", flush=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         with opener(url, timeout=DOWNLOAD_TIMEOUT_S) as response, open(part, "wb") as out:
             while True:
                 chunk = response.read(DOWNLOAD_CHUNK)
@@ -110,7 +116,7 @@ def _download_face_model(path: Path, opener, live: bool, clock) -> None:
         ) from None
     finally:
         if not complete:
-            if live and done:
+            if live:
                 print()  # end the progress line, so that the error starts on its own
             try:
                 part.unlink(missing_ok=True)

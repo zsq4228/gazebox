@@ -12,7 +12,8 @@ from gazebox import __version__, config
 
 DESCRIPTION = (
     "Look at something on screen, hold a key and let go: that region is selected. "
-    "`gazebox` alone starts with the settings in the config file (see `gazebox config`)."
+    "`gazebox` alone starts with the settings in the config file (see `gazebox config`). "
+    "It takes the flags of `gazebox run`, as in `gazebox --snap`; `gazebox run --help` lists them."
 )
 # What the config file can set and the flag that overrides it, for `gazebox config`.
 FLAGS = {
@@ -216,7 +217,21 @@ def run_settings(parser: argparse.ArgumentParser, args: argparse.Namespace, defa
     )
 
 
+def no_command(argv: list[str]) -> bool:
+    """Whether `argv` names no command: it is empty, or it starts with a flag of `gazebox run`.
+
+    --help and --version are about gazebox itself and are left to the main
+    parser, cut short too (--vers), since argparse takes them that way.
+    """
+    if not argv:
+        return True
+    first = argv[0]
+    own = first == "-h" or (len(first) > 2 and any(flag.startswith(first) for flag in ("--help", "--version")))
+    return first.startswith("-") and not own
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
     # A config file with a mistake in it must not stop the commands that do
     # not use it, least of all the one that opens it for editing.
     try:
@@ -225,22 +240,26 @@ def main(argv: list[str] | None = None) -> int:
         in_file, broken = {}, e
     defaults = config.settings_from(in_file)
     parser = build_parser(defaults, in_file)
-    args, unknown = parser.parse_known_args(argv)
+    # `gazebox` with no command is a run, and takes the flags of one. The word
+    # is put in before argparse sees the line: left to itself it would take the
+    # value of a flag, the f13 of `gazebox --key f13`, for the command.
+    bare = no_command(argv)
+    args, unknown = parser.parse_known_args(["run", *argv] if bare else argv)
     if unknown:
-        hint = "" if args.cmd else ". Flags go after a command, as in `gazebox run --snap`"
+        # A plain word after flags that had no command in front: most likely the command, put last.
+        misplaced = bare and any(not word.startswith("-") for word in unknown)
+        hint = ". A command goes first, as in `gazebox calibrate --camera 1`" if misplaced else ""
         parser.error(f"unrecognized arguments: {' '.join(unknown)}{hint}")
     config.record_python()
 
     if args.cmd == "config":
         return show_config(in_file, broken, edit=args.edit)
-    if args.cmd in (None, "run", "calibrate") and broken is not None:
+    if args.cmd in ("run", "calibrate") and broken is not None:
         print(f"gazebox: {broken}", file=sys.stderr)
         return 2
-    if args.cmd is None:
-        # No flags were given, so these are the settings from the config file.
-        return start(run_settings(parser, parser.parse_args(["run"]), defaults))
     if args.cmd == "run":
-        return run(run_settings(parser, args, defaults))
+        settings = run_settings(parser, args, defaults)
+        return start(settings) if bare else run(settings)
     if args.cmd == "calibrate":
         from gazebox.calibration import run_calibration_window
 

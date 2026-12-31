@@ -93,6 +93,76 @@ def test_progress_is_two_plain_lines_when_the_output_is_not_a_terminal(pinned, c
     assert "\r" not in out and out.count("\n") == 2 and str(path) in out
 
 
+class Terminal:
+    """Stands in for stdout on a terminal, where what is written shows at the end of a line, at a
+    carriage return or on flush(), and not before."""
+
+    def __init__(self):
+        self.screen, self.waiting = "", ""
+
+    def isatty(self):
+        return True
+
+    def write(self, text):
+        self.waiting += text
+        if "\n" in text or "\r" in text:
+            self.flush()
+        return len(text)
+
+    def flush(self):
+        self.screen, self.waiting = self.screen + self.waiting, ""
+
+
+def test_on_a_terminal_the_line_is_on_screen_before_the_connection_is_made(pinned, monkeypatch):
+    # Connecting is where a bad network keeps the user waiting, for as long as the timeout allows.
+    terminal = Terminal()
+    monkeypatch.setattr(sys, "stdout", terminal)
+    on_screen = []
+
+    def opener(url, timeout=None):
+        on_screen.append(terminal.screen)
+        return Response(PAYLOAD)
+
+    path = tracker.ensure_face_model(opener=opener)  # `live` is not given: it follows the terminal
+    assert len(on_screen) == 1
+    first = on_screen[0]
+    assert first.startswith("Downloading the face model") and "0.3 MB" in first
+    assert "\n" not in first  # the line is still open, so the progress can be drawn over it
+
+    draws = terminal.screen.split("\r")
+    assert draws[0] == first and len(draws) >= 4
+    assert all(len(draw) >= len(first) for draw in draws[1:])  # nothing of the first text is left showing
+    assert terminal.screen.count("\n") == 1 and terminal.screen.endswith(f"Saved to {path}\n")
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_a_server_that_never_answers_leaves_one_finished_line_that_says_what_was_tried(pinned, capsys, live):
+    silent = urllib.error.URLError(TimeoutError("timed out"))
+    with pytest.raises(tracker.FaceModelError):
+        tracker.ensure_face_model(opener=serving(silent), live=live)
+    out = capsys.readouterr().out
+    assert out.startswith("Downloading the face model (needed once): ") and "0.3 MB" in out
+    assert out.count("\n") == 1 and out.endswith("\n")  # the error that follows starts on a line of its own
+
+
+def test_the_file_is_built_under_another_name_and_gets_its_own_only_when_it_is_whole(pinned):
+    # A download cut short by a crash or a power cut must not leave something
+    # under the model's name: the next start would take it for the model.
+    path = config.face_model_path()
+    in_the_folder = []
+
+    class Watched(Response):
+        def read(self, n):
+            in_the_folder.append([p.name for p in path.parent.iterdir()])
+            return super().read(n)
+
+    assert tracker.ensure_face_model(opener=lambda url, timeout=None: Watched(PAYLOAD)) == path
+    assert len(in_the_folder) >= 4  # looked before every chunk, and once more when there was no more to come
+    for names in in_the_folder:
+        assert len(names) == 1 and names[0].endswith(".part") and names[0] != path.name
+    assert [p.name for p in path.parent.iterdir()] == [path.name] and path.read_bytes() == PAYLOAD
+
+
 def test_a_file_that_is_there_is_used_and_nothing_is_fetched(pinned):
     path = config.face_model_path()
     path.parent.mkdir(parents=True)
