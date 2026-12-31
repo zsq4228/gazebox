@@ -73,8 +73,12 @@ def test_a_request_for_what_is_granted_already_goes_through_and_shows_nothing(na
     probe = getattr(permissions, name)
     if probe() != "granted":
         pytest.skip(f"{name} is not granted here, so the request would put a prompt on the screen")
-    # False would mean the call is misspelled or missing: request_permission swallows the error.
-    assert setup.request_permission(name) is True
+    outcome = setup.request_permission(name)
+    # None would mean the call is misspelled or missing: request_permission swallows the error.
+    assert outcome is not None
+    # The call answers with whether the permission is there, which is how the walk-through knows that
+    # there is nothing for the user to switch on.
+    assert outcome == setup.GRANTED
     assert probe() == "granted"
 
 

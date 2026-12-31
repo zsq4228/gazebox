@@ -74,6 +74,11 @@ def pid_path() -> Path:
     return home() / "gazebox.pid"
 
 
+def key_test_path() -> Path:
+    """A file that is there while the first-run walk-through still has to try the hold key (see setup.py)."""
+    return home() / "key-test-due"
+
+
 def record_python() -> None:
     """Remember this interpreter so the Codex plugin's launcher can find gazebox.
 

@@ -615,6 +615,7 @@ def test_doctor_json_prints_the_same_as_one_object(mac, capsys):
     assert report["calibration"]["for_this_screen"] is True and report["calibration"]["age_days"] >= 0
     assert report["hotkey"] == {
         "key": "alt_r", "label": "right Option", "backend": "pynput", "can_listen": False, "problem": None,
+        "test_due": False,
     }  # fmt: skip
     assert report["skydive"] == {"installed": False, "running": False}
     assert report["missing"] == ["input_monitoring"] and report["ready"] is False

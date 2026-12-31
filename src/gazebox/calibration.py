@@ -646,8 +646,9 @@ def run_calibration_window(camera_index: int = 0, record: bool = False) -> int:
     the recordings folder when the dots are over, whether the fit worked or not.
 
     It runs on the application object that is there, or makes one, and leaves
-    it usable: the first-run walk-through calibrates and then starts the app
-    in the same process.
+    it usable, so that a calibration and the app can run one after the other
+    in one process. gazebox itself gives every calibration a process of its
+    own (see setup.calibrate_in_child for why).
     """
     from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
     from PySide6.QtGui import QColor, QFont, QPainter

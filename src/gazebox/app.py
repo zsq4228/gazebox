@@ -421,6 +421,10 @@ class GazeboxApp:
         self._hotkey_problem = problem
         if problem:
             print(problem)
+            if self.machine.holding:
+                # The key-up that would end this hold cannot arrive. Left alone,
+                # its box would go on following the eyes, in place of the message.
+                self._clear_screen()
             self._stop_recenter()  # the dot waits for a tap that cannot come
             self._flash(None, headline(problem), seconds=PROBLEM_S, say=False)
         self._refresh_menu()
@@ -908,8 +912,8 @@ def run_app(settings: config.Settings) -> int:
         return 1
     from PySide6.QtWidgets import QApplication
 
-    # The application object may be there already: the first-run walk-through
-    # calibrates on it and then comes here.
+    # The application object may be there already, when a calibration window
+    # has run in this process before.
     qt_app = QApplication.instance() or QApplication([])
     qt_app.setQuitOnLastWindowClosed(False)
     if settings.menu_bar:

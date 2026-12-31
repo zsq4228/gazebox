@@ -30,6 +30,10 @@ CALIBRATION = {
 }
 NO_CALIBRATION = dict(CALIBRATION, present=False, usable=False, error_px=None, created=None, age_days=None, screen=None,
                       for_this_screen=None)  # fmt: skip
+HOTKEY = {
+    "key": "alt_r", "label": "right Option", "backend": "pynput", "can_listen": True, "problem": None,
+    "test_due": False,
+}  # fmt: skip
 
 
 def facts(**changes) -> dict:
@@ -55,7 +59,7 @@ def facts(**changes) -> dict:
         "camera_opens": True,
         "face_model": {"path": "/home/me/.gazebox/models/face_landmarker.task", "present": True},
         "calibration": dict(CALIBRATION),
-        "hotkey": {"key": "alt_r", "label": "right Option", "backend": "pynput", "can_listen": True, "problem": None},
+        "hotkey": dict(HOTKEY),
         "skydive": {"installed": True, "running": False},
         "config": {"path": "/home/me/.gazebox/config.toml", "present": False, "sets": [], "problem": None},
         "claude_credentials": False,

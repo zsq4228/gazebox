@@ -259,7 +259,7 @@ def calibration_windows():
 
 
 def test_the_app_starts_on_the_application_object_the_calibration_ran_on(monkeypatch, capsys):
-    """First run: `gazebox` calibrates and then starts selecting, in one process."""
+    """A calibration and then the app, in one process: nothing of the window is left in the app's way."""
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     app.setQuitOnLastWindowClosed(True)  # as a new application object has it
     code, message, session, camera = run_window(monkeypatch, lambda slot, dot: True, quit_after_close=False)

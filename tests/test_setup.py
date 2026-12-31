@@ -15,7 +15,10 @@ import pytest
 
 import made_up_mac
 from gazebox import config, hotkey, macos, permissions, setup, tracker
-from made_up_mac import CALIBRATION, HOST, NO_CALIBRATION, everything_in_place, facts, save_calibration
+from made_up_mac import CALIBRATION, HOST, HOTKEY, NO_CALIBRATION, everything_in_place, facts, save_calibration
+
+# What setup.System really does, kept from before conftest puts its refusals in the way of each test.
+REAL_SYSTEM = dict(vars(setup.System))
 
 NOTHING_SET_UP = dict(
     camera="not_asked",
@@ -38,7 +41,9 @@ def test_with_nothing_set_up_the_steps_come_in_the_order_that_pays_off_early():
     # Calibration needs only the camera, so it comes before the other two permissions.
     assert setup.unmet(report) == ["camera", "face_model", "calibration", "input_monitoring", "screen_recording"]
     assert setup.next_step(report) == ("camera", "request")
-    assert setup.STEPS == ("platform", "camera", "face_model", "calibration", "input_monitoring", "screen_recording")
+    assert setup.STEPS == (
+        "platform", "camera", "face_model", "calibration", "input_monitoring", "key_test", "screen_recording",
+    )  # fmt: skip
 
 
 @pytest.mark.parametrize(
@@ -51,15 +56,58 @@ def test_with_nothing_set_up_the_steps_come_in_the_order_that_pays_off_early():
         ({"calibration": dict(CALIBRATION, usable=False, problem="from another version")}, ("calibration", "calibrate")),
         ({"input_monitoring": "not_asked"}, ("input_monitoring", "request")),
         ({"input_monitoring": "denied"}, ("input_monitoring", "settings")),
+        ({"hotkey": dict(HOTKEY, test_due=True)}, ("key_test", "listen")),
         ({"screen_recording": "denied"}, ("screen_recording", "request")),
         ({"supported": False, "unsupported": "gazebox needs macOS."}, ("platform", "notice")),
     ],
     ids=["camera", "face-model", "no-calibration", "other-screen", "unusable-calibration", "input-monitoring",
-         "input-monitoring-denied", "screen-recording", "platform"],
+         "input-monitoring-denied", "key-not-tried", "screen-recording", "platform"],
 )  # fmt: skip
 def test_each_single_thing_missing_is_the_step_taken(missing, step):
     report = facts(**missing)
     assert setup.unmet(report) == [step[0]] and setup.next_step(report) == step
+
+
+def test_the_key_is_tried_once_input_monitoring_is_on_and_before_screen_recording_is_asked_for():
+    owed = dict(HOTKEY, test_due=True)
+    # With the permission off there is no key to try yet: the permission is the step.
+    report = facts(input_monitoring="not_asked", screen_recording="denied", hotkey=owed)
+    assert setup.unmet(report) == ["input_monitoring", "screen_recording"]
+    assert setup.next_step(report) == ("input_monitoring", "request")
+    assert setup.next_step(report, skipped={"input_monitoring"}) == ("screen_recording", "request")
+    # A run later, the permission on and nothing else changed: the trial is still owed, and comes first.
+    report = facts(screen_recording="denied", hotkey=owed)
+    assert setup.unmet(report) == ["key_test", "screen_recording"]
+    assert setup.next_step(report) == ("key_test", "listen")
+    assert setup.next_step(report, skipped={"key_test"}) == ("screen_recording", "request")
+    # A permission that cannot be read is not held against the key either.
+    assert setup.next_step(facts(input_monitoring="unknown", hotkey=owed)) == ("key_test", "listen")
+    # A report from before this fact existed owes nothing.
+    assert setup.unmet(facts(hotkey={k: v for k, v in HOTKEY.items() if k != "test_due"})) == []
+
+
+def test_calibration_is_passed_over_for_as_long_as_the_face_model_it_needs_is_missing():
+    """The window cannot follow a face without the model, and would only try the download once more."""
+    report = facts(face_model={"path": "/m", "present": False}, calibration=NO_CALIBRATION, screen_recording="denied")
+    assert setup.unmet(report) == ["face_model", "calibration", "screen_recording"]
+    assert setup.next_step(report) == ("face_model", "download")
+    assert setup.next_step(report, skipped={"face_model"}) == ("screen_recording", "request")
+    assert setup.next_step(report, skipped={"face_model", "screen_recording"}) is None
+
+
+def test_gazebox_cannot_start_without_the_face_model_or_a_calibration_that_loads():
+    assert setup.cannot_start(facts()) is None
+    # The wrong screen and a missing permission are the user's call: the app starts and says what it cannot do.
+    assert setup.cannot_start(facts(calibration=dict(CALIBRATION, for_this_screen=False), camera="denied")) is None
+    no_model = setup.cannot_start(facts(face_model={"path": "/m", "present": False}, calibration=NO_CALIBRATION))
+    assert no_model == (
+        "gazebox cannot start without the face model. Run `gazebox` again when the download can work: "
+        "it carries on from here."
+    )
+    for calibration in (NO_CALIBRATION, dict(CALIBRATION, usable=False, problem="from another version")):
+        assert setup.cannot_start(facts(calibration=calibration)) == (
+            "gazebox cannot start without a calibration. Run `gazebox` again and it takes you through one."
+        )
 
 
 def test_a_denied_camera_is_sent_to_system_settings_and_not_asked_for_again():
@@ -109,6 +157,7 @@ class Machine:
         self.calibrations = [0]  # exit codes of the calibration window, in turn
         self.downloads = []  # an exception for each download that fails, in turn
         self.key = [True]  # whether the key is heard, in turn
+        self.requests = []  # what comes of each request, in turn; after these, "asked"
         self.blocked = None
         self.fresh_screen_recording = None  # what a new process says; None: what this one says
 
@@ -117,7 +166,10 @@ class Machine:
 
     def request(self, name):
         self.log.append(("request", name))
-        return True
+        return self.requests.pop(0) if self.requests else setup.ASKED
+
+    def set_key_test_due(self, due):
+        self.state["hotkey"]["test_due"] = due
 
     def open_settings(self, name):
         self.log.append(("open", name))
@@ -200,15 +252,17 @@ def test_a_new_mac_is_taken_from_nothing_to_running_one_step_at_a_time():
         machine.fresh_screen_recording = "granted"  # this process goes on reading "denied"
         return ""
 
-    user = User(mac, allow("camera"), allow("input_monitoring"), allow_screen_recording)
+    user = User(mac, allow("camera"), "", allow("input_monitoring"), allow_screen_recording)
     assert walk(mac, user) is True
     assert did(mac) == [
         ("request", "camera"),
         ("download",),
         ("calibrate", 0),
         ("request", "input_monitoring"),
+        ("open", "input_monitoring"),
         ("key_test", setup.KEY_TEST_S),
         ("request", "screen_recording"),
+        ("open", "screen_recording"),
         ("fresh_process",),
     ]
     assert user.said[-1] == "Everything is in place. Starting gazebox."
@@ -222,7 +276,7 @@ def test_a_new_mac_is_taken_from_nothing_to_running_one_step_at_a_time():
 def test_only_one_permission_is_asked_for_at_a_time():
     """macOS drops a request made while another prompt is open, so the user answers before the next one."""
     mac = Machine(**NOTHING_SET_UP)
-    user = User(mac, allow("camera"), allow("input_monitoring"), allow("screen_recording"))
+    user = User(mac, allow("camera"), "", allow("input_monitoring"), allow("screen_recording"))
     assert walk(mac, user)
     requests = [i for i, entry in enumerate(mac.log) if entry[0] == "request"]
     assert len(requests) == 3
@@ -234,16 +288,53 @@ def test_only_one_permission_is_asked_for_at_a_time():
 def test_every_wait_says_what_it_is_for_and_takes_s_and_q():
     mac = Machine(**NOTHING_SET_UP)
     mac.calibrations, mac.key, mac.downloads = [1, 0], [False, True], [tracker.FaceModelError("no network"), None]
-    user = User(mac, allow("camera"), "", "", allow("input_monitoring"), "", allow("screen_recording"))
+    user = User(mac, allow("camera"), "", "", "", allow("input_monitoring"), "", allow("screen_recording"))
     assert walk(mac, user)
-    assert len(user.asked) == 6
+    assert len(user.asked) == 7
     for prompt in user.asked:
         assert "(s skips this step, q quits)" in prompt and "Enter" in prompt
     assert "macOS is asking about the camera: choose Allow." in user.asked[0]
     assert user.asked[1].startswith("Press Enter to try the download again")
-    assert user.asked[2].startswith("No calibration was saved. Press Enter to try again")
-    assert "macOS is asking about Input Monitoring: choose Open System Settings and switch on Terminal." in user.asked[3]
-    assert user.asked[4].startswith("Press Enter to try the key again")
+    assert user.asked[2].startswith("Press Enter to open the calibration window")
+    assert user.asked[3].startswith("No calibration was saved. Press Enter to try again")
+    assert user.asked[4].startswith(
+        "Input Monitoring is off for Terminal. System Settings is open at System Settings > Privacy & Security > "
+        "Input Monitoring: switch on Terminal there."
+    )
+    assert user.asked[5].startswith("Press Enter to try the key again")
+    assert user.asked[6].startswith("Screen Recording is off for Terminal. System Settings is open at ")
+
+
+@pytest.mark.parametrize(
+    "state, name, title",
+    [
+        # On every run after the one in which macOS asked, with the permission still off. macOS asks
+        # once per app, and for Screen Recording it cannot be read whether that was used up.
+        ({"screen_recording": "denied"}, "screen_recording", "Screen Recording"),
+        # A request that macOS is reported to answer with no prompt at all on its newest version.
+        ({"input_monitoring": "not_asked"}, "input_monitoring", "Input Monitoring"),
+    ],
+)
+def test_the_walk_does_not_say_that_macos_is_asking_when_it_cannot_know_that(state, name, title):
+    mac = Machine(**state)
+    user = User(mac, "q")
+    assert walk(mac, user) is False
+    # The request is made, for the time it does bring the prompt up, and the page is opened in the same pass.
+    assert did(mac) == [("request", name), ("open", name)]
+    [prompt] = user.asked
+    assert "macOS is asking" not in user.heard
+    assert prompt.startswith(f"{title} is off for Terminal. System Settings is open at System Settings > ")
+    assert "switch on Terminal there. If macOS shows a prompt as well, choose Open System Settings in it." in prompt
+    assert prompt.endswith("Then press Enter here (s skips this step, q quits):")
+
+
+def test_a_request_that_macos_answers_with_yes_asks_the_user_nothing():
+    """The call says whether the permission is there. When it is, there is no prompt and nothing to switch on."""
+    mac = Machine(screen_recording="denied")  # as this process read it when it started
+    mac.requests, mac.fresh_screen_recording = [setup.GRANTED], "granted"
+    user = User(mac)
+    assert walk(mac, user) is True
+    assert did(mac) == [("request", "screen_recording"), ("fresh_process",)] and user.asked == []
 
 
 def test_a_denied_camera_opens_its_page_once_and_then_says_how_to_carry_on():
@@ -278,12 +369,12 @@ def test_an_app_that_cannot_ask_for_the_camera_is_named_as_the_problem():
 
 def test_q_stops_and_the_next_run_carries_on_from_the_same_step():
     mac = Machine(**NOTHING_SET_UP)
-    user = User(mac, allow("camera"), "q")
+    user = User(mac, allow("camera"), "", "q")
     assert walk(mac, user) is False
     assert user.said[-1] == "Stopped. Run `gazebox` again and it carries on from here."
-    assert did(mac)[-1] == ("request", "input_monitoring")
+    assert did(mac)[-2:] == [("request", "input_monitoring"), ("open", "input_monitoring")]
 
-    # A new terminal, a new process: nothing is remembered, and nothing needs to be.
+    # A new terminal, a new process: the steps are worked out afresh from what the Mac says.
     mac.log.clear()
     again = User(mac, allow("input_monitoring"), allow("screen_recording"))
     assert walk(mac, again) is True
@@ -292,23 +383,81 @@ def test_q_stops_and_the_next_run_carries_on_from_the_same_step():
 
 
 def test_s_skips_a_step_and_says_what_that_costs():
-    mac = Machine(**NOTHING_SET_UP)
-    mac.downloads, mac.calibrations = [tracker.FaceModelError("no network")], [1]
-    user = User(mac, "s", "s", "s", "s", "s")
+    mac = Machine(camera="not_asked", input_monitoring="not_asked", screen_recording="denied")
+    user = User(mac, "s", "s", "s")
     assert walk(mac, user) is True  # the user's call; the app then says what it cannot do
     assert user.said[-1] == "Starting gazebox without what was skipped."
     assert did(mac) == [
-        ("request", "camera"), ("download",), ("calibrate", 1), ("request", "input_monitoring"),
-        ("request", "screen_recording"),
+        ("request", "camera"), ("request", "input_monitoring"), ("open", "input_monitoring"),
+        ("request", "screen_recording"), ("open", "screen_recording"),
     ]  # fmt: skip
     for cost in (
         "Skipped. Without the camera there is no gaze to follow.",
-        "Skipped. gazebox cannot track your gaze without the face model.",
         "Skipped. The hold key may do nothing.",
         "Skipped. Captures may show only the desktop picture.",
     ):
         assert cost in user.said
     assert ("key_test", setup.KEY_TEST_S) not in mac.log  # no key to try while its permission is off
+
+
+def test_s_at_the_face_model_goes_on_to_the_permissions_and_tries_no_second_download():
+    """Calibration needs the model, so it is passed over too. The rest can be set up while offline."""
+    mac = Machine(**NOTHING_SET_UP)
+    mac.downloads = [tracker.FaceModelError("could not download the face model: no network.")]
+    user = User(mac, allow("camera"), "s", allow("input_monitoring"), allow("screen_recording"))
+    assert walk(mac, user) is False  # nothing to start with: the app would only try the download again
+    assert did(mac) == [
+        ("request", "camera"), ("download",),
+        ("request", "input_monitoring"), ("open", "input_monitoring"), ("key_test", setup.KEY_TEST_S),
+        ("request", "screen_recording"), ("open", "screen_recording"),
+    ]  # fmt: skip
+    assert "Skipped. gazebox cannot track your gaze without the face model." in user.said
+    assert user.said[-1] == (
+        "gazebox cannot start without the face model. Run `gazebox` again when the download can work: "
+        "it carries on from here."
+    )
+    assert not any(text.startswith("\nCalibration: ") for text in user.said)
+
+
+def test_the_calibration_window_waits_for_enter_and_s_there_opens_no_window():
+    # A calibration for another screen, as on the day the Mac is plugged into a monitor: the user may well
+    # want to get on with the one they have.
+    mac = Machine(calibration=dict(CALIBRATION, current_screen=[1728, 1117], for_this_screen=False))
+    user = User(mac, "s")
+    assert walk(mac, user) is True
+    assert did(mac) == [] and "Skipped." in user.said
+    assert user.said[-1] == "Starting gazebox without what was skipped."
+    [prompt] = user.asked
+    assert prompt == "Press Enter to open the calibration window (s skips this step, q quits):"
+    # What the window is and how long it takes is said before the wait, not while the window covers it.
+    assert user.said[0].startswith("\nCalibration: The calibration on disk was made for a 1440 x 900 screen")
+
+    # With no calibration at all there is nothing to start with, and the walk says so itself.
+    mac = Machine(calibration=NO_CALIBRATION)
+    user = User(mac, "s")
+    assert walk(mac, user) is False and did(mac) == []
+    assert user.said[-1] == (
+        "gazebox cannot start without a calibration. Run `gazebox` again and it takes you through one."
+    )
+
+    # q there quits, and no window was opened either.
+    mac = Machine(calibration=NO_CALIBRATION)
+    user = User(mac, "q")
+    assert walk(mac, user) is False and did(mac) == [] and user.said[-1] == setup.STOPPED
+
+
+def test_a_calibration_that_failed_is_tried_again_on_one_enter():
+    mac = Machine(calibration=NO_CALIBRATION)
+    mac.calibrations = [1, 1, 0]
+    user = User(mac, "", "", "")
+    assert walk(mac, user) is True
+    assert did(mac) == [("calibrate", 1), ("calibrate", 1), ("calibrate", 0)]
+    assert [prompt.split(" (")[0] for prompt in user.asked] == [
+        "Press Enter to open the calibration window",
+        "No calibration was saved. Press Enter to try again",
+        "No calibration was saved. Press Enter to try again",
+    ]
+    assert sum(text.startswith("\nCalibration: ") for text in user.said) == 1  # explained once
 
 
 def test_with_everything_in_place_the_walk_says_nothing_and_asks_nothing():
@@ -336,7 +485,7 @@ def test_a_key_that_is_not_heard_says_why_and_can_be_tried_again():
     mac.blocked = None
     user = User(mac, allow("input_monitoring"), "", "")
     assert walk(mac, user, settings=config.Settings(hotkey="f13")) is True
-    assert [entry[0] for entry in did(mac)] == ["request", "key_test", "key_test", "key_test"]
+    assert [entry[0] for entry in did(mac)] == ["request", "open", "key_test", "key_test", "key_test"]
     assert any(
         text.startswith("gazebox did not see F13. If Input Monitoring was switched on just now, quit Terminal")
         for text in user.said
@@ -360,26 +509,91 @@ def test_s_or_q_typed_while_the_key_is_waited_for_is_taken_at_once(typed, starts
     assert ("Skipped." in user.said) is starts and (user.said[-1] == setup.STOPPED) is not starts
 
 
+def test_the_key_is_tried_on_the_run_after_the_restart_the_walk_asked_for():
+    """Switching Input Monitoring on usually takes effect only once the terminal app has been restarted.
+
+    So the first trial fails, the walk says to quit the app and run gazebox
+    again, and the run after that is the one in which the key can be heard.
+    """
+    mac = Machine(input_monitoring="not_asked")
+    mac.key = [False]
+    user = User(mac, allow("input_monitoring"), "q")
+    assert walk(mac, user) is False
+    assert any("quit Terminal, open it again and run `gazebox`: it carries on from here" in text for text in user.said)
+
+    # The new terminal: every permission reads as on, and the trial of the key is still owed.
+    mac.log.clear()
+    mac.key = [True]
+    after_restart = User(mac)
+    assert walk(mac, after_restart) is True
+    assert did(mac) == [("key_test", setup.KEY_TEST_S)]
+    assert "Heard right Option." in after_restart.said and after_restart.asked == []
+    assert after_restart.said[-1] == "Everything is in place. Starting gazebox."
+
+    # Heard once, and that is the end of it: the next start asks nothing.
+    mac.log.clear()
+    later = User(mac)
+    assert walk(mac, later) is True and mac.log == [] and later.said == []
+
+
+def test_the_trial_of_the_key_stays_owed_until_it_is_heard_or_passed_over():
+    # The terminal app is quit while the walk waits at the page in System Settings, as macOS offers to do.
+    mac = Machine(input_monitoring="not_asked")
+    assert walk(mac, User(mac, "q")) is False
+    assert mac.state["hotkey"]["test_due"] is True
+    mac.state["input_monitoring"] = "granted"  # switched on by then
+    # q at the trial leaves it owed; s settles it, as the user's choice.
+    mac.key = ["q"]
+    assert walk(mac, User(mac)) is False and mac.state["hotkey"]["test_due"] is True
+    mac.key = ["s"]
+    user = User(mac)
+    assert walk(mac, user) is True and mac.state["hotkey"]["test_due"] is False
+    assert user.said[-1] == "Starting gazebox without what was skipped."
+    mac.log.clear()
+    assert walk(mac, User(mac)) is True and mac.log == []
+
+
+def test_on_a_mac_where_everything_was_in_place_already_the_key_is_not_tried():
+    """Only the walk's own dealing with Input Monitoring makes it owe the trial. A setup that works is left alone."""
+    mac = Machine()
+    assert walk(mac, User(mac)) is True
+    assert mac.log == [] and mac.state["hotkey"]["test_due"] is False
+
+
+def test_gazebox_setup_tries_the_key_once_even_where_the_trial_cannot_be_recorded():
+    mac = Machine()
+    mac.set_key_test_due = lambda due: None  # a data directory that cannot be written
+    user = User(mac)
+    assert walk(mac, user, thorough=True) is True
+    assert did(mac) == [("key_test", setup.KEY_TEST_S)]
+    # And when the walk has just dealt with Input Monitoring, the same holds without the note.
+    mac = Machine(input_monitoring="denied")
+    mac.set_key_test_due = lambda due: None
+    assert walk(mac, User(mac, allow("input_monitoring"))) is True
+    assert did(mac) == [("open", "input_monitoring"), ("key_test", setup.KEY_TEST_S)]
+
+
 def test_screen_recording_is_read_from_a_new_process_once_it_has_been_dealt_with():
     """This process's own answer is fixed for as long as it lives."""
     mac = Machine(screen_recording="denied")
     user = User(mac, "", lambda machine: setattr(machine, "fresh_screen_recording", "granted") or "")
     assert walk(mac, user) is True
     assert did(mac) == [
-        ("request", "screen_recording"), ("fresh_process",), ("open", "screen_recording"), ("fresh_process",),
+        ("request", "screen_recording"), ("open", "screen_recording"), ("fresh_process",), ("fresh_process",),
     ]  # fmt: skip
     assert mac.state["screen_recording"] == "denied"  # and still it started: the new process said yes
-    assert "Screen Recording is off for Terminal." in user.asked[1]
-    assert "Screen & System Audio Recording" in user.asked[1]
+    assert "Screen Recording is off for Terminal." in user.asked[0]
+    assert "Screen & System Audio Recording" in user.asked[0]
+    assert user.asked[1].startswith("Screen Recording still reads as off for Terminal. If you have switched it on,")
 
 
 def test_a_calibration_that_was_just_made_is_not_asked_for_twice():
     """Even when the next look says it is for another screen: one calibration a run is enough."""
     mac = Machine(calibration=dict(CALIBRATION, current_screen=[1728, 1117], for_this_screen=False))
     mac.calibrate = lambda: mac.log.append(("calibrate", 0)) or 0  # saved, and the sizes still disagree
-    user = User(mac)
+    user = User(mac, "")
     assert walk(mac, user) is True
-    assert mac.log == [("calibrate", 0)]
+    assert did(mac) == [("calibrate", 0)]
     intro = next(text for text in user.said if text.startswith("\nCalibration: "))
     assert "was made for a 1440 x 900 screen, and this one is 1728 x 1117." in intro
     assert "press Space in it and follow 17 dots" in intro and "Esc leaves it" in intro
@@ -388,8 +602,8 @@ def test_a_calibration_that_was_just_made_is_not_asked_for_twice():
 def test_a_calibration_that_cannot_be_read_is_replaced():
     problem = "/c/calibration.json cannot be used (calibration file is from another gazebox version; recalibrate)"
     mac = Machine(calibration=dict(CALIBRATION, usable=False, problem=problem))
-    user = User(mac)
-    assert walk(mac, user) is True and mac.log == [("calibrate", 0)]
+    user = User(mac, "")
+    assert walk(mac, user) is True and did(mac) == [("calibrate", 0)]
     assert any(f"The calibration on disk cannot be used: {problem}." in text for text in user.said)
 
 
@@ -457,21 +671,35 @@ def test_requests_use_the_calls_that_show_the_prompt_and_wait_for_nobody(monkeyp
     quartz.CGRequestScreenCaptureAccess = lambda: calls.append("screen") or False
     monkeypatch.setitem(sys.modules, "Quartz", quartz)
     monkeypatch.setattr(tracker, "request_camera_access", lambda wait_s=0.0: calls.append(("camera", wait_s)) or True)
-    assert setup.request_permission("input_monitoring") is True and calls == ["listen"]
-    assert setup.request_permission("screen_recording") is True and calls == ["listen", "screen"]
-    assert setup.request_permission("camera") is True and calls[-1][0] == "camera" and calls[-1][1] < 1
-    assert setup.request_permission("accessibility") is False and len(calls) == 3  # gazebox never asks for it
+    assert setup.request_permission("input_monitoring") == setup.ASKED and calls == ["listen"]
+    assert setup.request_permission("screen_recording") == setup.ASKED and calls == ["listen", "screen"]
+    assert setup.request_permission("camera") == setup.ASKED and calls[-1][0] == "camera" and calls[-1][1] < 1
+    assert setup.request_permission("accessibility") is None and len(calls) == 3  # gazebox never asks for it
+
+
+def test_a_request_passes_on_that_macos_says_the_permission_is_there(monkeypatch):
+    """Both calls answer with whether the app has the permission. Yes means no prompt and nothing to do."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+    quartz = types.ModuleType("Quartz")
+    quartz.CGRequestListenEventAccess = lambda: True
+    quartz.CGRequestScreenCaptureAccess = lambda: True
+    monkeypatch.setitem(sys.modules, "Quartz", quartz)
+    assert setup.request_permission("input_monitoring") == setup.GRANTED == "granted"
+    assert setup.request_permission("screen_recording") == setup.GRANTED
+    assert setup.ASKED != setup.GRANTED and setup.ASKED  # "asked" must not read as "could not be asked"
 
 
 def test_a_request_that_cannot_be_made_is_reported_and_never_raises(monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
-    assert [setup.request_permission(name) for name in setup.REQUIRED_PERMISSIONS] == [False, False, False]
+    assert [setup.request_permission(name) for name in setup.REQUIRED_PERMISSIONS] == [None, None, None]
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setitem(sys.modules, "Quartz", None)  # no pyobjc
-    assert setup.request_permission("screen_recording") is False
+    assert setup.request_permission("screen_recording") is None
     quartz = types.ModuleType("Quartz")  # an older macOS without the call
     monkeypatch.setitem(sys.modules, "Quartz", quartz)
-    assert setup.request_permission("input_monitoring") is False
+    assert setup.request_permission("input_monitoring") is None
+    monkeypatch.setattr(tracker, "request_camera_access", lambda wait_s=0.0: False)
+    assert setup.request_permission("camera") is None
 
 
 # ---- trying the key ---------------------------------------------------------------------
@@ -655,9 +883,105 @@ def test_report_on_a_mac_that_is_set_up(mac):
     assert report["face_model"] == {"path": str(config.face_model_path()), "present": True}
     assert report["hotkey"] == {
         "key": "alt_r", "label": "right Option", "backend": "pynput", "can_listen": True, "problem": None,
+        "test_due": False,
     }  # fmt: skip
     assert report["skydive"] == {"installed": False, "running": False}
     assert report["running_pid"] is None and report["data_dir"] == str(config.home())
+
+
+def test_a_trial_of_the_key_that_is_owed_is_kept_in_a_file_and_read_into_the_report(mac):
+    everything_in_place()
+    assert setup.key_test_due() is False and not config.key_test_path().exists()
+    setup.set_key_test_due(True)
+    assert config.key_test_path().exists() and config.key_test_path().parent == config.home()
+    setup.set_key_test_due(True)  # twice is the same as once
+    report = setup.report()
+    assert report["hotkey"]["test_due"] is True and report["hotkey"]["can_listen"] is True
+    # Not ready, and `gazebox` is what deals with it.
+    assert report["missing"] == ["key_test"] and report["ready"] is False
+    text = setup.doctor_text(report)
+    assert "  todo hold key: alt_r (right Option) has not been heard yet. Run `gazebox` and it tries the key." in text
+    assert text.endswith("Not ready yet. Run `gazebox` and it takes you through what is missing.")
+    # While the permission is off, that is the line to act on.
+    mac.summary["input_monitoring"] = "denied"
+    report = setup.report()
+    assert report["missing"] == ["input_monitoring"]
+    assert "cannot be heard until Input Monitoring is on" in setup.doctor_text(report)
+    mac.summary["input_monitoring"] = "granted"
+
+    setup.set_key_test_due(False)
+    assert not config.key_test_path().exists() and setup.report()["ready"] is True
+    setup.set_key_test_due(False)  # nothing to remove, and no error
+
+
+def test_a_data_directory_that_cannot_be_written_costs_only_the_note_about_the_key(monkeypatch, tmp_path):
+    blocked = tmp_path / "a-file"
+    blocked.write_text("in the way")
+    monkeypatch.setenv("GAZEBOX_HOME", str(blocked / "below"))
+    setup.set_key_test_due(True)  # no error
+    assert setup.key_test_due() is False
+    setup.set_key_test_due(False)
+
+
+def test_the_walk_keeps_its_note_about_the_key_where_the_report_reads_it(monkeypatch):
+    system = setup.System(config.Settings())
+    REAL_SYSTEM["set_key_test_due"](system, True)
+    assert setup.key_test_due() is True
+    REAL_SYSTEM["set_key_test_due"](system, False)
+    assert setup.key_test_due() is False
+
+
+# ---- calibrating from the walk-through ----------------------------------------------------
+
+
+def test_the_walk_calibrates_in_a_process_of_its_own(monkeypatch):
+    """The walk goes on in the terminal afterwards, so the window must not belong to this process.
+
+    A window opened here turns this process into an app in the Dock, and when
+    the window has closed that app still has the keyboard: the terminal would
+    wait for an Enter it cannot get. A child process that ends gives the
+    keyboard back, as `gazebox calibrate` typed by hand always has.
+    """
+    ran = []
+
+    def run(cmd, **kwargs):
+        ran.append((cmd, kwargs))
+        return types.SimpleNamespace(returncode=0 if len(ran) == 1 else 1)
+
+    monkeypatch.setattr(setup.subprocess, "run", run)
+    monkeypatch.setattr("gazebox.calibration.run_calibration_window", lambda *a, **k: pytest.fail("in this process"))
+    system = setup.System(config.Settings(camera_index=2))
+    assert REAL_SYSTEM["calibrate"](system) == 0  # a calibration was saved
+    assert REAL_SYSTEM["calibrate"](system) == 1  # the window was left with Esc, or the fit failed
+    assert [cmd for cmd, _ in ran] == [[sys.executable, "-m", "gazebox", "calibrate", "--camera", "2"]] * 2
+    # It draws on the screen and prints its result in this terminal: nothing of it is captured.
+    assert all("capture_output" not in kwargs and "stdout" not in kwargs for _, kwargs in ran)
+
+
+def test_a_calibration_that_cannot_be_started_counts_as_not_saved(monkeypatch, capsys):
+    def run(cmd, **kwargs):
+        raise OSError("no such interpreter")
+
+    monkeypatch.setattr(setup.subprocess, "run", run)
+    assert setup.calibrate_in_child(0) == 1
+    assert capsys.readouterr().out == "The calibration could not be started (no such interpreter).\n"
+
+
+def test_the_calibrate_command_the_child_runs_exists():
+    from gazebox import cli
+
+    args = cli.build_parser(config.Settings(), {}).parse_args(["calibrate", "--camera", "2"])
+    assert args.cmd == "calibrate" and args.camera == 2 and args.record is False
+
+
+def test_the_child_really_is_gazebox_calibrate_and_its_exit_code_comes_back(monkeypatch, tmp_path, capfd):
+    """A real child process, stopped before it reaches a camera: it is told of a face model that is not there."""
+    monkeypatch.setenv(config.FACE_MODEL_ENV, str(tmp_path / "no-such.task"))
+    assert setup.calibrate_in_child(0) == 1
+    err = capfd.readouterr().err
+    assert f"gazebox: {config.FACE_MODEL_ENV} is set to {tmp_path / 'no-such.task'}, and there is no such file." in err
+    assert "Traceback" not in err
+    assert not config.calibration_path().exists()
 
 
 def test_accessibility_being_off_does_not_stand_in_the_way(mac):
@@ -1017,18 +1341,19 @@ def test_load_calibration_gives_the_model_or_the_reason():
 
 def test_a_request_that_cannot_be_made_does_not_leave_the_user_waiting_for_a_prompt():
     mac = Machine(**NOTHING_SET_UP)
-    mac.request = lambda name: mac.log.append(("request", name)) and False  # pyobjc has no such call here
-    user = User(mac, allow("input_monitoring"), allow("screen_recording"))
+    mac.request = lambda name: mac.log.append(("request", name)) and None  # pyobjc has no such call here
+    user = User(mac, "", allow("input_monitoring"), allow("screen_recording"))
     assert walk(mac, user) is True
     # The camera is left to OpenCV, which asks when the calibration opens it. The others go to their pages.
     assert did(mac) == [
         ("request", "camera"), ("download",), ("calibrate", 0),
         ("request", "input_monitoring"), ("open", "input_monitoring"), ("key_test", setup.KEY_TEST_S),
-        ("request", "screen_recording"), ("fresh_process",), ("open", "screen_recording"),
+        ("request", "screen_recording"), ("open", "screen_recording"),
     ]  # fmt: skip
     assert "gazebox could not ask macOS for the camera itself. macOS asks when the camera is opened." in user.said
-    assert not any("macOS is asking about" in prompt for prompt in user.asked)
-    assert all("is off for Terminal." in prompt for prompt in user.asked)
+    # Nothing was asked of macOS, so no prompt of its own is mentioned, not even as a maybe.
+    assert "macOS is asking" not in user.heard and "If macOS shows a prompt" not in user.heard
+    assert all("is off for Terminal." in prompt for prompt in user.asked[1:])
 
 
 def test_the_doctor_names_the_key_the_way_it_is_set_and_the_way_it_is_printed_on_the_keyboard():

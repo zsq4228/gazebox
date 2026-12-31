@@ -2070,6 +2070,29 @@ def test_a_listener_that_ends_while_gazebox_runs_is_reported_the_same_way(monkey
     assert capsys.readouterr().out == ""  # once
 
 
+def test_a_listener_that_ends_during_a_hold_drops_the_hold_and_shows_why(monkeypatch, qt_app, model, capsys):
+    """The key-up that would end the hold cannot arrive, so the box must not go on following the eyes."""
+    from gazebox import hotkey
+
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    look_and_hold(a, 400, 400)
+    assert a.machine.selecting and a.state.box is not None
+    capsys.readouterr()
+
+    a.listener.problem = hotkey.LISTENER_ENDED
+    a.clock.t += 0.1
+    a.step()
+    assert capsys.readouterr().out == hotkey.LISTENER_ENDED + "\n"
+    assert not a.machine.holding and a.state.box is None
+    assert a.state.status == "gazebox no longer hears the hold key: its key listener has stopped."
+    # It stays up as long as it does when nothing was held, and no selection comes of the hold.
+    wait(a, app_mod.PROBLEM_S - 0.5)
+    assert a.state.status.startswith("gazebox no longer hears the hold key") and a.state.box is None
+    wait(a, 1.0)
+    assert a.state.status == "" and latest_selection() is None
+
+
 def test_a_camera_error_is_what_a_hold_shows_in_place_of_a_guess(monkeypatch, qt_app, model, capsys):
     a = make_app(monkeypatch, qt_app, model)
     error = "Camera access is off for Terminal.\nTurn it on in System Settings > Privacy & Security > Camera."
@@ -2601,6 +2624,40 @@ def test_run_app_hides_the_dock_icon_only_as_a_menu_bar_app(running):
     assert "dock_hidden" not in running.seen  # no menu: a program in the terminal, with its icon in the Dock
     assert running(config.Settings(recenter="off", menu_bar=True)) == 0
     assert running.seen["dock_hidden"] is True
+
+
+def test_run_app_hides_the_dock_icon_after_the_application_object_is_there_and_before_the_app(running, monkeypatch):
+    """Qt puts the icon in the Dock when it makes the application object, so hiding it earlier is undone."""
+    from gazebox import macos
+
+    order = []
+    real = QtWidgets.QApplication
+
+    class Application:
+        """Stands in for the class as run_app imports it, and notes when it is asked for the object."""
+
+        def instance(self):
+            order.append("application object")
+            return real.instance()
+
+        def __call__(self, argv):
+            order.append("application object")
+            return real.instance() or real(argv)
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+    made = app_mod.GazeboxApp.__init__
+
+    def make(self, *args, **kwargs):
+        order.append("app")
+        made(self, *args, **kwargs)
+
+    monkeypatch.setattr(QtWidgets, "QApplication", Application())
+    monkeypatch.setattr(macos, "hide_dock_icon", lambda: order.append("dock icon hidden"))
+    monkeypatch.setattr(app_mod.GazeboxApp, "__init__", make)
+    assert running(config.Settings(recenter="off", menu_bar=True)) == 0
+    assert order[:3] == ["application object", "dock icon hidden", "app"]
 
 
 def test_run_app_without_a_calibration_says_what_to_run(running, capsys):

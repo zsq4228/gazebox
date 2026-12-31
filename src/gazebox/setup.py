@@ -7,9 +7,11 @@
   other_instance(), write_pid(), clear_pid()
                 the pid file that keeps a second gazebox from starting
 
-The walk-through keeps no state between runs. Every time, it reads the system
-afresh and takes the first step that is not met, so it carries on where it
-was after the user quits the terminal to let a permission take effect.
+Every time, the walk-through reads the system afresh and takes the first step
+that is not met, so it carries on where it was after the user quits the
+terminal to let a permission take effect. One thing macOS cannot tell it is
+kept in a file between runs: that the hold key is still to be tried (see
+key_test_due()).
 
 Reading never asks macOS for anything. The requests that can show a system
 prompt are request_permission() and tracker.request_camera_access(), and only
@@ -36,8 +38,9 @@ REQUIRES = f"macOS {MIN_MACOS[0]} or later on Apple silicon"
 
 # The walk-through's steps, in the order it takes them. Calibration needs only
 # the camera, so it comes before the other two permissions: the user sees
-# their own accuracy before being asked for anything more.
-STEPS = ("platform", "camera", "face_model", "calibration", "input_monitoring", "screen_recording")
+# their own accuracy before being asked for anything more. The key is tried
+# as soon as Input Monitoring, which it needs, is on.
+STEPS = ("platform", "camera", "face_model", "calibration", "input_monitoring", "key_test", "screen_recording")
 # The permissions gazebox cannot work without, in the order they are asked for.
 REQUIRED_PERMISSIONS = ("camera", "input_monitoring", "screen_recording")
 PERMISSION_TITLES = {name: pane[1] for name, pane in permissions.PANES.items()}
@@ -62,6 +65,8 @@ SKIPPED = {
 KEY_TEST_S = 20.0
 ASK = "(s skips this step, q quits)"
 STOPPED = "Stopped. Run `gazebox` again and it carries on from here."
+# What request_permission() says came of a request, besides GRANTED and None.
+ASKED = "asked"
 
 
 # ---- the pid file -----------------------------------------------------------------
@@ -124,6 +129,37 @@ def clear_pid() -> None:
             path.unlink()
     except (OSError, ValueError, IndexError):
         pass
+
+
+# ---- the trial of the key that is still owed ------------------------------------------
+
+
+def key_test_due() -> bool:
+    """Whether the walk-through still has to try the hold key.
+
+    It has to from the moment it deals with Input Monitoring until the key is
+    heard or the user passes the trial over. In between, the user is often
+    told to quit the terminal app so that the permission takes effect, and
+    the run after that finds the permission on and nothing to do. macOS has
+    no record of whether the key ever came through, so a file is the record.
+    """
+    try:
+        return config.key_test_path().exists()
+    except OSError:
+        return False
+
+
+def set_key_test_due(due: bool) -> None:
+    """Make a note that the hold key is still to be tried, or take the note away."""
+    try:
+        path = config.key_test_path()
+        if due:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass  # without the note the key is tried in this run and not in the next
 
 
 # ---- facts ------------------------------------------------------------------------
@@ -222,7 +258,11 @@ def calibration_facts(screen: tuple[int, int] | None, now: float | None = None) 
 
 
 def hotkey_facts(settings: config.Settings, input_monitoring: str) -> dict:
-    """The hold key and whether it can be listened for, going by the settings and the Input Monitoring answer."""
+    """The hold key and whether it can be listened for, going by the settings and the Input Monitoring answer.
+
+    `can_listen` is what macOS allows; whether the key in fact comes through
+    only a trial shows, and `test_due` says that the walk-through owes one.
+    """
     from gazebox import hotkey, hotkey_quartz
 
     problem = None
@@ -245,6 +285,7 @@ def hotkey_facts(settings: config.Settings, input_monitoring: str) -> dict:
         "backend": settings.hotkey_backend,
         "can_listen": can_listen,
         "problem": problem,
+        "test_due": key_test_due(),
     }
 
 
@@ -323,29 +364,35 @@ def _off(status: str) -> bool:
 def unmet(report: dict) -> list[str]:
     """The steps of STEPS that are not met in `report`, in order."""
     calibration = report["calibration"]
+    input_monitoring_off = _off(report["input_monitoring"])
     missing = {
         "platform": not report.get("supported", True),
         "camera": _off(report["camera"]),
         "face_model": not report["face_model"]["present"],
         "calibration": not calibration["usable"] or calibration["for_this_screen"] is False,
-        "input_monitoring": _off(report["input_monitoring"]),
+        "input_monitoring": input_monitoring_off,
+        # There is no key to try before its permission is on: until then the permission is the step.
+        "key_test": bool(report["hotkey"].get("test_due")) and not input_monitoring_off,
         "screen_recording": _off(report["screen_recording"]),
     }
     return [step for step in STEPS if missing[step]]
 
 
 def next_step(report: dict, skipped: Collection[str] = (), requested: Collection[str] = ()) -> tuple[str, str] | None:
-    """What the walk-through does next: (step, action), or None when gazebox can start.
+    """What the walk-through does next: (step, action), or None when it has nothing left to do.
 
-    `skipped` are the steps the user chose to pass over and `requested` the
-    permissions macOS has been asked for in this run. The actions:
+    `skipped` are the steps to pass over (the user's choice, or dealt with
+    in this run) and `requested` the permissions macOS has been asked for in
+    this run. The actions:
 
       "notice"     say that this machine is not what gazebox is made for, and go on
-      "request"    ask macOS for the permission, which makes it show its prompt
+      "request"    ask macOS for the permission; it shows its prompt if it
+                   never has for this app
       "settings"   send the user to the permission's page in System Settings;
                    macOS prompts once only, so after that the page is the way
       "download"   fetch the face model
       "calibrate"  open the calibration window
+      "listen"     ask the user to hold the key, and see that it is heard
     """
     for step in unmet(report):
         if step in skipped:
@@ -355,12 +402,35 @@ def next_step(report: dict, skipped: Collection[str] = (), requested: Collection
         if step == "face_model":
             return step, "download"
         if step == "calibration":
+            if not report["face_model"]["present"]:
+                # The window cannot follow a face without the model, which was
+                # passed over: it would only try the same download once more.
+                continue
             return step, "calibrate"
+        if step == "key_test":
+            return step, "listen"
         status = report[step]
         # macOS says "not asked" for the camera and for Input Monitoring. For
-        # Screen Recording it only says no, so the first no is taken for it.
+        # Screen Recording it only says no, so every no might be the first.
         never_asked = status == NOT_ASKED or (step == "screen_recording" and status == DENIED)
         return step, "request" if never_asked and step not in requested else "settings"
+    return None
+
+
+def cannot_start(report: dict) -> str | None:
+    """What gazebox cannot start without, as a line for the user; None when it can start.
+
+    The walk-through comes to its end with one of these missing only when
+    the user passed the step over. Whatever else was passed over, the app
+    starts without and says itself what it cannot do.
+    """
+    if not report["face_model"]["present"]:
+        return (
+            "gazebox cannot start without the face model. Run `gazebox` again when the download can work: "
+            "it carries on from here."
+        )
+    if not report["calibration"]["usable"]:
+        return "gazebox cannot start without a calibration. Run `gazebox` again and it takes you through one."
     return None
 
 
@@ -446,6 +516,8 @@ def doctor_lines(report: dict) -> list[tuple[str, str]]:
         lines.append(("FAIL", f"hold key: {key['problem']}"))
     elif key["can_listen"] is False:
         lines.append(("todo", f"hold key: {name} cannot be heard until Input Monitoring is on"))
+    elif key.get("test_due"):
+        lines.append(("todo", f"hold key: {name} has not been heard yet. Run `gazebox` and it tries the key."))
     elif key["can_listen"]:
         lines.append(("ok", f"hold key: {name} can be heard, with {listener}"))
     else:
@@ -516,8 +588,13 @@ def first_missing_permission(report: dict) -> str | None:
 # ---- what the walk-through does to the machine ----------------------------------------
 
 
-def request_permission(name: str) -> bool:
-    """Ask macOS for a permission, which shows its prompt the first time only. False when it could not be asked.
+def request_permission(name: str) -> str | None:
+    """Ask macOS for a permission, which shows its prompt the first time only. What came of it:
+
+      GRANTED  macOS says the permission is there, so it shows nothing
+      ASKED    the request was made. macOS shows its prompt if it never has
+               for this app, and does not say whether it did
+      None     it could not be asked
 
     It does not wait for the user: the answer is read afterwards with the
     probes in gazebox.permissions. Call it from the main thread, and for one
@@ -525,24 +602,25 @@ def request_permission(name: str) -> bool:
     prompt is open.
     """
     if sys.platform != "darwin":
-        return False
+        return None
     try:
         if name == "camera":
             from gazebox import tracker
 
             # A moment for the run loop, in which the prompt gets on screen.
-            return tracker.request_camera_access(wait_s=0.3)
+            return ASKED if tracker.request_camera_access(wait_s=0.3) else None
         import Quartz
 
+        # Both calls answer with whether the app has the permission.
         if name == "input_monitoring":
-            Quartz.CGRequestListenEventAccess()
+            granted = Quartz.CGRequestListenEventAccess()
         elif name == "screen_recording":
-            Quartz.CGRequestScreenCaptureAccess()
+            granted = Quartz.CGRequestScreenCaptureAccess()
         else:
-            return False
+            return None
     except Exception:
-        return False
-    return True
+        return None
+    return GRANTED if granted else ASKED
 
 
 def _answer(typed: str) -> str:
@@ -620,6 +698,25 @@ def screen_recording_now() -> str:
         return permissions.screen_recording()
 
 
+def calibrate_in_child(camera_index: int) -> int:
+    """Run `gazebox calibrate` in a process of its own. 0 when it saved a calibration.
+
+    The walk-through goes on in the terminal afterwards, so the window must
+    not belong to this process: opening one turns the process into an app in
+    the Dock, and when the window has closed that app still has the keyboard
+    and runs no event loop, while the terminal waits for an Enter that cannot
+    reach it. When a child process ends, macOS hands the keyboard back to
+    the terminal. The child draws on the screen and prints its result here.
+    """
+    cmd = [sys.executable, "-m", "gazebox", "calibrate", "--camera", str(camera_index)]
+    try:
+        sys.stdout.flush()  # what was said so far goes out before what the child prints
+        return subprocess.run(cmd).returncode
+    except OSError as e:
+        print(f"The calibration could not be started ({e}).")
+        return 1
+
+
 class System:
     """What the walk-through reads from the machine and does to it. The tests put stand-ins in its place."""
 
@@ -629,7 +726,7 @@ class System:
     def report(self) -> dict:
         return report(self.settings, try_camera=False)
 
-    def request(self, name: str) -> bool:
+    def request(self, name: str) -> str | None:
         return request_permission(name)
 
     def open_settings(self, name: str) -> bool:
@@ -641,9 +738,10 @@ class System:
         ensure_face_model()
 
     def calibrate(self) -> int:
-        from gazebox.calibration import run_calibration_window
+        return calibrate_in_child(self.settings.camera_index)
 
-        return run_calibration_window(self.settings.camera_index)
+    def set_key_test_due(self, due: bool) -> None:
+        set_key_test_due(due)
 
     def key_heard(self, seconds: float) -> bool | str:
         return key_heard(self.settings, seconds, typed=typed_line)
@@ -706,7 +804,11 @@ class Walk:
         self.requested: set[str] = set()
         self.opened: set[str] = set()
         self.introduced: set[str] = set()
-        self.key_test_due = thorough
+        # The key is to be tried in this run whatever the report says: under
+        # `gazebox setup`, and once this run has dealt with Input Monitoring.
+        # The report says the same from the note set_key_test_due() keeps, but
+        # the note may not have been writable.
+        self.try_key = thorough
         # Once Screen Recording has been dealt with here, this process's own
         # answer about it is out of date and a new process is asked.
         self.screen_recording_stale = False
@@ -731,18 +833,20 @@ class Walk:
             if first and self.thorough:
                 self._say_what_is_in_place(report)
             first = False
+            if self.try_key:
+                report["hotkey"] = dict(report["hotkey"], test_due=True)
             todo = next_step(report, self.skipped | self.done, self.requested)
-            step = todo[0] if todo else None
-            if not _off(report["input_monitoring"]) and self.key_test_due and step in (None, "screen_recording"):
-                step, action = "key_test", "listen"
-            elif todo is None:
+            if todo is None:
+                blocked = cannot_start(report)
+                if blocked:
+                    self.say(blocked)
+                    return False
                 if self.skipped:
                     self.say("Starting gazebox without what was skipped.")
                 elif self.did_something or self.thorough:
                     self.say("Everything is in place. Starting gazebox.")
                 return True
-            else:
-                action = todo[1]
+            step, action = todo
             self.did_something = True
             answer = getattr(self, f"_{step}")(report, action)
             if answer == "q":
@@ -785,28 +889,41 @@ class Walk:
         if name == "screen_recording":
             self.screen_recording_stale = True
         if name == "input_monitoring":
-            self.key_test_due = True
+            # From here on the key is owed a trial, in this run or, when the
+            # terminal app has to be quit first, in the next.
+            self.try_key = True
+            self.system.set_key_test_due(True)
+        prompt = ""
         if action == "request":
             self.requested.add(name)
-            if not self.system.request(name):
-                if name == "camera":
-                    # OpenCV asks in its own way when the camera is first opened, which is in the calibration.
-                    self.say("gazebox could not ask macOS for the camera itself. macOS asks when the camera is opened.")
-                    self.done.add(name)
-                return ""  # for the others: on to the page in System Settings
+            outcome = self.system.request(name)
+            if outcome == GRANTED:
+                return ""  # on after all, macOS says: look again
             if name == "camera":
-                return self.ask(f"macOS is asking about the camera: choose Allow. Then press Enter here {ASK}:")
-            return self.ask(
-                f"macOS is asking about {title}: choose Open System Settings and switch on {host}. "
-                f"Then press Enter here {ASK}:"
-            )
+                # macOS says that it never asked about the camera, so its prompt comes now, unless the
+                # app cannot ask at all, which the next pass says. The prompt has an Allow button,
+                # so the page in System Settings is only for after a no.
+                if outcome:
+                    return self.ask(f"macOS is asking about the camera: choose Allow. Then press Enter here {ASK}:")
+                # OpenCV asks in its own way when the camera is first opened, which is in the calibration.
+                self.say("gazebox could not ask macOS for the camera itself. macOS asks when the camera is opened.")
+                self.done.add(name)
+                return ""
+            # For the other two there is no telling whether a prompt is up. macOS shows it once per
+            # app, cannot say for Screen Recording whether that was used up, and may show none at
+            # all. And all the prompt offers is to open System Settings. So the page is opened
+            # here and now, and the prompt is spoken of as something that may be there.
+            if outcome:
+                prompt = " If macOS shows a prompt as well, choose Open System Settings in it."
         if name == "camera" and report["camera"] == NOT_ASKED:
             # Asked, and macOS showed nothing: an app that does not declare a use for the camera cannot ask.
             self.say(f"If no prompt came up, {host} cannot ask for the camera. Run gazebox from Terminal instead.")
         if name not in self.opened:
             self.opened.add(name)
             where = f"System Settings is open at {page}" if self.system.open_settings(name) else f"Open {page}"
-            return self.ask(f"{title} is off for {host}. {where}: switch on {host} there. Then press Enter here {ASK}:")
+            return self.ask(
+                f"{title} is off for {host}. {where}: switch on {host} there.{prompt} Then press Enter here {ASK}:"
+            )
         return self.ask(
             f"{title} still reads as off for {host}. If you have switched it on, quit {host}, open it again and "
             f"run `gazebox`: it carries on from here. Press Enter to look again {ASK}:"
@@ -832,21 +949,27 @@ class Walk:
         return ""
 
     def _calibration(self, report: dict, action: str) -> str:
-        cal = report["calibration"]
-        if cal["usable"] and cal["for_this_screen"] is False:
-            made_for, now = cal["screen"], cal["current_screen"]
-            why = (
-                f"The calibration on disk was made for a {made_for[0]} x {made_for[1]} screen, "
-                f"and this one is {now[0]} x {now[1]}."
+        if "calibration" not in self.introduced:
+            self.introduced.add("calibration")
+            cal = report["calibration"]
+            if cal["usable"] and cal["for_this_screen"] is False:
+                made_for, now = cal["screen"], cal["current_screen"]
+                why = (
+                    f"The calibration on disk was made for a {made_for[0]} x {made_for[1]} screen, "
+                    f"and this one is {now[0]} x {now[1]}."
+                )
+            elif cal["present"] and not cal["usable"]:
+                why = f"The calibration on disk cannot be used: {cal['problem']}."
+            else:
+                why = "gazebox has to learn what your eyes look like when you look at each part of this screen."
+            self.say(
+                f"\nCalibration: {why}\nIt takes a window that fills the screen: press Space in it and follow "
+                "17 dots with your eyes, for about 30 seconds. Esc leaves it."
             )
-        elif cal["present"] and not cal["usable"]:
-            why = f"The calibration on disk cannot be used: {cal['problem']}."
-        else:
-            why = "gazebox has to learn what your eyes look like when you look at each part of this screen."
-        self.say(
-            f"\nCalibration: {why}\nA window opens: press Space in it and follow 17 dots with your eyes, "
-            "for about 30 seconds. Esc leaves it."
-        )
+            # The window covers the terminal, so this is the place to read the lines above, or to say no.
+            answer = self.ask(f"Press Enter to open the calibration window {ASK}:")
+            if answer:
+                return answer
         if self.system.calibrate() == 0:
             # One calibration a run, even if the next look still takes the screen for another.
             self.done.add("calibration")
@@ -864,7 +987,8 @@ class Walk:
         heard = self.system.key_heard(KEY_TEST_S)
         if heard is True:
             self.say(f"Heard {key}.")
-            self.key_test_due = False
+            self._key_test_settled()
+            self.done.add("key_test")
             return ""
         if heard in ("s", "q"):  # typed while the key was being waited for
             answer = heard
@@ -880,8 +1004,13 @@ class Walk:
                 )
             answer = self.ask(f"Press Enter to try the key again {ASK}:")
         if answer == "s":
-            self.key_test_due = False
+            self._key_test_settled()  # the user's choice, and not to be asked again on every start
         return answer
+
+    def _key_test_settled(self) -> None:
+        """The key was heard, or the user passed the trial over: it is owed no longer, in this run or the next."""
+        self.try_key = False
+        self.system.set_key_test_due(False)
 
 
 def walk(settings: config.Settings, thorough: bool = False, **stand_ins) -> bool:
