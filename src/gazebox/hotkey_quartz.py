@@ -41,6 +41,9 @@ TAP_DISABLED_BY_USER_INPUT = 0xFFFFFFFF
 
 ESC_KEYCODE = 53
 
+# The setting that selects the pynput listener, for messages that send the user to it.
+USE_PYNPUT = '--hotkey-backend pynput, or hotkey_backend = "pynput" in the config file'
+
 # name: (key code, CGEventFlags mask shared by both sides, this key's
 # device-side bit, the left key's device-side bit). The side bits are the
 # NX_DEVICE...KEYMASK values in IOLLEvent.h.
@@ -91,9 +94,9 @@ def resolve_key(name: str) -> KeySpec:
     if key in _FUNCTION_KEYS:
         return KeySpec(key, _FUNCTION_KEYS[key])
     raise ValueError(
-        f"{name!r} cannot be the hold key with the built-in key listener. "
+        f"{name!r} cannot be the hold key with gazebox's own key listener. "
         "Use right_option, right_command, right_control, right_shift or f1 to f20; "
-        "letters, left-side modifiers and media keys need the pynput listener."
+        f"letters, left-side modifiers and media keys need the pynput listener ({USE_PYNPUT})."
     )
 
 
@@ -176,16 +179,12 @@ def resync(key_is_down: bool, state: TapState) -> list[str]:
 
 
 def _refused_message() -> str:
-    try:
-        from gazebox import permissions
+    from gazebox import permissions
 
-        host = permissions.host_app()["name"]
-    except Exception:
-        host = None
-    host = host or "your terminal app"
+    host = permissions.host_name()
     return (
-        f"gazebox cannot see the hold key. Turn on Input Monitoring for {host} "
-        "(System Settings > Privacy & Security), then start gazebox again. "
+        f"gazebox cannot see the hold key: macOS refused the key listener. Turn on Input Monitoring for {host} "
+        f"in {permissions.settings_path('input_monitoring')}, then start gazebox again. "
         f"If the key still does nothing, quit and reopen {host} first."
     )
 
@@ -212,12 +211,14 @@ class QuartzKeyListener:
             return True
         self.error = None
         if sys.platform != "darwin":
-            self.error = "The built-in key listener only works on macOS."
+            self.error = f"gazebox's own key listener only works on macOS. Use the pynput listener ({USE_PYNPUT})."
             return False
         try:
             import Quartz
         except Exception as e:
-            self.error = f"The built-in key listener could not load ({e}). Use the pynput listener."
+            self.error = (
+                f"gazebox's own key listener could not load ({e}). Use the pynput listener ({USE_PYNPUT})."
+            )
             return False
         self._quartz = Quartz
         try:
@@ -246,9 +247,16 @@ class QuartzKeyListener:
             Quartz.CGEventTapEnable(tap, True)
         except Exception as e:
             self.stop()
-            self.error = f"The built-in key listener could not start ({e}). Use the pynput listener."
+            self.error = (
+                f"gazebox's own key listener could not start ({e}). Use the pynput listener ({USE_PYNPUT})."
+            )
             return False
         return True
+
+    @property
+    def alive(self) -> bool:
+        """Whether the tap is installed."""
+        return self._tap is not None
 
     def stop(self) -> None:
         tap, source, quartz = self._tap, self._source, self._quartz

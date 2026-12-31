@@ -11,9 +11,14 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 keywords = ["eye-tracking", "gaze", "webcam", "mediapipe", "mcp", "hci", "skydive", "codex", "claude", "computer-use"]
+# gazebox runs on macOS, on Apple silicon: MediaPipe publishes its macOS wheels
+# for arm64 only. There is no classifier for a processor, so the ones below
+# say macOS, and `gazebox doctor` says the rest.
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Environment :: MacOS X",
     "Operating System :: MacOS",
+    "Operating System :: MacOS :: MacOS X",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Human Machine Interfaces",
 ]
@@ -22,7 +27,10 @@ dependencies = [
     # MediaPipe pulls in OpenCV (opencv-contrib-python); gazebox uses that cv2 for
     # the camera and PNG encoding, so OpenCV is deliberately not listed again here.
     "mediapipe>=0.10.14",
-    "PySide6>=6.6",
+    # Qt for Python without the add-ons (WebEngine, PDF, 3D and the rest), which
+    # are most of the download. The import name is PySide6 all the same; gazebox
+    # uses QtCore, QtGui and QtWidgets, and the figure script QtSvg, all in here.
+    "PySide6-Essentials>=6.6",
     "mss>=10.2",
     "pynput>=1.8",
     # The standard library reads TOML from Python 3.11 on; 3.10 needs the same parser from PyPI.

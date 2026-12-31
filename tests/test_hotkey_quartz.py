@@ -425,3 +425,54 @@ def test_a_failure_while_installing_the_tap_is_reported_not_raised(quartz):
     assert listener.start() is False
     assert "no run loop" in listener.error
     assert ("invalidate", "tap") in quartz.log
+
+
+def test_every_message_that_points_at_the_pynput_listener_names_the_setting_that_selects_it(quartz, monkeypatch):
+    """ "Use the pynput listener" is no help to someone who does not know there is a setting for it."""
+    setting = '--hotkey-backend pynput, or hotkey_backend = "pynput" in the config file'
+    assert hq.USE_PYNPUT == setting
+    with pytest.raises(ValueError) as refused:
+        resolve_key("a")
+    assert setting in str(refused.value)
+
+    def explode(loop, source, mode):
+        raise RuntimeError("no run loop")
+
+    quartz.CFRunLoopAddSource = explode
+    listener = hq.QuartzKeyListener("alt_r", queue.SimpleQueue())
+    assert listener.start() is False and setting in listener.error
+    monkeypatch.setitem(sys.modules, "Quartz", None)
+    assert listener.start() is False and setting in listener.error
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert listener.start() is False and setting in listener.error
+    # The flag and the key exist under these names.
+    from gazebox import cli, config
+
+    assert "hotkey_backend" in {key.name for key in config.CONFIG_KEYS} and "pynput" in config.HOTKEY_BACKENDS
+    assert cli.FLAGS["hotkey_backend"] == "--hotkey-backend"
+
+
+def test_a_refused_tap_names_the_page_in_system_settings(quartz, monkeypatch):
+    from gazebox import permissions
+
+    quartz.refuse = True
+    monkeypatch.setattr(permissions, "host_app", lambda: {"name": "iTerm", "bundle_id": None, "pid": 1})
+    listener = hq.QuartzKeyListener("alt_r", queue.SimpleQueue())
+    assert listener.start() is False
+    assert "System Settings > Privacy & Security > Input Monitoring" in listener.error
+    assert "quit and reopen iTerm" in listener.error
+
+
+def test_alive_says_whether_the_tap_is_installed(quartz, monkeypatch):
+    from gazebox import permissions
+
+    monkeypatch.setattr(permissions, "host_app", lambda: {"name": "iTerm", "bundle_id": None, "pid": 1})
+    listener = hq.QuartzKeyListener("alt_r", queue.SimpleQueue())
+    assert listener.alive is False
+    listener.start()
+    assert listener.alive is True
+    listener.stop()
+    assert listener.alive is False
+    quartz.refuse = True
+    listener.start()
+    assert listener.alive is False

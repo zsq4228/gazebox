@@ -80,3 +80,62 @@ def test_no_second_conftest_shadows_the_shared_one():
 def test_camera_permission_framework_is_a_macos_only_dependency():
     pyproject = (ROOT / "pyproject.toml").read_text()
     assert re.search(r"pyobjc-framework-AVFoundation\s*;\s*sys_platform\s*==\s*\\?['\"]darwin", pyproject)
+
+
+def uv_tool_step(workflow: str) -> str:
+    steps = re.split(r"^      - ", job(workflow, "macos"), flags=re.M)[1:]
+    return next(step for step in steps if "uv tool install" in step)
+
+
+def test_macos_job_installs_gazebox_as_a_uv_tool_and_runs_that_one(workflow):
+    step = uv_tool_step(workflow)
+    assert 'uv tool install --python 3.12 ".[all]"' in step
+    # The editable install from the first step is on the PATH as well. What is
+    # run here is the tool, by where uv put it.
+    assert 'tool="$(uv tool dir --bin)/gazebox"' in step
+    assert '"$tool" --version' in step and '"$tool" doctor --json > doctor.json' in step
+    # A runner has no camera and no calibration, so the doctor says "not ready" there. That must not end the step.
+    assert re.search(r'doctor --json > doctor\.json \|\| ', step)
+    assert "if: ${{ !cancelled() }}" in step and "continue-on-error" not in step
+    macos = job(workflow, "macos")
+    assert macos.index("GAZEBOX_MAC_GUI") < macos.index("uv tool install") < macos.index("upload-artifact")
+    assert "cp doctor.json smoke-out/" in step  # so that what a real Mac answered can be read afterwards
+
+
+def doctor_check(workflow: str) -> str:
+    """The Python that the workflow runs over doctor.json."""
+    block = re.search(r"python - <<'PY'\n(.*?)\n\s*PY\n", uv_tool_step(workflow), re.S).group(1)
+    lines = block.split("\n")
+    indent = min(len(line) - len(line.lstrip()) for line in lines if line.strip())
+    return "\n".join(line[indent:] for line in lines)
+
+
+def test_the_doctor_check_in_the_workflow_asks_for_a_key_per_permission(workflow):
+    from gazebox import permissions
+
+    check = doctor_check(workflow)
+    compile(check, "ci.yml", "exec")
+    for name in permissions.PANES:
+        assert f'"{name}"' in check
+
+
+def test_the_doctor_check_in_the_workflow_passes_on_what_the_doctor_prints(workflow, monkeypatch, tmp_path, capsys, fake_pynput):
+    """The check is written for a report nobody here has seen from a real Mac, so it is run on a made-up one."""
+    import json
+
+    import made_up_mac
+    from gazebox import cli
+
+    mac = made_up_mac.install(monkeypatch)
+    mac.summary.update(camera="not_asked")  # as on a runner: no camera, and nobody to ask
+    assert cli.main(["doctor", "--json"]) == 1
+    (tmp_path / "doctor.json").write_text(capsys.readouterr().out)
+    monkeypatch.chdir(tmp_path)
+    exec(compile(doctor_check(workflow), "ci.yml", "exec"), {})
+
+    # It does notice a probe that gave no real answer.
+    report = json.loads((tmp_path / "doctor.json").read_text())
+    report["input_monitoring"] = "unknown"
+    (tmp_path / "doctor.json").write_text(json.dumps(report))
+    with pytest.raises(AssertionError):
+        exec(compile(doctor_check(workflow), "ci.yml", "exec"), {})

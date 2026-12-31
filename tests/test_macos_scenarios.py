@@ -116,3 +116,43 @@ def test_the_text_recognition_scenario_runs_to_the_end(scenarios, tmp_path):
     assert "failed" in result["raw_english_first"] and "failed" in result["raw_chinese_first"]
     assert result["chinese_read"] == {"english_first": None, "chinese_first": None}
     assert result["nearest_to_third_line"] == []
+
+
+# ---- the scenarios of first run and the app -------------------------------------------------
+
+
+def test_the_display_scenario_runs_to_the_end(tmp_path):
+    result = run("display", tmp_path)
+    assert result["quartz"] is None and result["pump_run_loop"] is False  # no Core Graphics here
+    assert len(result["qt"]) == 2 and min(result["qt"]) > 0
+
+
+def test_the_key_test_scenario_runs_to_the_end(tmp_path):
+    """There is no keyboard to listen to here, so every step reports why it could not, and none of them hangs."""
+    result = run("key_test", tmp_path)
+    assert result["input_monitoring"] == "unsupported" and result["blocked"] is None
+    for backend in ("pynput", "quartz"):
+        assert set(result[backend]) & {"result", "failed"} and set(result[f"{backend}_with_no_key"]) & {"result", "failed"}
+        assert result[backend].get("result") is not True
+
+
+@pytest.mark.parametrize("backend", ["pynput", "quartz"])
+def test_the_app_scenario_runs_to_the_end(tmp_path, backend):
+    """With no keyboard and no menu bar here, what is left is the app, its pause and its Skydive switch."""
+    result = run(f"app_{backend}", tmp_path)
+    assert result["backend"] == backend and result["hide_dock_icon"] is False
+    assert "no menu bar" in result["menu"]["error"] and result["menu"]["visible"] is False
+    assert result["menu"]["status"] == "Ready, calibration error 90 px"
+    assert result["heard"] == []  # nothing was posted that anything could hear
+    assert result["marker_after_tap"] is True and "marker_pixels" in result  # so the marker stays, and was looked for
+    actions = result["menu_actions"]
+    assert actions["paused"] == [True, "Resume tracking", "Paused", ["start", "stop"]]
+    assert actions["resumed"] == [False, "Pause tracking", ["start", "stop", "start"]]
+    assert actions["skydive"] == [True, 20.0, True]
+
+
+def test_the_smoke_tests_of_first_run_ask_for_their_scenarios(scenarios):
+    text = (ROOT / "tests" / "macos" / "test_first_run_smoke.py").read_text()
+    asked = set(re.findall(r"""run_scenario\(\s*f?["']([\w{}]+)["']""", text))
+    assert asked == {"display", "key_test", "app_{backend}"}
+    assert {"display", "key_test", "app_pynput", "app_quartz"} <= set(scenarios.SCENARIOS)

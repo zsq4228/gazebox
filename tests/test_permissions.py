@@ -287,3 +287,25 @@ def test_summary_off_macos(monkeypatch):
     assert [data[name] for name in perms.PANES] == ["unsupported"] * 4
     assert data["secure_input"] is None
     assert data["macos"] is None
+
+
+def test_host_name_is_the_app_s_name_or_a_plain_word_for_it(mac, monkeypatch):
+    monkeypatch.setattr(perms, "host_app", lambda: {"name": "Ghostty", "bundle_id": None, "pid": 1})
+    assert perms.host_name() == "Ghostty"
+    monkeypatch.setattr(perms, "host_app", lambda: {"name": None, "bundle_id": None, "pid": None})
+    assert perms.host_name() == "your terminal app"
+
+    def broken():
+        raise RuntimeError("no answer")
+
+    monkeypatch.setattr(perms, "host_app", broken)
+    assert perms.host_name() == "your terminal app"
+
+
+def test_settings_path_is_where_a_person_finds_the_page():
+    assert perms.settings_path("camera") == "System Settings > Privacy & Security > Camera"
+    assert perms.settings_path("input_monitoring") == "System Settings > Privacy & Security > Input Monitoring"
+    assert perms.settings_path("screen_recording").endswith("> Screen & System Audio Recording")
+    assert set(map(perms.settings_path, perms.PANES)) and len(set(map(perms.settings_path, perms.PANES))) == 4
+    with pytest.raises(ValueError, match="unknown permission 'microphone'"):
+        perms.settings_path("microphone")

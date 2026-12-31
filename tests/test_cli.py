@@ -1,4 +1,5 @@
 import dataclasses
+import json
 import pathlib
 import sys
 import types
@@ -6,7 +7,16 @@ import types
 import numpy as np
 import pytest
 
-from gazebox import cli, config
+import made_up_mac
+from gazebox import cli, config, permissions, setup
+
+
+@pytest.fixture(autouse=True)
+def nothing_missing(monkeypatch):
+    """`gazebox` with no command looks first at what is in place. Here everything is, unless a test says otherwise."""
+    walks = []
+    monkeypatch.setattr(setup, "walk", lambda settings, thorough=False: walks.append((settings, thorough)) or True)
+    return walks
 
 
 def run_settings(monkeypatch, argv):
@@ -247,7 +257,9 @@ def config_error(argv, capsys):
     "text, says",
     [
         ('hotkye = "f13"', 'unknown key "hotkye" (did you mean "hotkey"?).'),
-        ("menu_bar = true", 'unknown key "menu_bar"; the keys are hotkey, camera, mode, pin_seconds, snap, model'),
+        ("dock_icon = true", 'unknown key "dock_icon"; the keys are hotkey, hotkey_backend, camera, mode, pin_seconds'),
+        ('hotkey_backend = "carbon"', 'hotkey_backend must be "pynput" or "quartz" or "auto", not "carbon"'),
+        ('menu_bar = "no"', 'menu_bar must be true or false, not "no"'),
         ('[run]\nsnap = true', "[run]: gazebox uses no sections; write the keys at the top of the file"),
         ("hotkey = 13", 'hotkey must be the name of a key in quotes, such as "right_option", not 13'),
         ('hotkey = ""', "hotkey must be the name of a key in quotes"),
@@ -313,7 +325,10 @@ def test_a_broken_file_does_not_stop_the_commands_that_do_not_read_it(monkeypatc
 
 
 def test_python_3_10_reads_the_file_with_tomli(monkeypatch):
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # this is Python 3.10: the parser is the tomli package, as it is for a user
+        import tomli as tomllib
 
     monkeypatch.setitem(sys.modules, "tomllib", None)  # as if the standard library had none
     write_config('hotkey = "f15"\n')
@@ -336,8 +351,8 @@ def test_config_prints_the_path_and_each_value_with_where_it_came_from(capsys):
     assert out.startswith(f"Config file: {path}  (not there yet; `gazebox config --edit` creates it)\n")
     rows = {line.split()[0]: line.split() for line in out.splitlines() if line.startswith("  ")}
     assert list(rows) == [key.name for key in config.CONFIG_KEYS] == [
-        "hotkey", "camera", "mode", "pin_seconds", "snap", "model", "effort", "warp", "recenter", "box_follow",
-        "box_coverage", "trace",
+        "hotkey", "hotkey_backend", "camera", "mode", "pin_seconds", "snap", "model", "effort", "warp", "recenter",
+        "box_follow", "box_coverage", "trace", "menu_bar",
     ]  # fmt: skip
     assert rows["hotkey"][:4] == ["hotkey", "=", '"alt_r"', "default"] and rows["hotkey"][-1] == "--key"
     assert rows["pin_seconds"][:4] == ["pin_seconds", "=", "0", "default"]
@@ -511,19 +526,223 @@ def test_eval_says_what_is_wrong_with_a_file_it_cannot_use(tmp_path, capsys):
 # ---- doctor -------------------------------------------------------------------------
 
 
-def test_doctor_says_what_the_config_file_sets_or_what_is_wrong_with_it(monkeypatch, capsys, tmp_path):
-    import cv2
+@pytest.fixture
+def mac(monkeypatch, fake_pynput):
+    """setup.report() reads a made-up Mac, on which everything is in place until a test says otherwise."""
+    answers = made_up_mac.install(monkeypatch)
+    made_up_mac.everything_in_place()
+    answers.settings_opened = []
+    monkeypatch.setattr(permissions, "open_settings", lambda name: answers.settings_opened.append(name) or True)
+    return answers
 
-    camera = types.SimpleNamespace(isOpened=lambda: True, release=lambda: None)
-    monkeypatch.setattr(cv2, "VideoCapture", lambda index: camera)
-    monkeypatch.setattr("gazebox.capture.grab_primary", lambda: np.zeros((10, 20, 3), dtype=np.uint8))
-    monkeypatch.setattr("gazebox.tracker.ensure_face_model", lambda: tmp_path / "face_landmarker.task")
 
-    cli.main(["doctor"])
+def test_doctor_says_what_the_config_file_sets_or_what_is_wrong_with_it(mac, capsys):
+    assert cli.main(["doctor"]) == 0
     assert "  info no config file; `gazebox config --edit` creates one" in capsys.readouterr().out
     path = write_config('hotkey = "f13"\ntrace = true\n')
-    cli.main(["doctor"])
+    assert cli.main(["doctor"]) == 0
     assert f"  ok   config: {path} sets hotkey, trace" in capsys.readouterr().out
     write_config("hotkey = 13\n")
     assert cli.main(["doctor"]) == 1
     assert f"  FAIL config: {path}: hotkey must be the name of a key" in capsys.readouterr().out
+
+
+def test_doctor_exits_with_0_only_when_gazebox_is_ready_to_run(mac, capsys):
+    assert cli.main(["doctor"]) == 0
+    out = capsys.readouterr().out
+    assert out.splitlines()[0].startswith("gazebox 0.3.0, Python ") and "macOS 26.1 on arm64" in out.splitlines()[0]
+    assert "needs: macOS 13 or later on Apple silicon" in out
+    assert "macOS gives the permissions to the app gazebox is started from, which is Terminal." in out
+    assert "  ok   Camera: on for Terminal" in out and "  ok   camera 0 opens" in out
+    assert "  ok   calibration: error 80 px, made " in out and "for a 1440 x 900 screen, which is this one" in out
+    assert out.rstrip().endswith("Ready. `gazebox` starts selecting.")
+
+    mac.summary["screen_recording"] = "denied"
+    assert cli.main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "  todo Screen Recording: off for Terminal." in out
+    assert out.rstrip().endswith("Not ready yet. Run `gazebox` and it takes you through what is missing.")
+
+
+def test_doctor_does_not_take_a_screen_grab_for_proof_of_screen_recording(mac, monkeypatch, capsys):
+    """A grab succeeds without the permission and shows only the desktop picture, so it proves nothing."""
+    monkeypatch.setattr("gazebox.capture.grab_primary", lambda: pytest.fail("doctor grabbed the screen"))
+    mac.summary["screen_recording"] = "denied"
+    assert cli.main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "screen capture" not in out and "Screen Recording: off for Terminal" in out
+    assert "System Settings > Privacy & Security > Screen & System Audio Recording" in out
+
+
+def test_doctor_before_the_camera_prompt_was_answered_fails_nothing_and_opens_nothing(mac, capsys):
+    mac.summary["camera"] = "not_asked"
+    assert cli.main(["doctor"]) == 1  # not ready, and not broken either
+    out = capsys.readouterr().out
+    assert mac.opened == []  # opening it now would fail, and make OpenCV ask from the wrong place
+    assert "  todo Camera: macOS has not asked about Terminal yet. Run `gazebox` and it asks." in out
+    assert "FAIL" not in out and "did not open" not in out
+
+
+def test_doctor_only_reads(mac, monkeypatch, capsys):
+    """No download, no request to macOS, no page opened: looking must change nothing."""
+    config.face_model_path().unlink()
+    monkeypatch.setattr("gazebox.tracker.ensure_face_model", lambda *a, **k: pytest.fail("doctor downloaded"))
+    monkeypatch.setattr("gazebox.tracker.request_camera_access", lambda *a, **k: pytest.fail("doctor asked macOS"))
+    monkeypatch.setattr(setup, "request_permission", lambda name: pytest.fail("doctor asked macOS"))
+    mac.summary.update(camera="not_asked", input_monitoring="not_asked", screen_recording="denied")
+    assert cli.main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    assert f"  todo face model: not at {config.face_model_path()} yet. `gazebox` downloads it (3.8 MB)" in out
+    assert mac.settings_opened == [] and mac.opened == []
+
+
+def test_doctor_names_accessibility_as_not_needed(mac, capsys):
+    assert cli.main(["doctor"]) == 0  # it is off on the made-up Mac, and gazebox is ready all the same
+    out = capsys.readouterr().out
+    assert "  info Accessibility: off for Terminal. gazebox does not need it. Only --warp uses it" in out
+
+
+def test_doctor_json_prints_the_same_as_one_object(mac, capsys):
+    mac.summary.update(input_monitoring="not_asked", secure_input=True)
+    assert cli.main(["doctor", "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)  # nothing but the object
+    for name in ("camera", "input_monitoring", "screen_recording", "accessibility"):
+        assert report[name] == mac.summary[name]
+    assert report["host_app"]["name"] == "Terminal" and report["secure_input"] is True
+    assert report["gazebox"] == "0.3.0" and report["requires"] == "macOS 13 or later on Apple silicon"
+    assert report["camera_opens"] is True and report["face_model"]["present"] is True
+    assert report["calibration"]["error_px"] == 80.0 and report["calibration"]["screen"] == [1440, 900]
+    assert report["calibration"]["for_this_screen"] is True and report["calibration"]["age_days"] >= 0
+    assert report["hotkey"] == {
+        "key": "alt_r", "label": "right Option", "backend": "pynput", "can_listen": False, "problem": None,
+    }  # fmt: skip
+    assert report["skydive"] == {"installed": False, "running": False}
+    assert report["missing"] == ["input_monitoring"] and report["ready"] is False
+
+    mac.summary.update(input_monitoring="granted", secure_input=False)
+    assert cli.main(["doctor", "--json"]) == 0 and json.loads(capsys.readouterr().out)["ready"] is True
+
+
+def test_doctor_can_leave_the_camera_alone(mac, capsys):
+    assert cli.main(["doctor", "--skip-camera"]) == 0
+    assert mac.opened == [] and "camera 0" not in capsys.readouterr().out
+    assert cli.main(["doctor", "--json", "--skip-camera"]) == 0
+    assert json.loads(capsys.readouterr().out)["camera_opens"] is None and mac.opened == []
+
+
+def test_doctor_fix_opens_the_page_of_the_first_permission_that_is_off(mac, capsys):
+    mac.summary.update(input_monitoring="denied", screen_recording="denied")
+    assert cli.main(["doctor", "--fix"]) == 1
+    assert mac.settings_opened == ["input_monitoring"]  # one page, the first; Accessibility is never one of them
+    out = capsys.readouterr().out
+    assert out.rstrip().endswith(
+        "Opened System Settings > Privacy & Security > Input Monitoring. Switch on Terminal there, then run `gazebox`."
+    )
+
+    mac.summary.update(camera="not_asked")
+    assert cli.main(["doctor", "--fix"]) == 1 and mac.settings_opened[-1] == "camera"
+    out = capsys.readouterr().out
+    assert "Opened System Settings > Privacy & Security > Camera." in out
+    assert "Terminal is only listed there once macOS has asked about it. If it is not, run `gazebox`: it asks." in out
+
+
+def test_doctor_fix_with_nothing_to_fix_or_no_way_to_open_the_page(mac, monkeypatch, capsys):
+    assert cli.main(["doctor", "--fix"]) == 0 and mac.settings_opened == []
+    assert capsys.readouterr().out.rstrip().endswith("Nothing to fix: none of the permissions gazebox needs is off.")
+
+    monkeypatch.setattr(permissions, "open_settings", lambda name: False)
+    mac.summary["camera"] = "denied"
+    assert cli.main(["doctor", "--fix"]) == 1
+    assert (
+        "System Settings did not open. Go to System Settings > Privacy & Security > Camera yourself and "
+        "switch on Terminal, then run `gazebox`." in capsys.readouterr().out
+    )
+    # With --json the report says what was done, and stays one object.
+    monkeypatch.setattr(permissions, "open_settings", lambda name: True)
+    assert cli.main(["doctor", "--fix", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["fix"] == {"permission": "camera", "opened": True}
+
+
+# ---- first run: `gazebox` alone, and `gazebox setup` ----------------------------------------
+
+
+def test_gazebox_alone_looks_at_what_is_in_place_before_it_runs(monkeypatch, nothing_missing):
+    ran = []
+    monkeypatch.setattr("gazebox.app.run_app", lambda settings: ran.append(settings) or 0)
+    assert cli.main([]) == 0
+    assert nothing_missing == [(config.Settings(), False)] and ran == [config.Settings()]
+    # `gazebox run` is for whoever knows that everything is there: no walk.
+    assert cli.main(["run"]) == 0 and len(nothing_missing) == 1 and len(ran) == 2
+
+
+def test_gazebox_does_not_start_when_the_walk_was_quit(monkeypatch):
+    monkeypatch.setattr(setup, "walk", lambda settings, thorough=False: False)
+    monkeypatch.setattr("gazebox.app.run_app", lambda settings: pytest.fail("started after q"))
+    assert cli.main([]) == 1 and cli.main(["setup"]) == 1
+
+
+def test_gazebox_setup_walks_thoroughly_and_then_starts(monkeypatch, nothing_missing):
+    ran = []
+    monkeypatch.setattr("gazebox.app.run_app", lambda settings: ran.append(settings) or 0)
+    write_config('mode = "skydive"\ncamera = 1\n')
+    assert cli.main(["setup"]) == 0
+    [(settings, thorough)] = nothing_missing
+    assert thorough is True and settings == config.load_settings() and ran == [settings]
+    assert settings.skydive and settings.pin_s == config.SKYDIVE_PIN_S and settings.camera_index == 1
+    assert cli.main(["setup", "--camera", "2"]) == 0 and ran[-1].camera_index == 2
+    with pytest.raises(SystemExit):
+        cli.main(["setup", "--snap"])  # the flags of a run belong to `gazebox`, which sets up as well
+
+
+def test_setup_with_a_broken_config_file_says_so(capsys):
+    path = write_config("snap = maybe\n")
+    assert f"gazebox: {path} is not valid TOML" in config_error(["setup"], capsys)
+
+
+def test_a_second_gazebox_says_that_one_is_running_and_exits(monkeypatch, nothing_missing, capsys):
+    monkeypatch.setattr(setup, "other_instance", lambda: 4321)
+    monkeypatch.setattr("gazebox.app.GazeboxApp", lambda *a, **k: pytest.fail("started a second gazebox"))
+    for argv in ([], ["setup"], ["--snap"]):
+        assert cli.main(argv) == 1
+        out = capsys.readouterr().out
+        assert out.startswith("gazebox is already running (process 4321). Quit that one first")
+    assert nothing_missing == []  # before anything is asked of the user
+    # `gazebox run` finds out in the same way, from the app itself.
+    made_up_mac.save_calibration()
+    assert cli.main(["run"]) == 1
+    assert capsys.readouterr().out.startswith("gazebox is already running (process 4321).")
+
+
+def test_ctrl_c_while_setting_up_ends_without_a_traceback(monkeypatch, capsys):
+    def interrupted(settings, thorough=False):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(setup, "walk", interrupted)
+    assert cli.main([]) == 130
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_the_key_listener_and_the_menu_can_be_chosen(monkeypatch):
+    s = run_settings(monkeypatch, ["run"])
+    assert s.hotkey_backend == "pynput" and s.menu_bar is True
+    for backend in config.HOTKEY_BACKENDS:
+        assert run_settings(monkeypatch, ["run", "--hotkey-backend", backend]).hotkey_backend == backend
+    assert run_settings(monkeypatch, ["--no-menu"]).menu_bar is False
+    with pytest.raises(SystemExit):
+        cli.main(["run", "--hotkey-backend", "carbon"])
+    write_config('hotkey_backend = "auto"\nmenu_bar = false\n')
+    s = run_settings(monkeypatch, ["run"])
+    assert s.hotkey_backend == "auto" and s.menu_bar is False
+    s = run_settings(monkeypatch, ["run", "--hotkey-backend", "quartz", "--menu"])
+    assert s.hotkey_backend == "quartz" and s.menu_bar is True
+
+
+def test_help_names_setup_and_what_doctor_can_do(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "setup" in out and "takes you through whatever is missing" in out
+    with pytest.raises(SystemExit):
+        cli.main(["doctor", "--help"])
+    out = capsys.readouterr().out
+    assert "--json" in out and "--fix" in out and "--skip-camera" in out

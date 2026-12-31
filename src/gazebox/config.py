@@ -69,6 +69,11 @@ def python_path_file() -> Path:
     return home() / "python"
 
 
+def pid_path() -> Path:
+    """Where a running gazebox writes its process id, so that a second one can tell (see setup.py)."""
+    return home() / "gazebox.pid"
+
+
 def record_python() -> None:
     """Remember this interpreter so the Codex plugin's launcher can find gazebox.
 
@@ -93,6 +98,14 @@ class Settings:
     # keyboard), a plainer name such as right_option, or a single character.
     # hotkey.resolve_key lists them.
     hotkey: str = "alt_r"
+    # What listens for that key.
+    #   "pynput"  The pynput listener, on a thread of its own.
+    #   "quartz"  gazebox's own event tap on the main run loop (hotkey_quartz.py).
+    #             It tells right Option from left on release as well, and says
+    #             so when macOS refuses it. It reads the right-side modifiers
+    #             and f1 to f20 only.
+    #   "auto"    pynput, and the event tap when pynput does not start.
+    hotkey_backend: str = "pynput"
     # A press shorter than this is a tap, not a selection.
     min_hold_s: float = 0.18
     # A hold longer than this is dropped. If a key-up gets lost, the box must not
@@ -182,6 +195,10 @@ class Settings:
     # Write a small file about every selection to traces_dir(): gaze points,
     # key timing and the box, no pixels (see trace.py).
     trace: bool = False
+    # Show an item in the menu bar (pause, re-centre, recalibrate, Skydive
+    # mode, quit) and run without a Dock icon, as menu bar apps do. Off, there
+    # is neither: gazebox is a program in a terminal with an icon in the Dock.
+    menu_bar: bool = True
 
 
 # ---- the config file --------------------------------------------------------------
@@ -192,6 +209,7 @@ class Settings:
 # from what is loaded here).
 
 MODES = ("plain", "skydive")
+HOTKEY_BACKENDS = ("pynput", "quartz", "auto")
 EFFORTS = ("low", "medium", "high")
 RECENTER_MODES = ("start", "off")
 BOX_FOLLOW_MODES = ("steady", "drag")
@@ -272,6 +290,16 @@ CONFIG_KEYS = (
         "means the same. Others: right_command, right_control, right_shift, f13 to\n"
         "f19, or one character.",
     ),
+    ConfigKey(
+        "hotkey_backend",
+        "hotkey_backend",
+        _choice(HOTKEY_BACKENDS),
+        'What listens for that key. "pynput" is the pynput library\'s listener,\n'
+        'which reads any key. "quartz" is gazebox\'s own: it tells right Option\n'
+        "from left when both are held, and reads the right-side modifier keys and\n"
+        'f1 to f20 only. "auto" uses pynput, and gazebox\'s own when pynput does\n'
+        "not start.",
+    ),
     ConfigKey("camera", "camera_index", _camera, "Which camera to use, as a number. 0 is the first one."),
     ConfigKey(
         "mode",
@@ -328,6 +356,14 @@ CONFIG_KEYS = (
         "Write a small file about every selection to the traces folder next to\n"
         "this file: gaze points, key timing and the box. No pixels and no key\n"
         "names. It is for working out why a selection missed.",
+    ),
+    ConfigKey(
+        "menu_bar",
+        "menu_bar",
+        _flag,
+        "Show a gazebox item in the menu bar, with pause, re-centre, recalibrate\n"
+        "and quit, and keep gazebox out of the Dock. false gives neither: gazebox\n"
+        "is then a program in the terminal with an icon in the Dock.",
     ),
 )
 _KEYS = {key.name: key for key in CONFIG_KEYS}

@@ -509,7 +509,220 @@ def text_recognition(out_dir: Path) -> dict:
     return out
 
 
-SCENARIOS = {fn.__name__: fn for fn in (listener, menubar, overlay, gaze_context, text_recognition)}
+# ---- first run, and the app with its menu and its key listener ------------------------------
+
+
+def post_right_option(hold: float = 0.3) -> None:
+    """A press and a release of right Option, as flags-changed events with the device bit a keyboard sets.
+
+    Only Core Graphics calls, so it can be posted from a thread while the
+    main thread is busy waiting for the key.
+    """
+    import Quartz
+
+    for down in (True, False):
+        event = Quartz.CGEventCreateKeyboardEvent(None, 61, down)
+        Quartz.CGEventSetType(event, Quartz.kCGEventFlagsChanged)
+        Quartz.CGEventSetFlags(event, (Quartz.kCGEventFlagMaskAlternate | 0x40) if down else 0)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+        time.sleep(hold)
+
+
+def display(out_dir: Path) -> dict:
+    """The size gazebox reads for the main display without Qt, beside the size Qt gives its primary screen."""
+    from PySide6.QtWidgets import QApplication
+
+    from gazebox import macos
+
+    # Before there is an application object, which is how the doctor reads it.
+    quartz = macos.main_display_size()
+    out: dict = {"quartz": list(quartz) if quartz else None, "pump_run_loop": macos.pump_run_loop(0.05)}
+    app = QApplication([])
+    geo = app.primaryScreen().geometry()
+    out["qt"] = [geo.width(), geo.height()]
+    return out
+
+
+def key_test(out_dir: Path) -> dict:
+    """The walk-through's "hold the key now": setup.key_heard with each listener, with and without a key."""
+    import threading
+
+    from gazebox import config, hotkey, permissions, setup
+
+    out: dict = {
+        "input_monitoring": permissions.input_monitoring(),
+        "blocked": guarded(hotkey.listening_blocked),
+        "posts": {},
+    }
+    for backend in ("pynput", "quartz"):
+        settings = config.Settings(hotkey="right_option", hotkey_backend=backend)
+        # Nothing runs the main run loop here but key_heard itself, as in the terminal.
+        poster = threading.Timer(1.5, lambda backend=backend: out["posts"].update({backend: guarded(post_right_option) or "posted"}))
+        poster.start()
+        out[backend] = timed(lambda: setup.key_heard(settings, 8.0))
+        poster.cancel()
+        poster.join(5)
+        out[f"{backend}_with_no_key"] = timed(lambda: setup.key_heard(settings, 1.0))
+    return out
+
+
+class NoCamera:
+    """Stands in for the tracker: a runner has no camera, and asking macOS for one would leave its prompt on the screen."""
+
+    calls: list = []
+
+    def __init__(self, camera_index=0, *args, **kwargs):
+        self.error = None
+
+    def start(self):
+        NoCamera.calls.append("start")
+
+    def stop(self):
+        NoCamera.calls.append("stop")
+
+    def drain(self):
+        return []
+
+
+class NoKeyboard:
+    """Stands in for the key listener where there is no keyboard to listen to (anywhere but a Mac)."""
+
+    problem = None
+    warning = None
+    alive = True
+    active = None
+
+    def __init__(self, key_name, events, backend="pynput"):
+        pass
+
+    def start(self):
+        return True
+
+    def stop(self):
+        pass
+
+
+def app_shell(out_dir: Path, backend: str) -> dict:
+    """The real app with its menu bar item and the key listener `backend` names; only the camera is not real.
+
+    It hears a posted tap of right Option, and its menu pauses and resumes it.
+    """
+    import numpy as np
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+
+    import gazebox.tracker
+    from gazebox import app as app_mod
+    from gazebox import config, macos
+    from gazebox.capture import grab_primary
+    from gazebox.model import GazeModel
+    from gazebox.overlay import OverlayState
+    from gazebox.selection import Rect
+
+    NoCamera.calls = []
+    gazebox.tracker.GazeTracker = NoCamera
+    if sys.platform != "darwin":
+        app_mod.HotkeyListener = NoKeyboard
+
+    app = QApplication([])
+    app.setQuitOnLastWindowClosed(False)
+    geo = app.primaryScreen().geometry()
+    rng = np.random.default_rng(0)
+    model = GazeModel.fit(rng.normal(size=(60, 8)), rng.uniform(0, 500, size=(60, 2)), (geo.width(), geo.height()))
+    model.error_px = 90.0
+    settings = config.Settings(hotkey="right_option", hotkey_backend=backend, recenter="off", menu_bar=True)
+    out: dict = {"backend": backend, "hide_dock_icon": macos.hide_dock_icon()}  # as run_app does, in this order
+    gazebox_app = app_mod.GazeboxApp(settings, model, app)
+    heard: list = []
+    handle = gazebox_app.handle
+
+    def note(action, t):
+        heard.append(action.value)
+        return handle(action, t)
+
+    gazebox_app.handle = note
+    gazebox_app.start()
+    menu = gazebox_app.menu
+
+    def policy() -> int:
+        import AppKit
+
+        return int(AppKit.NSApplication.sharedApplication().activationPolicy())
+
+    rect = Rect(geo.width() // 2 - 200, geo.height() // 2 - 120, 400, 240)
+
+    def marker_pixels() -> int:
+        """How much of the marker's colour a screen grab shows around `rect`, as in the overlay scenario."""
+        frame = grab_primary()
+        scale = frame.shape[1] / geo.width()
+        pad = 60
+        x0, y0 = int(max(0, rect.x - pad) * scale), int(max(0, rect.y - pad) * scale)
+        x1, y1 = int((rect.x + rect.w + pad) * scale), int((rect.y + rect.h + pad) * scale)
+        distance = np.abs(frame[y0:y1, x0:x1].astype(int) - np.array(config.MARKER_RGB)).sum(axis=2)
+        return int((distance <= 24).sum())
+
+    def started() -> None:
+        out["menu"] = {
+            "error": menu.error if menu is not None else "no menu was made",
+            "visible": bool(menu is not None and menu.visible),
+            "status": gazebox_app.status_text,
+        }
+        out["policy"] = guarded(policy)
+        out["listener"] = {
+            "active": gazebox_app.listener.active,
+            "problem": gazebox_app.listener.problem,
+            "warning": gazebox_app.listener.warning,
+            "alive": gazebox_app.listener.alive,
+        }
+        # A marker, as a selection leaves one: the overlay of an app with no Dock icon has to show all the same.
+        gazebox_app.state = OverlayState(pin=rect)
+        gazebox_app.pin_until = gazebox_app.clock() + 60
+        gazebox_app._dirty = True
+        QTimer.singleShot(700, marked)
+
+    def marked() -> None:
+        out["marker_pixels"] = guarded(marker_pixels)
+        screenshot(out_dir, f"app_{backend}.png")
+        out["post"] = guarded(lambda: post_right_option(0.08)) or "posted"  # shorter than a hold: a tap
+        QTimer.singleShot(900, tapped)
+
+    def tapped() -> None:
+        out["heard"] = list(heard)
+        out["marker_after_tap"] = gazebox_app.state.pin is not None  # a tap clears the marker
+
+        def use_menu() -> dict:
+            seen: dict = {}
+            menu.actions["pause"].trigger()
+            seen["paused"] = [gazebox_app.paused, menu.actions["pause"].text(), gazebox_app.status_text, list(NoCamera.calls)]
+            menu.actions["pause"].trigger()
+            seen["resumed"] = [gazebox_app.paused, menu.actions["pause"].text(), list(NoCamera.calls)]
+            menu.actions["skydive"].trigger()
+            seen["skydive"] = [gazebox_app.skydive, gazebox_app.settings.pin_s, menu.actions["skydive"].isChecked()]
+            return seen
+
+        out["menu_actions"] = guarded(use_menu)
+        gazebox_app.shutdown()
+        out["visible_after_shutdown"] = bool(menu is not None and menu.visible)
+        app.quit()
+
+    QTimer.singleShot(1500 if sys.platform == "darwin" else 50, started)
+    QTimer.singleShot(SAFETY_STOP_MS, app.quit)
+    app.exec()
+    return out
+
+
+def app_pynput(out_dir: Path) -> dict:
+    return app_shell(out_dir, "pynput")
+
+
+def app_quartz(out_dir: Path) -> dict:
+    return app_shell(out_dir, "quartz")
+
+
+SCENARIOS = {
+    fn.__name__: fn
+    for fn in (listener, menubar, overlay, gaze_context, text_recognition, display, key_test, app_pynput, app_quartz)
+}
 
 
 def main(argv: list[str]) -> int:

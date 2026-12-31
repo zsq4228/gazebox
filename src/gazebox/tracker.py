@@ -23,6 +23,17 @@ DOWNLOAD_TIMEOUT_S = 20.0
 # ... and when the whole file has not arrived after this long, however steadily it trickles in.
 DOWNLOAD_LIMIT_S = 300.0
 DOWNLOAD_CHUNK = 64 * 1024
+# How long start() waits for the user to answer the macOS camera prompt.
+CAMERA_PROMPT_WAIT_S = 60.0
+# How long the camera is tried for before gazebox gives up on it. Right after
+# the permission was given, or after another program let go of the camera, the
+# first attempts fail.
+CAMERA_OPEN_WAIT_S = 5.0
+CAMERA_RETRY_S = 0.5
+# With this set OpenCV does not ask macOS for the camera itself. It would ask
+# from the tracker thread, where it cannot wait for the answer, and report the
+# camera as broken while the prompt is still on screen.
+OPENCV_SKIP_AUTH = "OPENCV_AVFOUNDATION_SKIP_AUTH"
 
 
 class FaceModelError(RuntimeError):
@@ -124,6 +135,99 @@ def _download_face_model(path: Path, opener, live: bool, clock) -> None:
                 pass
 
 
+def request_camera_access(wait_s: float = 0.0, clock=time.monotonic) -> bool:
+    """Ask macOS for the camera and wait up to `wait_s` for the answer. False when it could not be asked.
+
+    macOS shows its prompt the first time only; later calls return at once
+    with what the user chose then. Call this from the main thread, and read
+    the outcome with permissions.camera().
+    """
+    if sys.platform != "darwin":
+        return False
+    from gazebox import macos
+
+    answered = threading.Event()
+    try:
+        import AVFoundation
+
+        AVFoundation.AVCaptureDevice.requestAccessForMediaType_completionHandler_(
+            AVFoundation.AVMediaTypeVideo, lambda granted: answered.set()
+        )
+    except Exception:
+        return False
+    deadline = clock() + wait_s
+    while not answered.is_set() and clock() < deadline:
+        if not macos.pump_run_loop(0.1):
+            time.sleep(0.1)
+    return True
+
+
+def camera_access(wait_s: float = CAMERA_PROMPT_WAIT_S, say=print) -> str:
+    """The camera permission as permissions.camera() gives it, after asking for it when nobody has yet.
+
+    Asking happens here, on the main thread and before the camera is opened,
+    and OpenCV is told to leave it alone (see OPENCV_SKIP_AUTH). When the
+    permission cannot be read or asked for, the answer is "unknown" and
+    OpenCV is left to ask in its own way when it opens the camera.
+    """
+    from gazebox import permissions
+
+    status = permissions.camera()
+    if status == permissions.NOT_ASKED:
+        say(
+            f"macOS is asking whether {permissions.host_name()} may use the camera. Choose Allow: gazebox follows "
+            f"your gaze with it, and no picture leaves this Mac.\nWaiting up to {wait_s:.0f} s for your answer ..."
+        )
+        if not request_camera_access(wait_s):
+            return permissions.UNKNOWN
+        status = permissions.camera()
+    if status in (permissions.GRANTED, permissions.DENIED, permissions.NOT_ASKED):
+        os.environ.setdefault(OPENCV_SKIP_AUTH, "1")
+    return status
+
+
+def camera_error(camera_index: int, status: str) -> str:
+    """Why the camera gives no picture, given the camera permission: first line what, then what to do."""
+    from gazebox import permissions
+
+    host = permissions.host_name()
+    if status == permissions.DENIED:
+        return (
+            f"Camera access is off for {host}.\n"
+            f"Turn it on in {permissions.settings_path('camera')} (`gazebox doctor --fix` opens the page), "
+            "then start gazebox again."
+        )
+    if status == permissions.NOT_ASKED:
+        return (
+            f"macOS has not been told whether {host} may use the camera.\n"
+            "Start gazebox again and choose Allow when macOS asks. If no prompt appears, "
+            f"{host} cannot ask for the camera: start gazebox from Terminal instead."
+        )
+    return (
+        f"Camera {camera_index} did not open: another app is using it, or there is no camera {camera_index}.\n"
+        "Close the app that has the camera, or pick another camera with --camera."
+    )
+
+
+def open_camera(camera_index: int, wait_s: float = CAMERA_OPEN_WAIT_S, stop: threading.Event | None = None):
+    """An opened cv2.VideoCapture for the camera, or None when it did not open within `wait_s`.
+
+    A camera that fails to open is tried again every CAMERA_RETRY_S until
+    then. `stop`, once set, ends the wait early.
+    """
+    import cv2
+
+    stop = stop or threading.Event()
+    deadline = time.monotonic() + wait_s
+    while True:
+        cap = cv2.VideoCapture(camera_index)
+        if cap.isOpened():
+            return cap
+        cap.release()
+        if time.monotonic() >= deadline or stop.wait(CAMERA_RETRY_S):
+            return None
+
+
 def landmarks_to_pixels(landmarks, width: int, height: int) -> np.ndarray:
     return np.array([[p.x * width, p.y * height] for p in landmarks], dtype=float)
 
@@ -173,11 +277,30 @@ class GazeTracker:
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
+        """Start reading the camera, or start again after stop(). Call it from the main thread.
+
+        The camera permission is settled first: macOS is asked for it when it
+        never was. Without it no thread is started and `error` says what to do.
+        """
+        from gazebox import permissions
+
         self.model_path = ensure_face_model(self.model_path)
-        self._thread = threading.Thread(target=self._run, name="gazebox-tracker", daemon=True)
+        if self._thread is not None and self._thread.is_alive() and not self._stop.is_set():
+            return
+        self.error = None
+        self.face_visible = False
+        status = camera_access()
+        if status in (permissions.DENIED, permissions.NOT_ASKED):
+            self.error = camera_error(self.camera_index, status)
+            return
+        # A new event for every thread: one that is still on its way out after
+        # stop() keeps its own, which stays set.
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, args=(self._stop,), name="gazebox-tracker", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
+        """Stop reading and let go of the camera, so that its light goes off."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2)
@@ -199,23 +322,24 @@ class GazeTracker:
             except queue.Empty:
                 return out
 
-    def _run(self) -> None:
+    def _run(self, stop: threading.Event | None = None) -> None:
         try:
-            self._loop()
+            self._loop(stop)
         except Exception as e:  # surface it in the UI instead of dying silently
             self.error = f"tracker crashed: {e!r}"
 
-    def _loop(self) -> None:
+    def _loop(self, stop: threading.Event | None = None) -> None:
         import cv2
         import mediapipe as mp
         from mediapipe.tasks.python import BaseOptions, vision
 
-        cap = cv2.VideoCapture(self.camera_index)
-        if not cap.isOpened():
-            self.error = (
-                f"cannot open camera {self.camera_index}. On macOS, allow Camera access for "
-                "your terminal app in System Settings > Privacy & Security."
-            )
+        from gazebox import permissions
+
+        stop = stop or self._stop
+        cap = open_camera(self.camera_index, stop=stop)
+        if cap is None:
+            if not stop.is_set():
+                self.error = camera_error(self.camera_index, permissions.camera())
             return
         # More pixels on the eyes means steadier iris landmarks; ignored if unsupported.
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
@@ -233,7 +357,7 @@ class GazeTracker:
         last_ts = -1
         frames, fps_t0 = 0, time.monotonic()
         try:
-            while not self._stop.is_set():
+            while not stop.is_set():
                 ok, frame = cap.read()
                 if not ok:
                     time.sleep(0.01)

@@ -14,8 +14,13 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-# The tests of the modules that talk to macOS.
-MAC_UNIT_TESTS = ["test_permissions.py", "test_macos.py", "test_context.py", "test_hotkey_quartz.py", "test_menubar.py"]
+# The tests of the modules that talk to macOS, and of the ones that call those: first run and the
+# doctor, the camera permission, the key listeners, the pointer, and the app with its menu.
+MAC_UNIT_TESTS = [
+    "test_permissions.py", "test_macos.py", "test_context.py", "test_hotkey_quartz.py", "test_menubar.py",
+    "test_setup.py", "test_cli.py", "test_tracker.py", "test_hotkey.py", "test_pointer.py", "test_app.py",
+    "test_calibration_window.py", "test_ci_workflow.py",
+]  # fmt: skip
 
 pytestmark = pytest.mark.skipif(sys.platform == "darwin", reason="on a Mac the ordinary run meets the real system")
 

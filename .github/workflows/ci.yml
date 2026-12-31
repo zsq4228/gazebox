@@ -68,6 +68,32 @@ jobs:
           GAZEBOX_SMOKE_OUT: smoke-out
           QT_QPA_PLATFORM: cocoa
         run: python -m pytest -q -rA tests/macos
+      # The install a new user makes: a tool environment of its own, built from
+      # the wheel, with nothing in it that the steps above put in place. It
+      # shows that the wheel carries what gazebox needs, and that the doctor
+      # reads a real Mac. A runner is not ready to run gazebox (no camera, no
+      # calibration), so the doctor's exit code is not what is checked.
+      - name: Install as a uv tool and ask the doctor
+        if: ${{ !cancelled() }}
+        env:
+          GAZEBOX_HOME: ${{ runner.temp }}/gazebox-home
+        run: |
+          python -m pip install uv
+          uv tool install --python 3.12 ".[all]"
+          tool="$(uv tool dir --bin)/gazebox"
+          "$tool" --version
+          "$tool" doctor --json > doctor.json || echo "doctor exited with $?"
+          cat doctor.json
+          mkdir -p smoke-out && cp doctor.json smoke-out/doctor.json
+          python - <<'PY'
+          import json
+
+          report = json.load(open("doctor.json"))
+          for name in ("camera", "input_monitoring", "screen_recording", "accessibility"):
+              assert report[name] in ("granted", "denied", "not_asked"), (name, report[name])
+          assert report["platform"] == "darwin" and report["supported"] is True, report["unsupported"]
+          assert report["gazebox"] and isinstance(report["ready"], bool) and isinstance(report["missing"], list)
+          PY
       - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@v4

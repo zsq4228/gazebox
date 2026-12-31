@@ -1,10 +1,10 @@
-"""Command line: gazebox [run] | calibrate | config | eval | skydive | mcp | doctor."""
+"""Command line: gazebox [run] | setup | calibrate | config | eval | skydive | mcp | doctor."""
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
-import os
+import json
 import platform
 import sys
 
@@ -12,12 +12,15 @@ from gazebox import __version__, config
 
 DESCRIPTION = (
     "Look at something on screen, hold a key and let go: that region is selected. "
-    "`gazebox` alone starts with the settings in the config file (see `gazebox config`). "
+    "`gazebox` alone sees that what it needs is in place (permissions, the face model, a calibration), "
+    "takes you through whatever is missing, and starts with the settings in the config file "
+    "(see `gazebox config`). "
     "It takes the flags of `gazebox run`, as in `gazebox --snap`; `gazebox run --help` lists them."
 )
 # What the config file can set and the flag that overrides it, for `gazebox config`.
 FLAGS = {
     "hotkey": "--key",
+    "hotkey_backend": "--hotkey-backend",
     "camera": "--camera",
     "mode": "--mode",
     "pin_seconds": "--pin",
@@ -29,6 +32,7 @@ FLAGS = {
     "box_follow": "--box-follow",
     "box_coverage": "--box-coverage",
     "trace": "--trace / --no-trace",
+    "menu_bar": "--menu / --no-menu",
 }
 
 
@@ -62,6 +66,15 @@ def build_parser(defaults: config.Settings, in_file: dict) -> argparse.ArgumentP
         default=defaults.hotkey,
         help="the key to hold: right_option, right_command, right_control, right_shift, f13 to f19, "
         f"another pynput key name, or one character (default {defaults.hotkey}; alt_r is right Option)",
+    )
+    run.add_argument(
+        "--hotkey-backend",
+        default=defaults.hotkey_backend,
+        choices=config.HOTKEY_BACKENDS,
+        help="what listens for the key. pynput: the pynput library's listener, which reads any key. quartz: "
+        "gazebox's own, which tells right Option from left when both are held and reads right_option, "
+        "right_command, right_control, right_shift and f1 to f20 only. auto: pynput, and gazebox's own when "
+        f"pynput does not start (default {defaults.hotkey_backend})",
     )
     run.add_argument("--snap", action=switch, default=defaults.snap, help="ask Claude to pick the target inside the box")
     run.add_argument("--model", default=defaults.model, help="Claude model for --snap")
@@ -171,6 +184,20 @@ def build_parser(defaults: config.Settings, in_file: dict) -> argparse.ArgumentP
         "the box, no pixels and no key names. It lets a selection that missed be replayed later",
     )
 
+    run.add_argument(
+        "--menu",
+        action=switch,
+        default=defaults.menu_bar,
+        help="show a gazebox item in the menu bar (pause, re-centre, recalibrate, Skydive mode, quit) and keep "
+        "gazebox out of the Dock. --no-menu gives neither: gazebox then shows in the Dock",
+    )
+
+    first = sub.add_parser(
+        "setup",
+        help="go through what gazebox needs (permissions, the face model, a calibration, the key), then start",
+    )
+    first.add_argument("--camera", type=int, default=defaults.camera_index)
+
     cfg = sub.add_parser("config", help="show the settings in effect and where the config file is")
     cfg.add_argument(
         "--edit", action="store_true", help="create the config file if there is none, and open it in a text editor"
@@ -183,7 +210,14 @@ def build_parser(defaults: config.Settings, in_file: dict) -> argparse.ArgumentP
     sky.add_argument("--raw", action="store_true", help="print only the instruction text")
 
     sub.add_parser("mcp", help="run the MCP server (stdio) for Codex, ChatGPT and Claude Code")
-    sub.add_parser("doctor", help="check camera, model, calibration and permissions")
+    doc = sub.add_parser(
+        "doctor", help="report on the permissions, the camera, the face model, the calibration and the key"
+    )
+    doc.add_argument("--json", action="store_true", help="print the report as one JSON object")
+    doc.add_argument(
+        "--fix", action="store_true", help="open the System Settings page of the first permission that is off"
+    )
+    doc.add_argument("--skip-camera", action="store_true", help="do not switch the camera on to see that it opens")
     return parser
 
 
@@ -198,6 +232,7 @@ def run_settings(parser: argparse.ArgumentParser, args: argparse.Namespace, defa
         defaults,
         camera_index=args.camera,
         hotkey=args.key,
+        hotkey_backend=args.hotkey_backend,
         snap=args.snap,
         model=args.model,
         effort=args.effort,
@@ -214,6 +249,7 @@ def run_settings(parser: argparse.ArgumentParser, args: argparse.Namespace, defa
         pin_s=max(0.0, args.pin) if args.pin is not None else config.default_pin_s(skydive),
         skydive=skydive,
         trace=args.trace,
+        menu_bar=args.menu,
     )
 
 
@@ -254,12 +290,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "config":
         return show_config(in_file, broken, edit=args.edit)
-    if args.cmd in ("run", "calibrate") and broken is not None:
+    if args.cmd in ("run", "calibrate", "setup") and broken is not None:
         print(f"gazebox: {broken}", file=sys.stderr)
         return 2
     if args.cmd == "run":
         settings = run_settings(parser, args, defaults)
         return start(settings) if bare else run(settings)
+    if args.cmd == "setup":
+        return start(dataclasses.replace(defaults, camera_index=args.camera), thorough=True)
     if args.cmd == "calibrate":
         from gazebox.calibration import run_calibration_window
 
@@ -274,17 +312,31 @@ def main(argv: list[str] | None = None) -> int:
         from gazebox.mcp_server import main as mcp_main
 
         return mcp_main()
-    return doctor()
+    return doctor(as_json=args.json, fix=args.fix, try_camera=not args.skip_camera)
 
 
-def start(settings: config.Settings) -> int:
-    """What `gazebox` with no command does: start selecting.
+def start(settings: config.Settings, thorough: bool = False) -> int:
+    """What `gazebox` with no command does: see that everything is in place, then start selecting.
 
-    This is the one place for anything that has to be looked at before a
-    first run (a permission, the face model, a calibration for this screen):
-    it goes here, in front of the run.
+    When something is missing (a permission, the face model, a calibration
+    for this screen) the walk-through in setup.py deals with it first. With
+    nothing missing this is `gazebox run`. `thorough` is `gazebox setup`: the
+    walk-through also says what it found in place and tries the hold key.
     """
-    return run(settings)
+    from gazebox import setup
+
+    def go() -> int:
+        pid = setup.other_instance()
+        if pid is not None:
+            print(setup.already_running_text(pid))
+            return 1
+        if not setup.walk(settings, thorough=thorough):
+            return 1
+        from gazebox.app import run_app
+
+        return run_app(settings)
+
+    return _plainly(go)
 
 
 def run(settings: config.Settings) -> int:
@@ -304,6 +356,9 @@ def _plainly(action) -> int:
         print(f"gazebox: {e}.\nSet the key with --key, or as hotkey in {config.config_path()}.", file=sys.stderr)
     except FaceModelError as e:
         print(f"gazebox: {e}", file=sys.stderr)
+    except KeyboardInterrupt:  # Ctrl+C while still setting up, before there is an app to quit
+        print()
+        return 130
     return 1
 
 
@@ -369,72 +424,44 @@ def evaluate(file: str) -> int:
     return 0
 
 
-def doctor() -> int:
-    ok = True
+def doctor(as_json: bool = False, fix: bool = False, try_camera: bool = True) -> int:
+    """`gazebox doctor`: what is in place and what is not. 0 when gazebox is ready to run.
 
-    def line(good: bool, text: str) -> None:
-        nonlocal ok
-        ok = ok and good
-        print(("  ok   " if good else "  FAIL ") + text)
+    It only reads: no permission is asked for and nothing is downloaded. The
+    camera is switched on for a moment, and only when its permission is on.
+    With `fix` the System Settings page of the first permission that is off
+    is opened as well.
+    """
+    from gazebox import permissions, setup
 
-    print(f"gazebox {__version__} on {platform.system()} {platform.release()}, Python {sys.version.split()[0]}")
-    print(f"data dir: {config.home()}")
-
-    try:
-        in_file = config.read_config()
-        if config.config_path().exists():
-            line(True, f"config: {config.config_path()} sets {', '.join(in_file) or 'nothing'}")
+    report = setup.report(try_camera=try_camera)
+    said = ""
+    if fix:
+        name = setup.first_missing_permission(report)
+        opened = permissions.open_settings(name) if name else False
+        report["fix"] = {"permission": name, "opened": opened}
+        host = (report.get("host_app") or {}).get("name") or "your terminal app"
+        if name is None:
+            said = "Nothing to fix: none of the permissions gazebox needs is off."
         else:
-            print("  info no config file; `gazebox config --edit` creates one")
-    except config.ConfigError as e:
-        line(False, f"config: {e}")
-
-    try:
-        from gazebox.tracker import ensure_face_model
-
-        line(True, f"face model: {ensure_face_model()}")
-    except Exception as e:
-        line(False, f"face model: {e}")
-
-    try:
-        import cv2
-
-        cap = cv2.VideoCapture(0)
-        opened = cap.isOpened()
-        cap.release()
-        line(opened, "camera 0 opens" if opened else "camera 0 did not open (Camera permission?)")
-    except Exception as e:
-        line(False, f"camera check failed: {e}")
-
-    try:
-        from gazebox.capture import grab_primary
-
-        frame = grab_primary()
-        line(True, f"screen capture {frame.shape[1]}x{frame.shape[0]} px")
-    except Exception as e:
-        line(False, f"screen capture failed: {e}")
-
-    path = config.calibration_path()
-    if path.exists():
-        from gazebox.model import GazeModel
-
-        m = GazeModel.load(path)
-        err = f"{m.error_px:.0f} px" if m.error_px else "unknown"
-        line(True, f"calibration found, error {err}")
+            page = permissions.settings_path(name)
+            said = (
+                f"Opened {page}. Switch on {host} there, then run `gazebox`."
+                if opened
+                else f"System Settings did not open. Go to {page} yourself and switch on {host}, then run `gazebox`."
+            )
+            if report[name] == permissions.NOT_ASKED:
+                said += (
+                    f"\n{host} is only listed there once macOS has asked about it. "
+                    "If it is not, run `gazebox`: it asks."
+                )
+    if as_json:
+        print(json.dumps(report, indent=1))
     else:
-        line(False, "no calibration yet: run `gazebox calibrate`")
-
-    has_key = bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
-    print(
-        "  info " + ("Claude credentials found in env" if has_key else
-                     "no ANTHROPIC_API_KEY in env (only needed for --snap; `ant auth login` also works)")
-    )
-    if platform.system() == "Darwin":
-        print(
-            "  info macOS permissions for your terminal app (System Settings > Privacy & Security):\n"
-            "       Camera, Screen Recording, Accessibility and Input Monitoring (for the hotkey)."
-        )
-    return 0 if ok else 1
+        print(setup.doctor_text(report))
+        if said:
+            print(said)
+    return 0 if report["ready"] else 1
 
 
 if __name__ == "__main__":

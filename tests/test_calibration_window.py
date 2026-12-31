@@ -16,13 +16,16 @@ QtWidgets = pytest.importorskip("PySide6.QtWidgets")
 N_DOTS = len(cal.CALIBRATION_POINTS)
 
 
-def run_window(monkeypatch, face_visible, record=False):
+def run_window(monkeypatch, face_visible, record=False, quit_after_close=True):
     """`gazebox calibrate` from Space to the key that closes the window.
 
     `face_visible(slot, dot)` says whether the camera sees the face while dot
     number `dot` is up in time slot `slot`. When it does, the eyes are on the
     dot. With `record` it is `gazebox calibrate --record`. Returns the exit
     code, the message the window ended on, the session and the fake camera.
+
+    Without `quit_after_close` nothing but the closing of the window ends the
+    event loop, as when a person runs it.
     """
     from PySide6.QtCore import Qt, QTimer
     from PySide6.QtGui import QKeyEvent
@@ -110,18 +113,24 @@ def run_window(monkeypatch, face_visible, record=False):
         window.grab()
         seen["message"] = window.message
         press(Qt.Key.Key_A)  # any key closes it
-        QTimer.singleShot(0, app.quit)
+        if quit_after_close:
+            QTimer.singleShot(0, app.quit)
+
+    def give_up():
+        seen["gave_up"] = True
+        app.quit()
 
     QTimer.singleShot(0, drive)
     guard = QTimer()
     guard.setSingleShot(True)
-    guard.timeout.connect(app.quit)  # a window that never finishes must not hang the suite
+    guard.timeout.connect(give_up)  # a window that never finishes must not hang the suite
     guard.start(30000)
     try:
         code = cal.run_calibration_window(0, record=True) if record else cal.run_calibration_window(0)
     finally:
         guard.stop()
     assert "Press Space to start" in seen["before"]
+    assert "gave_up" not in seen, "the calibration window did not end the event loop when it closed"
     return code, seen.get("message"), sessions[0], cameras[0]
 
 
@@ -203,3 +212,98 @@ def test_nothing_is_recorded_unless_asked_for(monkeypatch, capsys):
     assert code == 0 and not camera.record
     assert not config.recordings_dir().exists()
     assert "Recording" not in message and "Recording" not in capsys.readouterr().out
+
+
+# ---- calibration and the app, one after the other in one process ------------------------------
+
+
+class Keys:
+    """Stands in for the key listener of the app."""
+
+    problem = None
+    warning = None
+    alive = True
+
+    def __init__(self, key_name, events, backend="pynput"):
+        pass
+
+    def start(self):
+        return True
+
+    def stop(self):
+        pass
+
+
+def run_the_app(monkeypatch):
+    """run_app on the application object that is there, until its event loop has turned once."""
+    from PySide6.QtCore import QTimer
+
+    from gazebox import app as app_mod
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    monkeypatch.setattr(app_mod, "HotkeyListener", Keys)
+    monkeypatch.setattr(app_mod.signal, "signal", lambda *args: None)
+    QTimer.singleShot(0, app.quit)
+    guard = QTimer()
+    guard.setSingleShot(True)
+    guard.timeout.connect(app.quit)
+    guard.start(20000)
+    try:
+        return app_mod.run_app(config.Settings(recenter="off", menu_bar=False))
+    finally:
+        guard.stop()
+
+
+def calibration_windows():
+    return [w for w in QtWidgets.QApplication.instance().topLevelWidgets() if w.windowTitle() == "gazebox calibration"]
+
+
+def test_the_app_starts_on_the_application_object_the_calibration_ran_on(monkeypatch, capsys):
+    """First run: `gazebox` calibrates and then starts selecting, in one process."""
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    app.setQuitOnLastWindowClosed(True)  # as a new application object has it
+    code, message, session, camera = run_window(monkeypatch, lambda slot, dot: True, quit_after_close=False)
+    assert code == 0 and camera.stopped and config.calibration_path().exists()
+    # Nothing of the calibration window lives on into the app: it is hidden and its timer has stopped.
+    assert all(not w.isVisible() and not w.timer.isActive() for w in calibration_windows())
+    capsys.readouterr()
+
+    assert run_the_app(monkeypatch) == 0
+    out = capsys.readouterr().out
+    assert "gazebox running. Calibration error " in out and "warning" not in out  # the calibration fits this screen
+    assert not config.pid_path().exists()
+
+
+def test_the_calibration_window_ends_its_event_loop_after_the_app_has_run_too(monkeypatch, capsys):
+    """The app tells Qt not to quit when the last window closes. A calibration after it must still come back."""
+    from conftest import SCREEN
+    from gazebox.model import GazeModel
+
+    rng = np.random.default_rng(0)
+    GazeModel.fit(rng.normal(size=(40, 8)), rng.uniform(0, 800, size=(40, 2)), SCREEN).save(config.calibration_path())
+    import gazebox.tracker
+
+    class NoCamera:
+        error = None
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def drain(self):
+            return []
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gazebox.tracker, "GazeTracker", NoCamera)
+        assert run_the_app(patch) == 0
+    assert QtWidgets.QApplication.instance().quitOnLastWindowClosed() is False
+
+    code, message, session, camera = run_window(monkeypatch, lambda slot, dot: True, quit_after_close=False)
+    assert code == 0 and message.startswith(f"Saved to {config.calibration_path()}")
+    # And once more the other way, on the same application object.
+    assert run_the_app(monkeypatch) == 0

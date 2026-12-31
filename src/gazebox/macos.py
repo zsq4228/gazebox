@@ -34,6 +34,60 @@ def skydive_running() -> bool:
     return app_running(SKYDIVE_BUNDLE_ID)
 
 
+def app_installed(bundle_id: str) -> bool:
+    """Whether macOS knows of an installed app with this bundle id."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        import AppKit
+
+        return AppKit.NSWorkspace.sharedWorkspace().URLForApplicationWithBundleIdentifier_(bundle_id) is not None
+    except Exception:
+        return False
+
+
+def skydive_installed() -> bool:
+    """Whether OpenAI Skydive is installed."""
+    return app_installed(SKYDIVE_BUNDLE_ID)
+
+
+def main_display_size() -> tuple[int, int] | None:
+    """The size of the main display (the one with the menu bar) in logical points, or None.
+
+    It is the size Qt reports for its primary screen, and so the size a
+    calibration is saved with, read without starting Qt: an application
+    object would put an icon in the Dock just to answer this.
+    """
+    if sys.platform != "darwin":
+        return None
+    try:
+        import Quartz
+
+        size = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID()).size
+        width, height = round(size.width), round(size.height)
+    except Exception:
+        return None
+    return (width, height) if width > 0 and height > 0 else None
+
+
+def pump_run_loop(seconds: float) -> bool:
+    """Let the main run loop work for `seconds`. False when it could not, and then no time has passed.
+
+    An event tap on the main run loop, and the answer to a permission prompt,
+    only arrive while that loop runs. Qt runs it once the app is up; code that
+    waits in the terminal before then has to give it these turns itself.
+    """
+    if sys.platform != "darwin":
+        return False
+    try:
+        import Quartz
+
+        Quartz.CFRunLoopRunInMode(Quartz.kCFRunLoopDefaultMode, float(seconds), False)
+    except Exception:
+        return False
+    return True
+
+
 def warp_pointer(x: float, y: float) -> bool:
     """Move the pointer to a global point (logical points, origin at the main display's top left).
 

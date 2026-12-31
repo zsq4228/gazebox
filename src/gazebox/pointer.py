@@ -9,7 +9,17 @@ from __future__ import annotations
 
 
 def warp_cursor(x: float, y: float) -> None:
-    """Move the pointer to global screen point (x, y) (logical points, main display origin)."""
+    """Move the pointer to global screen point (x, y) (logical points, main display origin).
+
+    On macOS the pointer is placed there directly, which needs no permission.
+    Where that is not possible pynput posts a mouse-moved event, and macOS
+    lets that through only with the Accessibility permission.
+    """
+    from gazebox import macos
+
+    x, y = round(x), round(y)
+    if macos.warp_pointer(x, y):
+        return
     from pynput.mouse import Controller
 
-    Controller().position = (round(x), round(y))
+    Controller().position = (x, y)

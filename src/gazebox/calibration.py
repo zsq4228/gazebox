@@ -644,6 +644,10 @@ def run_calibration_window(camera_index: int = 0, record: bool = False) -> int:
 
     With `record`, what the camera measured on every frame is also saved to
     the recordings folder when the dots are over, whether the fit worked or not.
+
+    It runs on the application object that is there, or makes one, and leaves
+    it usable: the first-run walk-through calibrates and then starts the app
+    in the same process.
     """
     from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
     from PySide6.QtGui import QColor, QFont, QPainter
@@ -731,6 +735,14 @@ def run_calibration_window(camera_index: int = 0, record: bool = False) -> int:
             )
             print(self.message)
 
+        def closeEvent(self, event):
+            super().closeEvent(event)
+            # app.exec() below ends when the last window has closed, unless
+            # that was switched off, as the running app switches it off. Then
+            # it is ended here, once this window is gone.
+            if not app.quitOnLastWindowClosed():
+                QTimer.singleShot(0, app.quit)
+
         def keyPressEvent(self, event):
             if self.finished or event.key() == Qt.Key.Key_Escape:
                 self.close()
@@ -773,4 +785,9 @@ def run_calibration_window(camera_index: int = 0, record: bool = False) -> int:
         app.exec()
     finally:
         tracker.stop()
+        # The application object lives on when the app is started next, so
+        # nothing of this window may: not its timer, not the window.
+        window.timer.stop()
+        window.hide()
+        window.deleteLater()
     return 0 if window.saved else 1

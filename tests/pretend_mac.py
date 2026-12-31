@@ -74,6 +74,35 @@ class Library:
         return getattr(self._real, symbol)
 
 
+def pytest_sessionstart(session):
+    """Load, as the machine this really is, whatever a test might otherwise load for the first time as a "Mac".
+
+    A module that asks which platform it is on while it loads would load its
+    macOS half, and that half is not here. urllib.request looks for the macOS
+    proxy settings, and Python finds its build settings (which numpy.testing
+    reads) in a file named after the platform. gazebox's own modules load
+    such modules lazily, so all of them are loaded here, before any test.
+    """
+    import importlib
+    import pkgutil
+    import sysconfig
+    import urllib.request  # noqa: F401
+
+    sysconfig.get_config_vars()
+    names = ["numpy.testing"]
+    try:
+        import gazebox
+
+        names += [f"gazebox.{module.name}" for module in pkgutil.iter_modules(gazebox.__path__) if module.name != "__main__"]
+    except ImportError:
+        pass
+    for name in names:
+        try:
+            importlib.import_module(name)
+        except ImportError:
+            pass  # needs something that is not installed here, and then no test loads it either
+
+
 @pytest.fixture(autouse=True)
 def pretend_mac(monkeypatch):
     reached: list[str] = []

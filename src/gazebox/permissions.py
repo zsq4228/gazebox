@@ -238,6 +238,22 @@ def host_app() -> dict:
     return {"name": name or _terminal_name(), "bundle_id": bundle_id, "pid": pid}
 
 
+def host_name() -> str:
+    """What to call that app in a message: its name, or "your terminal app" when macOS will not say."""
+    try:
+        name = host_app()["name"]
+    except Exception:
+        name = None
+    return name or "your terminal app"
+
+
+def settings_path(name: str) -> str:
+    """Where a permission's page is, the way a person finds it: "System Settings > Privacy & Security > Camera"."""
+    if name not in PANES:
+        raise ValueError(f"unknown permission {name!r}; use one of: {', '.join(PANES)}")
+    return f"System Settings > Privacy & Security > {PANES[name][1]}"
+
+
 def settings_url(name: str) -> str:
     """The URL that opens a permission's page in System Settings. `name` is a key of PANES."""
     if name not in PANES:

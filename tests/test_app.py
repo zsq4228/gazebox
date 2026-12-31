@@ -1,8 +1,11 @@
 """Drive the whole app loop headlessly: fake camera features, fake keys, fake screenshot."""
 
 import dataclasses
+import os
 import queue
 import re
+import sys
+import types
 
 import numpy as np
 import pytest
@@ -22,12 +25,13 @@ class FakeTracker:
     def __init__(self, *a, **k):
         self.q = queue.SimpleQueue()
         self.error = None
+        self.calls = []  # "start" and "stop", as they came
 
     def start(self):
-        pass
+        self.calls.append("start")
 
     def stop(self):
-        pass
+        self.calls.append("stop")
 
     def drain(self):
         out = []
@@ -47,14 +51,25 @@ class Clock:
 
 
 class FakeKeys:
-    def __init__(self, key_name, events):
+    """Stands in for hotkey.HotkeyListener: the tests put the key events on the queue themselves."""
+
+    def __init__(self, key_name, events, backend="pynput"):
         self.events = events
+        self.key_name, self.backend = key_name, backend
+        self.problem = None  # a test sets these to what the real listener would report
+        self.warning = None
+        self.alive = True
+        self.started = self.stopped = False
 
     def start(self):
-        pass
+        self.started = True
+        return True
 
     def stop(self):
-        pass
+        self.stopped = True
+
+    def heard(self):
+        self.problem = self.warning = None
 
 
 @pytest.fixture
@@ -94,7 +109,8 @@ class OtherScreen:
 
 
 def make_app(monkeypatch, qt_app, model, snap=False, candidates=None, warp=False, pin_s=0.0, screen=None, **settings):
-    monkeypatch.setattr(app_mod, "KeyListener", FakeKeys)
+    monkeypatch.setattr(app_mod, "HotkeyListener", FakeKeys)
+    settings.setdefault("menu_bar", False)  # the tests of the menu ask for it
     moved = []
     monkeypatch.setattr(app_mod, "warp_cursor", lambda x, y: moved.append((x, y)))
     import gazebox.tracker
@@ -1966,3 +1982,656 @@ def test_a_trace_after_a_recenter_holds_only_gaze_estimated_with_the_new_offset(
     assert made.offset == a.offset and all(row[0] > lined_up for row in made.samples)
     assert trace.replay(made) == Rect(*latest_selection()["rect"])
     assert np.hypot(*np.subtract(made.rect.center, (600.0, 400.0))) < 60
+
+
+# ---- the hold key that is not heard, and the camera that gives no picture --------------------
+
+NO_INPUT_MONITORING = (
+    "gazebox cannot see the hold key: Input Monitoring is off for Terminal.\n"
+    "Turn it on in System Settings > Privacy & Security > Input Monitoring, then quit Terminal and start gazebox."
+)
+
+
+def test_the_app_listens_with_the_listener_the_settings_name(monkeypatch, qt_app, model):
+    assert make_app(monkeypatch, qt_app, model).listener.backend == "pynput"
+    a = make_app(monkeypatch, qt_app, model, hotkey="f13", hotkey_backend="quartz")
+    assert (a.listener.key_name, a.listener.backend) == ("f13", "quartz")
+    start_app(a, monkeypatch)
+    assert a.listener.started
+
+
+def test_a_key_that_is_not_heard_is_said_once_in_the_terminal_and_shown_on_the_overlay(
+    monkeypatch, qt_app, model, capsys
+):
+    a = make_app(monkeypatch, qt_app, model)
+    a.listener.problem = NO_INPUT_MONITORING
+    start_app(a, monkeypatch)
+    out = capsys.readouterr().out
+    assert out.count(NO_INPUT_MONITORING) == 1
+    assert out.index("gazebox running.") < out.index(NO_INPUT_MONITORING)  # last, where it is seen
+    assert a.state.status == "gazebox cannot see the hold key: Input Monitoring is off for Terminal."
+    # The dot would wait for a tap that cannot come.
+    assert a.state.dot is None and not a.invite_until
+    assert a.status_text == a.state.status
+
+    # It stays up long enough to be noticed, and is not said over and over.
+    wait(a, app_mod.PROBLEM_S - 0.5)
+    assert a.state.status.startswith("gazebox cannot see the hold key")
+    wait(a, 1.0)
+    assert a.state.status == "" and capsys.readouterr().out == ""
+
+
+def test_secure_keyboard_entry_is_said_at_start_and_nothing_is_held_back_for_it(monkeypatch, qt_app, model, capsys):
+    """Whether it stops a bare modifier key is not certain, so the app says it and goes on as usual."""
+    warning = "Secure Keyboard Entry is on, and it blocks the hold key.\nTurn it off: in Terminal it is in the Terminal menu."
+    a = make_app(monkeypatch, qt_app, model)
+    a.listener.warning = warning
+    start_app(a, monkeypatch)
+    out = capsys.readouterr().out
+    assert out.count(warning) == 1 and out.index("gazebox running.") < out.index(warning)
+    assert a.state.dot == dot_of(a) and a.status_text.startswith("Ready")  # the dot is up, as on any start
+    a.step()
+    assert capsys.readouterr().out == ""
+    # With the key not heard at all, that is what is said, and once.
+    a = make_app(monkeypatch, qt_app, model)
+    a.listener.problem, a.listener.warning = NO_INPUT_MONITORING, None
+    start_app(a, monkeypatch)
+    assert "Secure Keyboard Entry" not in capsys.readouterr().out
+
+
+def test_a_key_that_turns_out_to_be_heard_takes_the_notice_back(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model)
+    a.listener.problem = NO_INPUT_MONITORING
+    start_app(a, monkeypatch)
+    capsys.readouterr()
+    look_and_hold(a, 500, 400)
+    assert a.listener.problem is None and a.status_text == "Ready, calibration error 80 px"
+    assert a.machine.selecting and a.state.box is not None  # and the hold is a hold
+    release(a, monkeypatch)
+    assert latest_selection()["kind"] == "region"
+
+
+def test_a_listener_that_ends_while_gazebox_runs_is_reported_the_same_way(monkeypatch, qt_app, model, capsys):
+    from gazebox import hotkey
+
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    capsys.readouterr()
+    a.step()
+    assert capsys.readouterr().out == "" and a.status_text.startswith("Ready")
+
+    a.listener.problem = hotkey.LISTENER_ENDED
+    a.step()
+    assert capsys.readouterr().out == hotkey.LISTENER_ENDED + "\n"
+    assert a.state.status == "gazebox no longer hears the hold key: its key listener has stopped."
+    assert a.status_text == a.state.status
+    a.step()
+    a.step()
+    assert capsys.readouterr().out == ""  # once
+
+
+def test_a_camera_error_is_what_a_hold_shows_in_place_of_a_guess(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model)
+    error = "Camera access is off for Terminal.\nTurn it on in System Settings > Privacy & Security > Camera."
+    a.tracker.error = error
+    a.step()
+    assert f"error: {error}" in capsys.readouterr().out
+    assert a.status_text == "Camera access is off for Terminal."
+
+    a.keys.put(("down", a.clock.t))
+    a.clock.t += 1.0
+    a.step()
+    assert a.state.status == "Camera access is off for Terminal."  # not "is your face in view?"
+    a.keys.put(("up", a.clock.t))
+    a.step()
+    assert a.state.status == "Camera access is off for Terminal."
+    assert capsys.readouterr().out == "Camera access is off for Terminal.\n"
+
+
+# ---- the menu bar item ----------------------------------------------------------------------
+
+
+class MenuTray:
+    """Stands in for QSystemTrayIcon, which the offscreen platform does not have."""
+
+    made = []
+
+    def __init__(self, icon):
+        self.menu, self.tooltip, self.shown = None, None, False
+        MenuTray.made.append(self)
+
+    @staticmethod
+    def isSystemTrayAvailable():
+        return True
+
+    def setContextMenu(self, menu):
+        self.menu = menu
+
+    def setToolTip(self, text):
+        self.tooltip = text
+
+    def setIcon(self, icon):
+        pass
+
+    def show(self):
+        self.shown = True
+
+    def hide(self):
+        self.shown = False
+
+    def isVisible(self):
+        return self.shown
+
+
+@pytest.fixture
+def tray(monkeypatch):
+    MenuTray.made = []
+    monkeypatch.setattr(QtWidgets, "QSystemTrayIcon", MenuTray)
+    return MenuTray
+
+
+def menu_texts(a):
+    return ["-" if action.isSeparator() else action.text() for action in a.menu.menu.actions()]
+
+
+def test_the_app_has_everything_the_menu_asks_of_a_controller(monkeypatch, qt_app, model):
+    from gazebox import menubar
+
+    a = make_app(monkeypatch, qt_app, model)
+    for attribute in ("status_text", "paused", "skydive"):
+        assert attribute in menubar.Controller.__annotations__ and hasattr(a, attribute)
+    for method in ("toggle_pause", "recentre", "recalibrate", "set_skydive", "open_config", "quit"):
+        assert callable(getattr(menubar.Controller, method)) and callable(getattr(a, method))
+    assert a.status_text == "Ready, calibration error 80 px" and a.paused is False and a.skydive is False
+    model.error_px = None
+    assert a.status_text == "Ready, calibration error unknown"
+
+
+def test_the_item_is_made_at_start_and_start_up_says_what_it_does(monkeypatch, qt_app, model, capsys, tray):
+    a = make_app(monkeypatch, qt_app, model, menu_bar=True)
+    assert a.menu is None  # not before start
+    start_app(a, monkeypatch)
+    out = capsys.readouterr().out
+    assert "The gazebox item in the menu bar pauses, re-centres, recalibrates and quits (--no-menu: no item).\n" in out
+    [item] = tray.made
+    assert item.shown and a.menu.tray is item and a.menu.error is None
+    assert menu_texts(a)[0] == "gazebox: Ready, calibration error 80 px"
+    assert item.tooltip == "gazebox: Ready, calibration error 80 px"
+    a.shutdown()
+    assert not item.shown  # the item leaves the menu bar with gazebox
+
+
+def test_no_item_when_the_menu_is_switched_off(monkeypatch, qt_app, model, capsys, tray):
+    a = make_app(monkeypatch, qt_app, model, menu_bar=False)
+    start_app(a, monkeypatch)
+    assert a.menu is None and tray.made == [] and "menu bar" not in capsys.readouterr().out
+    a.toggle_pause()  # what the menu does still works without one
+    assert a.paused
+    a.shutdown()
+
+
+def test_without_a_menu_bar_gazebox_says_so_once_and_runs(monkeypatch, qt_app, model, capsys):
+    """The offscreen platform has no system tray, like a Mac on which the item cannot be made."""
+    a = make_app(monkeypatch, qt_app, model, menu_bar=True)
+    start_app(a, monkeypatch)
+    out = capsys.readouterr().out
+    assert out.count("There is no menu bar or system tray here. gazebox runs without its menu.") == 1
+    assert "The gazebox item in the menu bar" not in out and "Ctrl+C to quit." in out
+    assert a.state.dot == dot_of(a)  # everything else is as it would be
+    for _ in range(3):
+        a.step()
+    a.toggle_pause()
+    a.toggle_pause()
+    assert "menu bar or system tray" not in capsys.readouterr().out
+    assert select_region(a, monkeypatch)
+
+
+def test_a_menu_that_cannot_be_built_at_all_does_not_stop_gazebox(monkeypatch, qt_app, model, capsys):
+    def broken(*args):
+        raise RuntimeError("no menus today")
+
+    monkeypatch.setattr(QtWidgets, "QMenu", broken)
+    a = make_app(monkeypatch, qt_app, model, menu_bar=True)
+    start_app(a, monkeypatch)
+    out = capsys.readouterr().out
+    assert "The menu bar item could not be created (no menus today). gazebox runs without it." in out
+    a.toggle_pause()
+    assert a.paused
+    a.toggle_pause()
+    assert select_region(a, monkeypatch) is not None
+
+
+def test_choosing_from_the_menu_reaches_the_app_and_the_menu_follows(monkeypatch, qt_app, model, capsys, tray):
+    a = make_app(monkeypatch, qt_app, model, menu_bar=True, recenter="off")
+    start_app(a, monkeypatch)
+    capsys.readouterr()
+    actions = a.menu.actions
+
+    actions["pause"].trigger()
+    assert a.paused and actions["pause"].text() == "Resume tracking" and not actions["recentre"].isEnabled()
+    assert actions["status"].text() == "gazebox: Paused" and tray.made[0].tooltip == "gazebox: Paused"
+    actions["pause"].trigger()
+    assert not a.paused and actions["pause"].text() == "Pause tracking"
+    assert actions["status"].text() == "gazebox: Ready, calibration error 80 px"
+
+    actions["skydive"].trigger()
+    assert a.skydive and a.settings.pin_s == config.SKYDIVE_PIN_S and actions["skydive"].isChecked()
+    actions["recentre"].trigger()
+    assert a.state.dot == dot_of(a)
+    quits = []
+    monkeypatch.setattr(a, "qt_app", types.SimpleNamespace(quit=lambda: quits.append(1)))
+    actions["quit"].trigger()
+    assert quits == [1]
+    out = capsys.readouterr().out  # all of it was said in the terminal as it happened
+    for said in ("Paused: the camera is off.", "Tracking again.", "Skydive mode on:", "Re-centre: look at the dot", "Quitting gazebox."):
+        assert said in out
+
+    # A problem shows at the top of the menu as soon as it is known, and goes when it does.
+    a.listener.problem = NO_INPUT_MONITORING
+    a.step()
+    assert actions["status"].text() == "gazebox: gazebox cannot see the hold key: Input Monitoring is off for Terminal."
+    a.listener.problem = None
+    a.step()
+    assert actions["status"].text() == "gazebox: Ready, calibration error 80 px"
+    a.tracker.error = "Camera 0 did not open: another app is using it, or there is no camera 0.\nClose it."
+    a.step()
+    assert actions["status"].text().startswith("gazebox: Camera 0 did not open")
+
+
+# ---- pause and resume -----------------------------------------------------------------------
+
+
+def test_pause_stops_the_tracker_so_the_camera_goes_off_and_resume_starts_it_again(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    assert a.tracker.calls == ["start"]
+    capsys.readouterr()
+
+    a.toggle_pause()
+    assert a.paused and a.tracker.calls == ["start", "stop"] and a.status_text == "Paused"
+    assert capsys.readouterr().out == (
+        "Paused: the camera is off. Resume tracking in the gazebox menu switches it back on.\n"
+    )
+    a.toggle_pause()
+    assert not a.paused and a.tracker.calls == ["start", "stop", "start"]
+    assert capsys.readouterr().out == "Tracking again.\n" and a.status_text.startswith("Ready")
+    assert select_region(a, monkeypatch) is not None
+
+
+def test_a_hold_while_paused_says_so_and_captures_nothing(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    # The eyes were on a spot just before the pause. That is not where they are afterwards.
+    watch(a, synthetic_features(300, 300), 1.0)
+    assert len(a.raw_history) > 20
+    a.toggle_pause()
+    assert len(a.raw_history) == 0
+    # A frame that was on its way when the tracker stopped is not taken either.
+    a.tracker.q.put((a.clock.t, synthetic_features(300, 300)))
+    capsys.readouterr()
+    monkeypatch.setattr(app_mod, "grab_primary", lambda: pytest.fail("captured while paused"))
+    a.keys.put(("down", a.clock.t))
+    a.clock.t += 1.0
+    a.step()
+    assert a.state.box is None and a.state.status == app_mod.PAUSED_TEXT
+    assert a.state.status == "Paused: choose Resume tracking in the gazebox menu"
+    a.keys.put(("up", a.clock.t))
+    a.step()
+    assert a.state.status == app_mod.PAUSED_TEXT and latest_selection() is None
+    assert capsys.readouterr().out == app_mod.PAUSED_TEXT + "\n"
+
+
+def test_pause_takes_down_whatever_is_on_screen(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, pin_s=20.0, recenter="off")
+    start_app(a, monkeypatch)
+    select_region(a, monkeypatch)
+    assert a.state.pin is not None
+    look_and_hold(a, 400, 300)  # and the key is down again
+    assert a.machine.selecting
+    a.toggle_pause()
+    assert a.state.pin is None and a.state.box is None and not a.machine.holding
+    a.keys.put(("up", a.clock.t))  # the release of that hold is nothing now
+    a.step()
+    assert a.state.box is None and a.state.flash is None
+
+    a.toggle_pause()
+    a.recentre()
+    assert a.state.dot is not None
+    a.toggle_pause()
+    assert a.state.dot is None and not a.invite_until
+
+
+def test_a_camera_that_fails_after_resume_is_reported_again(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    a.tracker.error = "Camera 0 did not open: another app is using it, or there is no camera 0.\nClose it."
+    a.step()
+    assert "error: Camera 0 did not open" in capsys.readouterr().out
+    a.toggle_pause()
+    a.tracker.error = None
+    a.toggle_pause()
+    a.step()
+    assert "error:" not in capsys.readouterr().out
+    a.tracker.error = "Camera access is off for Terminal.\nTurn it on."
+    a.step()
+    assert "error: Camera access is off for Terminal." in capsys.readouterr().out
+
+
+# ---- re-centre from the menu ------------------------------------------------------------------
+
+
+def test_recentre_from_the_menu_puts_the_dot_up_and_waits_for_the_tap(monkeypatch, qt_app, model, capsys):
+    """The eyes are on the menu when the item is chosen, so nothing is measured until the user taps."""
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    capsys.readouterr()
+    a.recentre()
+    assert capsys.readouterr().out == (
+        "Re-centre: look at the dot in the middle of the screen and tap [alt_r]. Esc skips it.\n"
+    )
+    assert a.state.dot == dot_of(a) and a.state.dot_text == INVITE and a.recentering is None
+    a.recentre()  # chosen again while the dot is up: nothing new
+    assert capsys.readouterr().out == "" and a.recentering is None
+    watch(a, seen(dot_of(a)[0], 10), 2.0)  # looking at the menu bar
+    assert a.recentering is None and a.offset == (0.0, 0.0)
+    watch(a, seen(*dot_of(a)), 0.4)
+    tap(a)
+    assert a.recentering is not None
+    watch(a, seen(*dot_of(a)), 2.0)
+    assert a.offset != (0.0, 0.0) and a.state.dot is None
+
+
+def test_recentre_from_the_menu_clears_a_marker_first(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, pin_s=20.0, recenter="off")
+    start_app(a, monkeypatch)
+    select_region(a, monkeypatch)
+    assert a.state.pin is not None
+    a.recentre()
+    assert a.state.pin is None and a.state.dot == dot_of(a)
+    tap(a)  # the tap is for the dot, not for a marker that is no longer there
+    assert a.recentering is not None
+
+
+def test_recentre_says_why_it_cannot_when_paused_or_when_the_key_is_not_heard(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    a.toggle_pause()
+    capsys.readouterr()
+    a.recentre()
+    assert capsys.readouterr().out == "Re-centre needs the camera: resume tracking first.\n" and a.state.dot is None
+    a.toggle_pause()
+
+    a.listener.problem = NO_INPUT_MONITORING
+    a.step()
+    wait(a, app_mod.PROBLEM_S + 1)
+    capsys.readouterr()
+    a.recentre()  # the dot would wait for a tap that cannot come
+    assert a.state.dot is None and a.state.status.startswith("gazebox cannot see the hold key")
+    assert capsys.readouterr().out == NO_INPUT_MONITORING + "\n"
+
+
+# ---- recalibrate ------------------------------------------------------------------------------
+
+
+class Child:
+    """Stands in for the `gazebox calibrate` process."""
+
+    def __init__(self, cmd):
+        self.cmd, self.returncode, self.terminated = cmd, None, False
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+
+
+@pytest.fixture
+def children(monkeypatch):
+    started = []
+    monkeypatch.setattr(app_mod.subprocess, "Popen", lambda cmd: started.append(Child(cmd)) or started[-1])
+    return started
+
+
+def test_recalibrate_runs_gazebox_calibrate_with_tracking_paused_and_takes_up_the_result(
+    monkeypatch, qt_app, model, capsys, children
+):
+    a = make_app(monkeypatch, qt_app, model, camera_index=1, recenter="off", screen=SCREEN)
+    start_app(a, monkeypatch)
+    a.offset = (30.0, -12.0)  # from a re-centre under the old calibration
+    box_before = a.box_wh
+    capsys.readouterr()
+
+    a.recalibrate()
+    [child] = children
+    assert child.cmd == [sys.executable, "-m", "gazebox", "calibrate", "--camera", "1"]
+    assert a.tracker.calls == ["start", "stop"]  # the calibration needs the camera
+    assert a.paused and a.status_text == "Calibrating"
+    assert capsys.readouterr().out == "Recalibrating: tracking is paused until the calibration window closes.\n"
+
+    # While its window is open the app goes on running, and the other items say what is going on.
+    a.step()
+    a.toggle_pause()
+    a.recalibrate()
+    a.recentre()
+    assert len(children) == 1 and a.paused and a.tracker.calls == ["start", "stop"]
+    out = capsys.readouterr().out
+    assert out.count("Calibration is running: gazebox carries on when its window closes.") == 2
+    assert "Re-centre needs the camera" in out
+    a.keys.put(("down", a.clock.t))
+    a.clock.t += 1.0
+    a.step()
+    assert a.state.status == app_mod.CALIBRATING_TEXT
+    a.keys.put(("up", a.clock.t))
+    a.step()
+    capsys.readouterr()
+
+    # The child saves a finer calibration and ends.
+    finer = dataclasses.replace(model, error_px=40.0, rms_x_px=30.0, rms_y_px=34.0)
+    finer.save(config.calibration_path())
+    child.returncode = 0
+    a.step()
+    assert a.calibrating is None and not a.paused and a.tracker.calls == ["start", "stop", "start"]
+    assert a.model.error_px == 40.0 and a.box_wh != box_before and a.box_wh == a.estimator.box_wh
+    assert a.offset == (0.0, 0.0)  # the old offset belonged to the old calibration
+    out = capsys.readouterr().out
+    assert out.startswith(f"Using the new calibration: error 40 px, box {a.box_wh[0]} x {a.box_wh[1]} px.\n")
+    assert out.endswith("Tracking again.\n") and a.status_text == "Ready, calibration error 40 px"
+    rect = select_region(a, monkeypatch)
+    assert tuple(rect[2:]) == a.box_wh and latest_selection()["calibration_error_px"] == 40.0
+
+
+def test_a_calibration_that_was_not_finished_leaves_the_one_from_before(monkeypatch, qt_app, model, capsys, children):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    a.recalibrate()
+    capsys.readouterr()
+    children[0].returncode = 1  # Esc in the calibration window
+    a.step()
+    assert a.model is model and not a.paused and a.tracker.calls == ["start", "stop", "start"]
+    assert capsys.readouterr().out == (
+        "No new calibration was saved, so the one from before stays in use. Tracking again.\n"
+    )
+
+
+def test_a_new_calibration_that_cannot_be_read_leaves_the_one_from_before(monkeypatch, qt_app, model, capsys, children):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    a.recalibrate()
+    capsys.readouterr()
+    config.calibration_path().parent.mkdir(parents=True, exist_ok=True)
+    config.calibration_path().write_text('{"version": 99}')
+    children[0].returncode = 0
+    a.step()
+    assert a.model is model and not a.paused
+    out = capsys.readouterr().out
+    assert out.startswith(f"The new calibration in {config.calibration_path()} cannot be used (")
+    assert out.endswith("so the one from before stays in use. Tracking again.\n")
+
+
+def test_a_calibration_that_cannot_be_started_resumes_at_once(monkeypatch, qt_app, model, capsys):
+    def refuse(cmd):
+        raise OSError("cannot fork")
+
+    monkeypatch.setattr(app_mod.subprocess, "Popen", refuse)
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    capsys.readouterr()
+    a.recalibrate()
+    assert a.calibrating is None and not a.paused and a.tracker.calls == ["start", "stop", "start"]
+    assert capsys.readouterr().out == "The calibration could not be started (cannot fork).\n"
+
+
+def test_quitting_while_the_calibration_runs_ends_it_too(monkeypatch, qt_app, model, children):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    a.recalibrate()
+    a.shutdown()
+    assert children[0].terminated
+    assert a.listener.stopped and a.tracker.calls[-1] == "stop"
+
+
+# ---- Skydive mode, the config file, quit ------------------------------------------------------
+
+
+def test_the_skydive_switch_turns_the_marker_on_and_off_for_this_run(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    capsys.readouterr()
+    a.set_skydive(True)
+    assert a.skydive and a.settings.pin_s == config.SKYDIVE_PIN_S
+    out = capsys.readouterr().out
+    assert out.startswith("Skydive mode on: each selection stays marked for 20 s.")
+    assert "`gazebox skydive`" in out
+    assert 'It stays on until gazebox quits. To start in it every time, set mode = "skydive" in the config file.' in out
+    select_region(a, monkeypatch)
+    assert a.state.pin is not None
+
+    a.set_skydive(False)
+    assert not a.skydive and a.settings.pin_s == 0.0
+    assert a.state.pin is None  # the marker of the last selection goes with the mode
+    assert capsys.readouterr().out == "Skydive mode off: selections are not marked. It stays off until gazebox quits.\n"
+
+
+def test_a_marker_time_the_user_set_stays_whatever_the_switch_says(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, pin_s=5.0, recenter="off")
+    a.set_skydive(True)
+    assert a.skydive and a.settings.pin_s == 5.0
+    assert "each selection stays marked for 5 s" in capsys.readouterr().out
+    a.set_skydive(False)
+    assert a.settings.pin_s == 5.0
+    assert capsys.readouterr().out.startswith("Skydive mode off: each selection stays marked for 5 s.")
+
+    a = make_app(monkeypatch, qt_app, model, skydive=True, pin_s=0.0, recenter="off")  # --skydive --pin 0
+    a.set_skydive(False)
+    a.set_skydive(True)
+    assert a.settings.pin_s == 0.0 and "Skydive mode on: selections are not marked." in capsys.readouterr().out
+
+
+def test_open_config_opens_the_file_the_way_gazebox_config_edit_does(monkeypatch, qt_app, model, capsys):
+    from gazebox import cli
+
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    a = make_app(monkeypatch, qt_app, model)
+    a.open_config()
+    out = capsys.readouterr().out
+    assert config.config_path().read_text() == config.config_template()
+    assert f"Created {config.config_path()}." in out and "then start gazebox again" in out
+
+
+def test_quit_says_so_and_ends_the_event_loop(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, screen=SCREEN)
+    quits = []
+    a.qt_app = types.SimpleNamespace(quit=lambda: quits.append(1))
+    a.quit()
+    assert quits == [1] and capsys.readouterr().out == "Quitting gazebox.\n"
+
+
+# ---- run_app ------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def running(monkeypatch, qt_app, model):
+    """run_app with a fake camera and fake keys. `go(settings)` runs it until the event loop has turned once."""
+    from PySide6.QtCore import QTimer
+
+    from gazebox import macos, setup
+
+    import gazebox.tracker
+
+    seen_while_running = {}
+    monkeypatch.setattr(app_mod, "HotkeyListener", FakeKeys)
+    monkeypatch.setattr(gazebox.tracker, "GazeTracker", FakeTracker)
+    monkeypatch.setattr(app_mod.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(macos, "hide_dock_icon", lambda: seen_while_running.setdefault("dock_hidden", True))
+
+    def go(settings=None, calibrated=True):
+        if calibrated:
+            model.save(config.calibration_path())
+
+        def look_and_quit():
+            seen_while_running["pid_file"] = config.pid_path().read_text() if config.pid_path().exists() else None
+            seen_while_running["other"] = setup.other_instance()
+            qt_app.quit()
+
+        QTimer.singleShot(0, look_and_quit)
+        guard = QTimer()
+        guard.setSingleShot(True)
+        guard.timeout.connect(qt_app.quit)
+        guard.start(20000)
+        try:
+            return app_mod.run_app(settings or config.Settings(recenter="off", menu_bar=False))
+        finally:
+            guard.stop()
+
+    go.seen = seen_while_running
+    return go
+
+
+def test_run_app_keeps_a_pid_file_for_as_long_as_it_runs(running, capsys):
+    assert running() == 0
+    assert running.seen["pid_file"] == f"{os.getpid()}\n" and running.seen["other"] is None
+    assert not config.pid_path().exists()  # gone with the app
+    assert "gazebox running." in capsys.readouterr().out
+    assert QtWidgets.QApplication.instance().quitOnLastWindowClosed() is False
+
+
+def test_run_app_hides_the_dock_icon_only_as_a_menu_bar_app(running):
+    assert running(config.Settings(recenter="off", menu_bar=False)) == 0
+    assert "dock_hidden" not in running.seen  # no menu: a program in the terminal, with its icon in the Dock
+    assert running(config.Settings(recenter="off", menu_bar=True)) == 0
+    assert running.seen["dock_hidden"] is True
+
+
+def test_run_app_without_a_calibration_says_what_to_run(running, capsys):
+    assert running(calibrated=False) == 1
+    assert capsys.readouterr().out == "No calibration yet. Run `gazebox calibrate` first.\n"
+    assert not config.pid_path().exists()
+
+
+@pytest.mark.parametrize("content", ['{"version": 0}', "{not json", '{"version": 1, "mean": [1]}', "[1, 2]", "null"])
+def test_a_calibration_file_that_cannot_be_used_ends_with_what_to_run_and_no_traceback(running, capsys, content):
+    config.calibration_path().parent.mkdir(parents=True, exist_ok=True)
+    config.calibration_path().write_text(content)
+    assert running(calibrated=False) == 1
+    out = capsys.readouterr().out
+    assert out.startswith(f"The calibration in {config.calibration_path()} cannot be used (")
+    assert out.rstrip().endswith("Run `gazebox calibrate`.")
+
+
+def test_a_calibration_file_from_version_1_still_loads(running, model, capsys):
+    assert running() == 0  # `model.save` writes format version 1, the one users have on disk
+    import json
+
+    assert json.loads(config.calibration_path().read_text())["version"] == 1
+    assert "gazebox running. Calibration error 80 px" in capsys.readouterr().out
+
+
+def test_the_pid_file_goes_even_when_the_app_cannot_start(running, monkeypatch, capsys):
+    def no_start(self):
+        raise RuntimeError("no camera thread")
+
+    monkeypatch.setattr(app_mod.GazeboxApp, "start", no_start)
+    with pytest.raises(RuntimeError):
+        running()
+    assert not config.pid_path().exists()

@@ -19,6 +19,26 @@ def gazebox_home(tmp_path, monkeypatch):
     return tmp_path / "gazebox-home"
 
 
+@pytest.fixture(autouse=True)
+def no_real_first_run(monkeypatch):
+    """The first-run walk-through asks macOS for permissions, downloads, opens windows and waits for keys.
+
+    A test that reaches it has to bring its own machine (see test_setup.py).
+    One that forgets fails here at once, and neither hangs the suite nor puts
+    a permission prompt on the screen of whoever runs it.
+    """
+    from gazebox import setup
+
+    def refuse(name):
+        def reached(self, *args, **kwargs):
+            raise AssertionError(f"a test reached the real setup.System.{name}; give the walk-through a stand-in")
+
+        return reached
+
+    for name in ("request", "open_settings", "download_model", "calibrate", "key_heard", "screen_recording_now"):
+        monkeypatch.setattr(setup.System, name, refuse(name))
+
+
 def pynput_mac_key_names() -> list[str]:
     """The key names pynput has on macOS, read from its source: the module itself only imports on a Mac."""
     source = Path(find_spec("pynput").origin).parent / "keyboard" / "_darwin.py"

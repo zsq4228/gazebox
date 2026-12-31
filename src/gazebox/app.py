@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import queue
 import signal
+import subprocess
+import sys
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -15,7 +17,7 @@ from gazebox.calibration import RecenterSession, recenter_look
 from gazebox.capture import crop, encode_png, grab_primary
 from gazebox.features import FEATURE_NAMES, HEAD_FEATURES
 from gazebox.filters import OneEuroFilter
-from gazebox.hotkey import Action, HoldTapMachine, KeyListener
+from gazebox.hotkey import Action, HoldTapMachine, HotkeyListener
 from gazebox.model import GazeModel
 from gazebox.pointer import warp_cursor
 from gazebox.posture import PostureMonitor
@@ -43,6 +45,18 @@ RECENTER_NO_FACE_TEXT = "No face in view, so no re-centre."
 RECENTER_RETRY = " Double-tap to try again."
 MOVED_TEXT = "You have moved since calibrating."
 MOVED_REMEDY = " Double-tap to re-centre."
+NO_GAZE_HOLD = "No gaze yet: is your face in view?"
+NO_GAZE_RELEASE = "No gaze data: check camera and lighting"
+PAUSED_TEXT = "Paused: choose Resume tracking in the gazebox menu"
+CALIBRATING_TEXT = "Calibration is running: gazebox carries on when its window closes"
+# A problem with the camera or the key stays on the overlay this long: it has
+# to be noticed by someone who is not looking for it.
+PROBLEM_S = 8.0
+
+
+def headline(text: str) -> str:
+    """The first line of a message, which says what is wrong; the lines after it say what to do."""
+    return text.split("\n", 1)[0]
 
 
 def cap_notice(cap: int, coverage: float | None, wanted: float) -> str:
@@ -84,16 +98,11 @@ class GazeboxApp:
         self.clock = time.monotonic  # the tests put their own clock here
         geo = qt_app.primaryScreen().geometry()
         self.screen_w, self.screen_h = geo.width(), geo.height()
-        if tuple(model.screen) != (self.screen_w, self.screen_h):
-            print(
-                f"warning: calibrated on a {model.screen[0]}x{model.screen[1]} screen, "
-                f"now {self.screen_w}x{self.screen_h}. Run `gazebox calibrate` again."
-            )
 
         self.overlay = Overlay(qt_app.primaryScreen())
         self.tracker = GazeTracker(settings.camera_index)
         self.keys: "queue.SimpleQueue[tuple[str, float]]" = queue.SimpleQueue()
-        self.listener = KeyListener(settings.hotkey, self.keys)
+        self.listener = HotkeyListener(settings.hotkey, self.keys, settings.hotkey_backend)
         self.machine = HoldTapMachine(
             settings.min_hold_s, settings.review_timeout_s, settings.max_hold_s, settings.double_tap_s
         )
@@ -103,25 +112,9 @@ class GazeboxApp:
         self.raw_history: deque[tuple[float, float, float]] = deque(maxlen=600)
         self.filter = OneEuroFilter()
         self.smoothed: tuple[float, float] | None = None
-        # Which box a hold shows and what a release captures. The box for this
-        # calibration, its cap and how often it contains what is looked at are
-        # fixed from here on, so they are kept at hand.
-        self.estimator = HoldEstimator(settings, (self.screen_w, self.screen_h), model.axis_rms(), model.jitter_px)
-        self.box_wh, self.box_cap, self.coverage = (
-            self.estimator.box_wh,
-            self.estimator.box_cap,
-            self.estimator.coverage,
-        )
-        self.live = self.estimator.live
         self.moved_hint = ""
-        # With --trace, what every selection needs to be run again later (see trace.py).
-        self.tracer = (
-            trace.Recorder(settings, (self.screen_w, self.screen_h), model.error_figures()) if settings.trace else None
-        )
         self._trace_failed = False
-        # What the last re-centre measured. It is added to every prediction and
-        # lasts until gazebox quits: tomorrow the user sits differently again.
-        self.offset = (0.0, 0.0)
+        self._use_model(model)
         self.recentering: RecenterSession | None = None
         # The dot is up and waits for a tap until this time (0: it is not
         # waiting). Nothing is measured before the tap: it is the only sign
@@ -130,8 +123,17 @@ class GazeboxApp:
         # What the look before measured, while the dot asks for another one
         # because that was too large a change to take from a single look.
         self.unconfirmed: tuple[float, float] | None = None
-        self.posture = PostureMonitor(model.head_reference(), model.head_std, settings.posture_threshold)
         self.executor = ThreadPoolExecutor(max_workers=1)
+        # Paused from the menu: the tracker is stopped, so the camera is off.
+        self.paused = False
+        # `gazebox calibrate` running as a child process, started from the menu.
+        self.calibrating: subprocess.Popen | None = None
+        self.menu = None  # the menu bar item, once start() has made one
+        # Why the hold key is not heard, as last reported; None while it is.
+        self._hotkey_problem: str | None = None
+        # The marker time was not set by the user, so it goes with Skydive mode
+        # when that is switched in the menu.
+        self._pin_follows_mode = settings.pin_s == config.default_pin_s(settings.skydive)
 
         self.generation = 0  # bumps on every new selection or cancel; stale work is dropped
         self.pending: Future | None = None
@@ -152,6 +154,41 @@ class GazeboxApp:
         self.timer = QTimer()
         self.timer.timeout.connect(self.step)
 
+    def _use_model(self, model: GazeModel) -> None:
+        """Work from this calibration: its box, its posture reference, no offset, and no gaze from before."""
+        self.model = model
+        if tuple(model.screen) != (self.screen_w, self.screen_h):
+            print(
+                f"warning: calibrated on a {model.screen[0]}x{model.screen[1]} screen, "
+                f"now {self.screen_w}x{self.screen_h}. Run `gazebox calibrate` again."
+            )
+        settings, screen = self.settings, (self.screen_w, self.screen_h)
+        # Which box a hold shows and what a release captures. The box for this
+        # calibration, its cap and how often it contains what is looked at are
+        # fixed from here on, so they are kept at hand.
+        self.estimator = HoldEstimator(settings, screen, model.axis_rms(), model.jitter_px)
+        self.box_wh, self.box_cap, self.coverage = (
+            self.estimator.box_wh,
+            self.estimator.box_cap,
+            self.estimator.coverage,
+        )
+        self.live = self.estimator.live
+        # With --trace, what every selection needs to be run again later (see trace.py).
+        self.tracer = trace.Recorder(settings, screen, model.error_figures()) if settings.trace else None
+        # What the last re-centre measured. It is added to every prediction and
+        # lasts until gazebox quits: tomorrow the user sits differently again.
+        self.offset = (0.0, 0.0)
+        self.posture = PostureMonitor(model.head_reference(), model.head_std, settings.posture_threshold)
+        self._forget_gaze()
+
+    def _forget_gaze(self) -> None:
+        """Drop the gaze collected so far: what comes next must not be mixed with it."""
+        self.raw_history.clear()
+        if self.tracer is not None:
+            self.tracer.clear()
+        self.filter.reset()
+        self.smoothed = None
+
     # ---- lifecycle -------------------------------------------------------
 
     def start(self) -> None:
@@ -160,6 +197,7 @@ class GazeboxApp:
         self.overlay.show()
         self.timer.start(16)
         signal.signal(signal.SIGINT, lambda *_: self.qt_app.quit())
+        menu_line = self._make_menu() if self.settings.menu_bar else ""
         err = f"{self.model.error_px:.0f} px" if self.model.error_px else "unknown"
         key = self.settings.hotkey
         print(
@@ -203,9 +241,14 @@ class GazeboxApp:
                 if self.settings.skydive
                 else ""
             )
+            + menu_line
             + "Ctrl+C to quit."
         )
-        if self.settings.recenter == "start":
+        self._check_listener()
+        if self.listener.warning and not self._hotkey_problem:
+            print(self.listener.warning)
+        # The dot waits for a tap of the key, so it is no use while the key is not heard.
+        if self.settings.recenter == "start" and not self._hotkey_problem:
             self._invite_recenter(self.clock(), RECENTER_INVITE)
 
     def shutdown(self) -> None:
@@ -213,12 +256,206 @@ class GazeboxApp:
         self.listener.stop()
         self.tracker.stop()
         self.executor.shutdown(wait=False, cancel_futures=True)
+        if self.menu is not None:
+            self.menu.close()
+        if self.calibrating is not None and self.calibrating.poll() is None:
+            self.calibrating.terminate()
+
+    def _make_menu(self) -> str:
+        """Put the item in the menu bar. Returns the line start-up prints about it.
+
+        The item is a convenience: when it cannot be made, gazebox says so
+        here, once, and runs without it.
+        """
+        from gazebox.menubar import MenuBar
+
+        self.menu = MenuBar(self)
+        if self.menu.error:
+            return self.menu.error + "\n"
+        return "The gazebox item in the menu bar pauses, re-centres, recalibrates and quits (--no-menu: no item).\n"
+
+    def _refresh_menu(self) -> None:
+        if self.menu is not None:
+            self.menu.refresh()
+
+    # ---- what the menu bar item shows and does (menubar.Controller) -------
+
+    @property
+    def skydive(self) -> bool:
+        return self.settings.skydive
+
+    @property
+    def status_text(self) -> str:
+        """One short line for the top of the menu: what gazebox is doing, or what is in its way."""
+        if self.calibrating is not None:
+            return "Calibrating"
+        if self.paused:
+            return "Paused"
+        for problem in (self.tracker.error, self._hotkey_problem):
+            if problem:
+                return headline(problem)
+        error = f"{self.model.error_px:.0f} px" if self.model.error_px else "unknown"
+        return f"Ready, calibration error {error}"
+
+    def toggle_pause(self) -> None:
+        """Pause: stop the tracker, so that the camera and its light go off. Resume: start it again."""
+        if self.calibrating is not None:
+            print(CALIBRATING_TEXT + ".")
+        elif self.paused:
+            self._resume()
+            print("Tracking again.")
+        else:
+            self._pause()
+            print("Paused: the camera is off. Resume tracking in the gazebox menu switches it back on.")
+
+    def _pause(self) -> None:
+        self.paused = True
+        self._clear_screen()
+        self.tracker.stop()
+        self._forget_gaze()
+        self._refresh_menu()
+
+    def _resume(self) -> None:
+        self.paused = False
+        self._reported_error = False  # the camera is opened afresh, and may fail afresh
+        self._forget_gaze()
+        self.tracker.start()
+        self._refresh_menu()
+
+    def recentre(self) -> None:
+        """Put the re-centre dot up. It waits for a tap of the key, which says that the eyes are on it."""
+        key = self.settings.hotkey
+        if self.paused or self.calibrating is not None:
+            print("Re-centre needs the camera: resume tracking first.")
+        elif self._hotkey_problem:
+            # The tap the dot would wait for cannot come.
+            print(self._hotkey_problem)
+            self._flash(None, headline(self._hotkey_problem), seconds=PROBLEM_S, say=False)
+        elif self.recentering is None and not self.invite_until:
+            self._clear_screen()
+            print(f"Re-centre: look at the dot in the middle of the screen and tap [{key}]. Esc skips it.")
+            self._invite_recenter(self.clock(), RECENTER_INVITE)
+
+    def recalibrate(self) -> None:
+        """Run `gazebox calibrate` in a process of its own, with tracking paused, and take up its result.
+
+        A child process, because the calibration window needs the keyboard and
+        the front of the screen, which this process gave up to be a menu bar
+        app. step() notices when it ends.
+        """
+        if self.calibrating is not None:
+            print(CALIBRATING_TEXT + ".")
+            return
+        self._pause()  # the calibration needs the camera
+        cmd = [sys.executable, "-m", "gazebox", "calibrate", "--camera", str(self.settings.camera_index)]
+        try:
+            self.calibrating = subprocess.Popen(cmd)
+        except OSError as e:
+            print(f"The calibration could not be started ({e}).")
+            self._resume()
+            return
+        print("Recalibrating: tracking is paused until the calibration window closes.")
+        self._refresh_menu()
+
+    def _poll_calibration(self) -> None:
+        child = self.calibrating
+        if child is None or child.poll() is None:
+            return
+        self.calibrating = None
+        from gazebox.setup import load_calibration
+
+        model, problem = load_calibration() if child.returncode == 0 else (None, None)
+        if model is not None:
+            self._use_model(model)
+            err = f"{model.error_px:.0f} px" if model.error_px else "unknown"
+            print(
+                f"Using the new calibration: error {err}, box {self.box_wh[0]} x {self.box_wh[1]} px.\n"
+                + cap_notice(self.box_cap, self.coverage, self.settings.box_coverage)
+                + "Tracking again."
+            )
+        elif problem:
+            print(f"The new calibration in {problem}, so the one from before stays in use. Tracking again.")
+        else:
+            print("No new calibration was saved, so the one from before stays in use. Tracking again.")
+        self._resume()
+
+    def set_skydive(self, on: bool) -> None:
+        """Switch Skydive mode for the rest of this run: the marker on each selection, and the hints."""
+        self.settings.skydive = bool(on)
+        if self._pin_follows_mode:
+            self.settings.pin_s = config.default_pin_s(self.settings.skydive)
+        pin = self.settings.pin_s
+        if pin <= 0:
+            self._unpin()
+        marked = f"each selection stays marked for {pin:.0f} s" if pin > 0 else "selections are not marked"
+        if self.settings.skydive:
+            print(
+                f"Skydive mode on: {marked}. Select first, then tell Skydive what to do with it. "
+                "Run `gazebox skydive` once for the custom instructions to paste into Skydive.\n"
+                'It stays on until gazebox quits. To start in it every time, set mode = "skydive" in the config file.'
+            )
+        else:
+            print(f"Skydive mode off: {marked}. It stays off until gazebox quits.")
+        self._refresh_menu()
+
+    def open_config(self) -> None:
+        from gazebox.cli import edit_config
+
+        edit_config(config.config_path())
+
+    def quit(self) -> None:
+        print("Quitting gazebox.")
+        self.qt_app.quit()
+
+    # ---- problems with the key ---------------------------------------------
+
+    def _check_listener(self) -> None:
+        """Report a change in whether the hold key is heard: in the terminal, on the overlay and in the menu.
+
+        It covers a listener that could not start, one that has ended since,
+        and Input Monitoring being off. A problem is said once, until it changes.
+        """
+        problem = self.listener.problem
+        if problem == self._hotkey_problem:
+            return
+        self._hotkey_problem = problem
+        if problem:
+            print(problem)
+            self._stop_recenter()  # the dot waits for a tap that cannot come
+            self._flash(None, headline(problem), seconds=PROBLEM_S, say=False)
+        self._refresh_menu()
+
+    def _no_gaze_text(self, held: bool) -> str:
+        """What a hold says when there is no gaze to go by: the reason, when gazebox knows it."""
+        if self.calibrating is not None:
+            return CALIBRATING_TEXT
+        if self.paused:
+            return PAUSED_TEXT
+        if self.tracker.error:
+            return headline(self.tracker.error)
+        return NO_GAZE_HOLD if held else NO_GAZE_RELEASE
+
+    def _clear_screen(self) -> None:
+        """Drop whatever is going on: a hold, candidates on screen, Claude's answer on its way, the dot, a marker."""
+        self.generation += 1
+        self.candidates = []
+        self.machine.reset()
+        self.recentering, self.invite_until, self.unconfirmed = None, 0.0, None
+        self.flash_until = self.pin_until = 0.0
+        if self.tracer is not None:
+            self.tracer.cancel()
+        self.state = self._State()
+        self._dirty = True
 
     # ---- main loop ------------------------------------------------------
 
     def step(self) -> None:
         now = self.clock()
-        for t, f in self.tracker.drain():
+        self._poll_calibration()
+        samples = self.tracker.drain()
+        if self.paused:
+            samples = []  # frames that were on their way when the tracker was stopped
+        for t, f in samples:
             self.posture.feed(t, f[HEAD_FEATURES])
             if self.recentering is not None:
                 self.recentering.feed(t, f)
@@ -234,6 +471,8 @@ class GazeboxApp:
             print(f"error: {self.tracker.error}")
             self._reported_error = True
             self._stop_recenter()  # no camera, so nothing to wait for
+            self._refresh_menu()
+        self._check_listener()
 
         while True:
             try:
@@ -241,6 +480,10 @@ class GazeboxApp:
             except queue.Empty:
                 break
             if kind == "down":
+                if self._hotkey_problem:
+                    # The key is heard after all, so the notice is taken back.
+                    self.listener.heard()
+                    self._check_listener()
                 actions = self.machine.key_down(t)
             elif kind == "up":
                 actions = self.machine.key_up(t)
@@ -270,7 +513,7 @@ class GazeboxApp:
                 self.state.box = self.estimator.rect(centre)
                 self.state.status = self.moved_hint
             elif now - self.machine.press_t >= NO_GAZE_HINT_S:
-                self.state.status = "No gaze yet: is your face in view?"
+                self.state.status = self._no_gaze_text(held=True)
             self._dirty = True
 
         if self.settings.show_gaze and self.smoothed is not None:
@@ -314,7 +557,7 @@ class GazeboxApp:
             centre = self.estimator.release(t, self.raw_history)
             if centre is None:
                 self._write_trace(t, None, None)
-                self._flash(None, "No gaze data: check camera and lighting")
+                self._flash(None, self._no_gaze_text(held=False))
                 return
             rect = self.estimator.rect(centre)
             self.overlay.clear_now()
@@ -451,11 +694,7 @@ class GazeboxApp:
         self.posture.rebase(head)
         # The gaze recorded so far carries the offset from before. A hold that
         # starts now must not take its median over both.
-        self.raw_history.clear()
-        if self.tracer is not None:
-            self.tracer.clear()
-        self.filter.reset()
-        self.smoothed = None
+        self._forget_gaze()
         self._flash(None, recentered_text(moved_px))
 
     # ---- capture / snap ---------------------------------------------------
@@ -613,8 +852,14 @@ class GazeboxApp:
             text += " · marked"
         return text
 
-    def _flash(self, rect: Rect | None, text: str, pin: bool = False, seconds: float = FLASH_S) -> None:
-        """Show the outcome for `seconds`. With `pin`, leave the marker on `rect` afterwards."""
+    def _flash(
+        self, rect: Rect | None, text: str, pin: bool = False, seconds: float = FLASH_S, say: bool = True
+    ) -> None:
+        """Show the outcome for `seconds`. With `pin`, leave the marker on `rect` afterwards.
+
+        Text with no box to go with it is printed as well, unless `say` is
+        off because the caller has printed the longer version.
+        """
         now = self.clock()
         if pin and rect is not None and self.settings.pin_s > 0:
             self.state = self._State(pin=rect, status=text)
@@ -622,7 +867,7 @@ class GazeboxApp:
         else:
             self.state = self._State(flash=rect, status=text)
             self.pin_until = 0.0
-        if rect is None:
+        if rect is None and say:
             print(text)
         self.flash_until = now + seconds
         self._dirty = True
@@ -647,18 +892,35 @@ class GazeboxApp:
 
 
 def run_app(settings: config.Settings) -> int:
-    from PySide6.QtWidgets import QApplication
+    from gazebox import macos, setup
 
+    other = setup.other_instance()
+    if other is not None:
+        print(setup.already_running_text(other))
+        return 1
     path = config.calibration_path()
     if not path.exists():
         print("No calibration yet. Run `gazebox calibrate` first.")
         return 1
-    model = GazeModel.load(path)
+    model, problem = setup.load_calibration(path)
+    if model is None:
+        print(f"The calibration in {problem}. Run `gazebox calibrate`.")
+        return 1
+    from PySide6.QtWidgets import QApplication
+
+    # The application object may be there already: the first-run walk-through
+    # calibrates on it and then comes here.
     qt_app = QApplication.instance() or QApplication([])
     qt_app.setQuitOnLastWindowClosed(False)
+    if settings.menu_bar:
+        # A menu bar app has no Dock icon. This has to come after the
+        # application object, which is what puts the icon there.
+        macos.hide_dock_icon()
     app = GazeboxApp(settings, model, qt_app)
-    app.start()
+    setup.write_pid()
     try:
+        app.start()
         return qt_app.exec()
     finally:
         app.shutdown()
+        setup.clear_pid()

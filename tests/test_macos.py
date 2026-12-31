@@ -34,6 +34,9 @@ def test_everything_is_false_off_macos(monkeypatch):
     assert macos.warp_pointer(10, 10) is False
     assert macos.hide_dock_icon() is False
     assert macos.open_url("https://example.com") is False
+    assert macos.app_installed("com.apple.finder") is False and macos.skydive_installed() is False
+    assert macos.main_display_size() is None
+    assert macos.pump_run_loop(0.01) is False
 
 
 def test_everything_is_false_without_the_frameworks(mac):
@@ -41,6 +44,9 @@ def test_everything_is_false_without_the_frameworks(mac):
     assert macos.skydive_running() is False
     assert macos.warp_pointer(10, 10) is False
     assert macos.hide_dock_icon() is False
+    assert macos.app_installed("com.apple.finder") is False and macos.skydive_installed() is False
+    assert macos.main_display_size() is None
+    assert macos.pump_run_loop(0.01) is False
 
 
 def running_apps(running):
@@ -127,3 +133,75 @@ def test_open_url_survives_a_missing_or_stuck_open(mac, monkeypatch):
     assert macos.open_url("https://example.com") is False
     monkeypatch.setattr(macos.subprocess, "run", stuck)
     assert macos.open_url("https://example.com") is False
+
+
+def workspace(installed):
+    class Workspace:
+        def URLForApplicationWithBundleIdentifier_(self, bundle_id):
+            return f"file:///Applications/{bundle_id}.app/" if bundle_id in installed else None
+
+    class NSWorkspace:
+        @staticmethod
+        def sharedWorkspace():
+            return Workspace()
+
+    return NSWorkspace
+
+
+def test_app_installed_asks_the_workspace_where_the_app_is(mac):
+    mac("AppKit", NSWorkspace=workspace({"com.apple.finder"}))
+    assert macos.app_installed("com.apple.finder") is True
+    assert macos.app_installed("com.example.absent") is False
+    assert macos.skydive_installed() is False
+    mac("AppKit", NSWorkspace=workspace({macos.SKYDIVE_BUNDLE_ID}))
+    assert macos.skydive_installed() is True
+
+
+def display(width, height, main_id=69):
+    """Quartz as far as the size of the main display goes. Sizes come as floats, in points."""
+    size = types.SimpleNamespace(width=float(width), height=float(height))
+    asked = []
+
+    def bounds(display_id):
+        asked.append(display_id)
+        return types.SimpleNamespace(origin=types.SimpleNamespace(x=0.0, y=0.0), size=size)
+
+    return {"CGMainDisplayID": lambda: main_id, "CGDisplayBounds": bounds}, asked
+
+
+def test_main_display_size_is_the_size_in_points_as_whole_numbers(mac):
+    calls, asked = display(1512.0, 982.0)
+    mac("Quartz", **calls)
+    size = macos.main_display_size()
+    assert size == (1512, 982) and all(isinstance(side, int) for side in size)
+    assert asked == [69]  # the main display, by its id
+
+
+def test_a_display_size_that_makes_no_sense_is_no_answer(mac):
+    calls, _ = display(0.0, 0.0)
+    mac("Quartz", **calls)
+    assert macos.main_display_size() is None
+
+    def broken(display_id):
+        raise RuntimeError("no display")
+
+    mac("Quartz", CGMainDisplayID=lambda: 1, CGDisplayBounds=broken)
+    assert macos.main_display_size() is None
+
+
+def test_pump_run_loop_runs_the_loop_in_its_default_mode_for_that_long(mac):
+    ran = []
+    quartz = mac(
+        "Quartz",
+        kCFRunLoopDefaultMode="default-mode",
+        CFRunLoopRunInMode=lambda mode, seconds, return_after_source: ran.append((mode, seconds, return_after_source)),
+    )
+    assert macos.pump_run_loop(0.05) is True
+    # Not returning after the first source: the whole time is the loop's.
+    assert ran == [("default-mode", 0.05, False)]
+
+    def broken(mode, seconds, return_after_source):
+        raise RuntimeError("no run loop")
+
+    quartz.CFRunLoopRunInMode = broken
+    assert macos.pump_run_loop(0.05) is False
