@@ -244,3 +244,103 @@ def test_listener_reports_escape_whether_or_not_our_key_is_down(monkeypatch):
     k._on_press("OUR-KEY")
     k._on_press("ESC")
     assert [kind for kind, _ in drain(events)] == ["esc", "down", "esc"]
+
+
+# ---- double tap ---------------------------------------------------------------
+
+
+def double_tap_machine():
+    return HoldTapMachine(min_hold=0.2, review_timeout=2.0, max_hold=15.0, double_tap=0.45)
+
+
+def tap_at(m, t, length=0.07):
+    assert m.key_down(t) == []
+    return m.key_up(t + length)
+
+
+def test_two_quick_taps_ask_for_a_recenter():
+    m = double_tap_machine()
+    assert tap_at(m, 10.0) == [Action.DISMISS]  # the first tap does what a single tap does, no more
+    assert tap_at(m, 10.3) == [Action.RECENTER]
+    assert m.state is State.IDLE and m.tick(11.0) == []
+
+
+def test_two_taps_further_apart_are_two_taps():
+    m = double_tap_machine()
+    assert tap_at(m, 10.0) == [Action.DISMISS]
+    assert tap_at(m, 10.46) == [Action.DISMISS]
+    # Counted from key-down to key-down: a long first tap does not shorten the gap.
+    assert tap_at(m, 20.0, length=0.19) == [Action.DISMISS]
+    assert tap_at(m, 20.45) == [Action.RECENTER]
+
+
+def test_a_third_tap_starts_counting_again():
+    m = double_tap_machine()
+    assert tap_at(m, 10.0) == [Action.DISMISS]
+    assert tap_at(m, 10.2) == [Action.RECENTER]
+    assert tap_at(m, 10.4) == [Action.DISMISS]
+    assert tap_at(m, 10.6) == [Action.RECENTER]
+
+
+def test_without_a_double_tap_time_every_tap_is_a_single_tap():
+    m = machine()  # double_tap defaults to 0
+    assert tap_at(m, 10.0) == [Action.DISMISS]
+    assert tap_at(m, 10.1) == [Action.DISMISS]
+
+
+def test_taps_during_a_review_take_candidates_and_never_recenter():
+    m = double_tap_machine()
+    m.enter_review(10.0)
+    assert tap_at(m, 10.5) == [Action.NEXT]
+    assert tap_at(m, 10.7) == [Action.NEXT]
+    assert tap_at(m, 10.9) == [Action.NEXT]
+
+    # A tap just before the candidates came up is not the first half of a double tap either.
+    m = double_tap_machine()
+    assert tap_at(m, 20.0) == [Action.DISMISS]
+    m.enter_review(20.1)
+    assert tap_at(m, 20.2) == [Action.NEXT]
+    assert m.tick(22.4) == [Action.REVIEW_END]
+    assert tap_at(m, 22.5) == [Action.DISMISS]
+
+
+def test_a_tap_that_cleared_a_marker_is_not_half_of_a_double_tap():
+    m = double_tap_machine()
+    assert tap_at(m, 10.0) == [Action.DISMISS]
+    m.forget_tap()  # the app says: that one had a marker to dismiss
+    assert tap_at(m, 10.2) == [Action.DISMISS]
+    assert tap_at(m, 10.4) == [Action.RECENTER]  # these two are a pair of their own
+
+
+def test_a_tap_and_then_a_hold_is_a_selection():
+    m = double_tap_machine()
+    assert tap_at(m, 10.0) == [Action.DISMISS]
+    m.key_down(10.2)
+    assert m.tick(10.41) == [Action.SELECT_START]
+    assert m.key_up(11.0) == [Action.SELECT_END]
+    assert tap_at(m, 11.1) == [Action.DISMISS]
+
+
+def test_a_selection_between_two_taps_breaks_the_pair():
+    # Tap, the quickest of holds, tap: all within the double-tap time, and
+    # still not a double tap.
+    m = double_tap_machine()
+    assert tap_at(m, 10.0, length=0.03) == [Action.DISMISS]
+    m.key_down(10.05)
+    assert m.tick(10.26) == [Action.SELECT_START]
+    assert m.key_up(10.3) == [Action.SELECT_END]
+    assert tap_at(m, 10.4, length=0.03) == [Action.DISMISS]
+
+
+def test_escape_or_a_chord_between_two_taps_breaks_the_pair():
+    m = double_tap_machine()
+    assert tap_at(m, 10.0) == [Action.DISMISS]
+    m.escape(10.1)
+    assert tap_at(m, 10.2) == [Action.DISMISS]
+
+    m = double_tap_machine()
+    assert tap_at(m, 20.0) == [Action.DISMISS]
+    m.key_down(20.1)
+    assert m.other_key(20.13) == []  # Option+E typed quickly: not a tap at all
+    assert m.key_up(20.17) == []
+    assert tap_at(m, 20.3) == [Action.DISMISS]

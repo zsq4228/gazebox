@@ -16,6 +16,8 @@ MARK = QColor(*MARKER_RGB)
 CONFIRM = QColor(52, 199, 89)
 TEXT = QColor(255, 255, 255)
 PILL = QColor(20, 20, 24, 210)
+DOT_RADIUS = 7.0
+DOT_RING = 30.0  # the ring starts this far out
 
 
 @dataclass
@@ -28,6 +30,9 @@ class OverlayState:
     flash: Rect | None = None  # green box on what was just captured, or on the AI candidate taken
     pin: Rect | None = None  # marker left on the selection for screen agents (--pin / --skydive)
     gaze: tuple[float, float] | None = None  # debug dot (--show-gaze)
+    dot: tuple[float, float] | None = None  # the dot to look at during a re-centre
+    dot_text: str = ""  # what to do with it, shown under the dot
+    dot_progress: float = 0.0  # 0..1 through the re-centre; the ring around the dot closes with it
 
 
 class Overlay(QWidget):
@@ -111,11 +116,34 @@ class Overlay(QWidget):
                 # Nothing to hang the text on (no gaze, so no box): the middle of the screen.
                 text, w, h = self._pill_size(s.status)
                 self._draw_pill(p, (self.width() - w) / 2, (self.height() - h) / 2, w, h, text)
+        if s.dot is not None:
+            self._dot(p, QPointF(s.dot[0] - self._origin.x(), s.dot[1] - self._origin.y()), s.dot_text, s.dot_progress)
         if s.gaze is not None:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(255, 59, 48, 180))
             p.drawEllipse(QPointF(s.gaze[0] - self._origin.x(), s.gaze[1] - self._origin.y()), 5, 5)
         p.end()
+
+    def _dot(self, p: QPainter, centre: QPointF, text: str, progress: float) -> None:
+        """The dot to look at during a re-centre, with a ring that closes in on it.
+
+        It is drawn over whatever the user has on screen, so every part has a
+        dark and a light edge and shows on any background.
+        """
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        ring = DOT_RING - (DOT_RING - DOT_RADIUS - 4) * max(0.0, min(1.0, progress))
+        p.setPen(QPen(QColor(0, 0, 0, 150), 5))
+        p.drawEllipse(centre, ring, ring)
+        p.setPen(QPen(ACCENT, 2.5))
+        p.drawEllipse(centre, ring, ring)
+        p.setPen(QPen(QColor(0, 0, 0, 200), 2))
+        p.setBrush(TEXT)
+        p.drawEllipse(centre, DOT_RADIUS, DOT_RADIUS)
+        if text:
+            below = centre.y() + DOT_RING + 12
+            text, w, h = self._pill_size(text)
+            x = max(4.0, min(centre.x() - w / 2, self.width() - w - 4.0))
+            self._draw_pill(p, x, min(below, self.height() - h - 4.0), w, h, text)
 
     @staticmethod
     def _box(p: QPainter, r: QRectF, color: QColor, width: float, fill_alpha: int) -> None:

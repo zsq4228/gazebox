@@ -11,19 +11,57 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import numpy as np
 
 from gazebox import config
+from gazebox.calibration import RecenterSession, recenter_offset
 from gazebox.capture import crop, encode_png, grab_primary
+from gazebox.features import HEAD_FEATURES
 from gazebox.filters import OneEuroFilter
 from gazebox.hotkey import Action, HoldTapMachine, KeyListener
 from gazebox.model import GazeModel
 from gazebox.pointer import warp_cursor
-from gazebox.selection import LiveBox, Rect, box_around, box_size, dead_zone_px, make_latest, save_selection
+from gazebox.posture import PostureMonitor
+from gazebox.selection import (
+    LiveBox,
+    Rect,
+    box_around,
+    box_dims,
+    dead_zone_px,
+    expected_coverage,
+    make_latest,
+    save_selection,
+    widen,
+)
 
 FLASH_S = 0.9
+# A message that asks the user to do something stays up long enough to be read.
+NOTICE_S = 3.0
 CAPTURE_DELAY_MS = 120  # let the overlay disappear before the screenshot
 # A hold that still has no gaze estimate after this long gets a hint on screen.
 # Sooner, and the hint would blink at the start of every hold.
 NO_GAZE_HINT_S = 0.5
 REVIEW_TEXT = "tap = next · Esc = whole region"
+RECENTER_MODES = ("start", "off")
+RECENTER_PROMPT = "Look at the dot"
+RECENTERED_TEXT = "Re-centred"
+RECENTER_FAILED_TEXT = "Could not re-centre. Look at the dot, or run gazebox calibrate"
+RECENTER_NO_FACE_TEXT = "No face in view, so no re-centre."
+RECENTER_RETRY = " Double-tap to try again."
+MOVED_TEXT = "You have moved since calibrating."
+MOVED_REMEDY = " Double-tap to re-centre."
+
+
+def cap_notice(size: tuple[int, int], coverage: float | None, wanted: float) -> str:
+    """A line for start-up when the box had to stop at its cap; empty when it did not.
+
+    Only the cap makes a box cover less than was asked for, so falling short
+    is the sign that it bit.
+    """
+    if coverage is None or coverage >= wanted - 0.005:
+        return ""
+    return (
+        f"This calibration is coarse: the box is at its largest ({size[0]} x {size[1]} px) and will contain "
+        f"what you look at about {coverage:.0%} of the time. For a closer fit, run `gazebox calibrate` again "
+        "in better light.\n"
+    )
 
 
 class GazeboxApp:
@@ -33,6 +71,8 @@ class GazeboxApp:
         from gazebox.overlay import Overlay, OverlayState
         from gazebox.tracker import GazeTracker
 
+        if settings.recenter not in RECENTER_MODES:
+            raise ValueError(f"recenter must be one of {', '.join(RECENTER_MODES)}; got {settings.recenter!r}")
         self._State = OverlayState
         self.settings = settings
         self.model = model
@@ -50,32 +90,42 @@ class GazeboxApp:
         self.tracker = GazeTracker(settings.camera_index)
         self.keys: "queue.SimpleQueue[tuple[str, float]]" = queue.SimpleQueue()
         self.listener = KeyListener(settings.hotkey, self.keys)
-        self.machine = HoldTapMachine(settings.min_hold_s, settings.review_timeout_s, settings.max_hold_s)
+        self.machine = HoldTapMachine(
+            settings.min_hold_s, settings.review_timeout_s, settings.max_hold_s, settings.double_tap_s
+        )
         # Gaze as the model predicts it, unfiltered: the box and the capture take
         # a median over these. The One Euro output is only worked out for the
         # --show-gaze dot and for a box that follows in "drag" mode.
         self.raw_history: deque[tuple[float, float, float]] = deque(maxlen=600)
         self.filter = OneEuroFilter()
         self.smoothed: tuple[float, float] | None = None
-        self.box_px = box_size(
-            model.error_px, settings.box_scale, settings.box_min, settings.box_max, settings.box_default
-        )
-        # A steady box gets a wider dead zone when the calibration found the gaze
-        # jittery, so that it does not hop about under a still gaze. A dragged
-        # box trails the gaze by its dead zone, so that one stays as it is.
-        steady = settings.box_follow == "steady"
+        # The box (width, height) for this calibration: sized per axis from the
+        # error it measured, each side at most box_cap.
+        self.box_cap = max(1, round(settings.box_max_frac * self.screen_h))
+        self.rms = model.axis_rms()
+        if self.rms is None:
+            side = min(settings.box_default, self.box_cap)
+            self.box_wh = (side, side)
+        else:
+            self.box_wh = box_dims(*self.rms, settings.box_coverage, settings.box_min, self.box_cap, self.box_cap)
+        self.coverage = self._coverage(self.box_wh)
+        # The box of the current (or latest) hold. It is settled when the hold
+        # starts and is wider than box_wh while the user sits somewhere else.
+        self.hold_wh = self.box_wh
+        self.hold_coverage = self.coverage
+        self.moved_hint = ""
         self.live = LiveBox(
-            dead_zone_px(
-                self.box_px,
-                settings.sticky_ratio,
-                model.jitter_px if steady else None,
-                settings.sticky_jitter,
-            ),
+            self._dead_zone(self.box_wh),
             settings.settle_window_s,
             settings.settle_skip_s,
             settings.settle_lead_s,
             settings.box_follow,
         )
+        # What the last re-centre measured. It is added to every prediction and
+        # lasts until gazebox quits: tomorrow the user sits differently again.
+        self.offset = (0.0, 0.0)
+        self.recentering: RecenterSession | None = None
+        self.posture = PostureMonitor(model.head_reference(), model.head_std, settings.posture_threshold)
         self.executor = ThreadPoolExecutor(max_workers=1)
 
         self.generation = 0  # bumps on every new selection or cancel; stale work is dropped
@@ -106,9 +156,22 @@ class GazeboxApp:
         self.timer.start(16)
         signal.signal(signal.SIGINT, lambda *_: self.qt_app.quit())
         err = f"{self.model.error_px:.0f} px" if self.model.error_px else "unknown"
+        key = self.settings.hotkey
         print(
-            f"gazebox running. Calibration error {err}, box {self.box_px} px.\n"
-            f"Hold [{self.settings.hotkey}] while looking at something, release to select.\n"
+            f"gazebox running. Calibration error {err}, box {self.box_wh[0]} x {self.box_wh[1]} px.\n"
+            + cap_notice(self.box_wh, self.coverage, self.settings.box_coverage)
+            + (
+                "Look at the dot in the middle of the screen for two seconds: gazebox lines itself up "
+                "with how you are sitting today. Esc skips it.\n"
+                if self.settings.recenter == "start"
+                else ""
+            )
+            + f"Hold [{key}] while looking at something, release to select.\n"
+            + (
+                f"Double-tap [{key}] to re-centre when the box sits off what you look at.\n"
+                if self.settings.double_tap_s > 0
+                else ""
+            )
             + (
                 f"AI snap is on ({self.settings.model}): the best match is copied at once. "
                 "Tap the key for the next one, Esc for the whole region.\n"
@@ -131,6 +194,8 @@ class GazeboxApp:
             )
             + "Ctrl+C to quit."
         )
+        if self.settings.recenter == "start":
+            self._start_recenter(self.clock())
 
     def shutdown(self) -> None:
         self.timer.stop()
@@ -143,7 +208,10 @@ class GazeboxApp:
     def step(self) -> None:
         now = self.clock()
         for t, f in self.tracker.drain():
-            x, y = self.model.predict_point(f)
+            self.posture.feed(t, f[HEAD_FEATURES])
+            if self.recentering is not None:
+                self.recentering.feed(t, f)
+            x, y = self.model.predict_point(f, self.offset)
             self.raw_history.append((t, float(x), float(y)))
             if self.settings.show_gaze or self.settings.box_follow == "drag":
                 sx, sy = self.filter(t, (x, y))
@@ -152,6 +220,7 @@ class GazeboxApp:
         if self.tracker.error and not self._reported_error:
             print(f"error: {self.tracker.error}")
             self._reported_error = True
+            self._stop_recenter()  # no camera, so nothing to wait for
 
         while True:
             try:
@@ -165,6 +234,7 @@ class GazeboxApp:
             elif kind == "other":
                 actions = self.machine.other_key(t) if self.settings.chord_cancel else []
             else:
+                self._stop_recenter()  # Esc skips the dot
                 actions = self.machine.escape(t)
                 # Esc also cancels while Claude is still looking, and clears a pinned
                 # marker (the key machine is idle in both cases).
@@ -177,11 +247,13 @@ class GazeboxApp:
         for a in self.machine.tick(now):
             self.handle(a, now)
 
+        self._poll_recenter(now)
+
         if self.machine.selecting:
             centre = self.live.frame(now, self.raw_history, self.smoothed)
             if centre is not None:
-                self.state.box = box_around(centre, self.box_px, self.screen_w, self.screen_h)
-                self.state.status = ""
+                self.state.box = box_around(centre, self.hold_wh, self.screen_w, self.screen_h)
+                self.state.status = self.moved_hint
             elif now - self.machine.press_t >= NO_GAZE_HINT_S:
                 self.state.status = "No gaze yet: is your face in view?"
             self._dirty = True
@@ -211,7 +283,9 @@ class GazeboxApp:
             self.candidates = []
             self.flash_until = 0.0
             self.pin_until = 0.0
-            self.live.press(self.machine.press_t)
+            self.recentering = None  # a selection comes first; the offset stays as it was
+            self._size_box_for_hold()
+            self.live.press(self.machine.press_t, self._dead_zone(self.hold_wh))
             self.state = self._State()
             self._dirty = True
         elif action is Action.SELECT_END:
@@ -219,7 +293,7 @@ class GazeboxApp:
             if centre is None:
                 self._flash(None, "No gaze data: check camera and lighting")
                 return
-            rect = box_around(centre, self.box_px, self.screen_w, self.screen_h)
+            rect = box_around(centre, self.hold_wh, self.screen_w, self.screen_h)
             self.overlay.clear_now()
             self.state = self._State()
             gen = self.generation
@@ -245,7 +319,106 @@ class GazeboxApp:
             self.state = self._State()
             self._dirty = True
         elif action is Action.DISMISS:
+            if self.state.pin is not None:
+                # This tap had a marker to clear, so it is not half of a double tap.
+                self.machine.forget_tap()
             self._unpin()
+        elif action is Action.RECENTER:
+            # Only with nothing on screen: no marker, no candidates, no region
+            # that Claude is looking at, and no dot that is up already.
+            if self.recentering is None and self.state.pin is None and self.state.region is None:
+                self._start_recenter(t)
+
+    # ---- box size, posture, re-centre ------------------------------------
+
+    def _dead_zone(self, size: tuple[int, int]) -> float:
+        """The dead zone for a box of `size`.
+
+        A steady box gets a wider one when the calibration found the gaze
+        jittery, so that it does not hop about under a still gaze. A dragged
+        box trails the gaze by its dead zone, so that one stays as it is.
+        """
+        steady = self.settings.box_follow == "steady"
+        return dead_zone_px(
+            min(size),
+            self.settings.sticky_ratio,
+            self.model.jitter_px if steady else None,
+            self.settings.sticky_jitter,
+        )
+
+    def _coverage(self, size: tuple[int, int], grown: float = 1.0) -> float | None:
+        """How often a box of `size` contains what is looked at, when the error is `grown` times the calibrated one."""
+        if self.rms is None:
+            return None
+        return expected_coverage(size[0], size[1], self.rms[0] * grown, self.rms[1] * grown)
+
+    def _size_box_for_hold(self) -> None:
+        """Settle the box for the hold that is starting.
+
+        Once the user has moved, the error is larger than the calibration
+        measured, so the box is widened to keep containing the target, and the
+        hold says what to do about it. The coverage that is reported assumes
+        the error grew as much as the box was meant to: it stays what it was
+        unless the cap kept the box smaller.
+        """
+        if not self.posture.moved:
+            self.hold_wh, self.hold_coverage, self.moved_hint = self.box_wh, self.coverage, ""
+            return
+        grown = max(1.0, self.settings.posture_widen)
+        self.hold_wh = widen(self.box_wh, grown, self.box_cap, self.box_cap)
+        self.hold_coverage = self._coverage(self.hold_wh, grown)
+        self.moved_hint = MOVED_TEXT + (MOVED_REMEDY if self.settings.double_tap_s > 0 else "")
+
+    def _box_meta(self) -> dict:
+        """What is saved with a selection about the box it was made with."""
+        return {
+            "box_wh": list(self.hold_wh),
+            "expected_coverage": None if self.hold_coverage is None else round(self.hold_coverage, 3),
+        }
+
+    def _start_recenter(self, now: float) -> None:
+        """Put the dot up in the middle of the screen and start collecting."""
+        target = (self.screen_w / 2, self.screen_h / 2)
+        self.recentering = RecenterSession(target, now)
+        self.flash_until = 0.0
+        self.state = self._State(dot=target, dot_text=RECENTER_PROMPT)
+        self._dirty = True
+
+    def _stop_recenter(self) -> None:
+        """Take the dot down without changing anything."""
+        if self.recentering is None:
+            return
+        self.recentering = None
+        self.state = self._State()
+        self._dirty = True
+
+    def _poll_recenter(self, now: float) -> None:
+        session = self.recentering
+        if session is None:
+            return
+        if not session.done(now):
+            self.state.dot_progress = session.progress(now)
+            self._dirty = True
+            return
+        self.recentering = None
+        if session.start_t is None:  # the camera never showed a face
+            retry = RECENTER_RETRY if self.settings.double_tap_s > 0 else ""
+            self._flash(None, RECENTER_NO_FACE_TEXT + retry, seconds=NOTICE_S)
+            return
+        offset = recenter_offset(session.samples, session.target, self.model)
+        if offset is None:
+            self._flash(None, RECENTER_FAILED_TEXT, seconds=NOTICE_S)
+            return
+        self.offset = offset
+        # The predictions are now lined up for this posture, so this is the
+        # posture to compare with from here on.
+        self.posture.rebase(np.median(np.array(session.samples)[:, HEAD_FEATURES], axis=0))
+        # The gaze recorded so far carries the offset from before. A hold that
+        # starts now must not take its median over both.
+        self.raw_history.clear()
+        self.filter.reset()
+        self.smoothed = None
+        self._flash(None, RECENTERED_TEXT)
 
     # ---- capture / snap ---------------------------------------------------
 
@@ -266,6 +439,7 @@ class GazeboxApp:
                 "rect": rect.as_list(),
                 "gaze": [round(centre[0]), round(centre[1])],
                 "calibration_error_px": self.model.error_px,
+                **self._box_meta(),
                 "label": None,
             },
         )
@@ -338,6 +512,7 @@ class GazeboxApp:
                     "region_image": self.region_record["image"] if self.region_record else None,
                     "other_candidates": [x.label for x in self.candidates if x is not c],
                     "calibration_error_px": self.model.error_px,
+                    **self._box_meta(),
                 },
             )
         else:
@@ -389,8 +564,8 @@ class GazeboxApp:
             text += " · marked"
         return text
 
-    def _flash(self, rect: Rect | None, text: str, pin: bool = False) -> None:
-        """Show the outcome for a moment. With `pin`, leave the marker on `rect` afterwards."""
+    def _flash(self, rect: Rect | None, text: str, pin: bool = False, seconds: float = FLASH_S) -> None:
+        """Show the outcome for `seconds`. With `pin`, leave the marker on `rect` afterwards."""
         now = self.clock()
         if pin and rect is not None and self.settings.pin_s > 0:
             self.state = self._State(pin=rect, status=text)
@@ -400,7 +575,7 @@ class GazeboxApp:
             self.pin_until = 0.0
         if rect is None:
             print(text)
-        self.flash_until = now + FLASH_S
+        self.flash_until = now + seconds
         self._dirty = True
 
     def _unpin(self) -> None:

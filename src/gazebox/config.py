@@ -79,16 +79,23 @@ class Settings:
     # With --snap the first candidate is taken at once. The others stay on screen,
     # one tap away, until this long after the last tap.
     review_timeout_s: float = 2.0
-    # The box side is box_scale x 2 x the calibration error, clamped to [box_min, box_max].
-    box_scale: float = 1.5
+    # The box is sized to contain the point being looked at this often, from the
+    # error that calibration measured on each axis (2.24 x the RMS error either
+    # side of the centre for 0.95). A smaller figure gives a tighter box that
+    # misses more often.
+    box_coverage: float = 0.95
+    # Each side is at least box_min px and at most box_max_frac of the screen
+    # height. A box at that cap covers less than box_coverage, and `gazebox run`
+    # says so when it starts.
     box_min: int = 160
-    box_max: int = 640
+    box_max_frac: float = 0.6
+    # Side of the (square) box when the calibration file holds no error at all.
     box_default: int = 360
-    # The box only moves once gaze leaves a dead zone of this fraction of its side.
-    # This keeps the eyes from chasing the box.
+    # The box only moves once gaze leaves a dead zone of this fraction of its
+    # shorter side. This keeps the eyes from chasing the box.
     sticky_ratio: float = 0.25
     # For a steady box the dead zone is also at least this many times the jitter
-    # that calibration measured (and at most 0.4 of the side). With less, a
+    # that calibration measured (and at most 0.4 of that side). With less, a
     # jittery gaze makes the box hop while the eyes are still. 0 turns it off.
     sticky_jitter: float = 2.0
     # How the box moves once gaze has left the dead zone, and what a release captures.
@@ -107,6 +114,25 @@ class Settings:
     # Gaze from the first moments of a hold is not used: people press before
     # their eyes have landed (about 80 ms), and the camera is about two frames behind.
     settle_lead_s: float = 0.14
+    # Re-centre: one look at a dot in the middle of the screen measures how far
+    # the gaze estimate is off today (people sit differently every time), and
+    # that offset is added to every prediction until gazebox quits.
+    #   "start"  Show the dot when `gazebox run` starts.
+    #   "off"    Do not. A double tap of the key still re-centres.
+    recenter: str = "start"
+    # Two taps of the key this close together (key-down to key-down), with
+    # nothing on screen, ask for a re-centre. 0 turns the double tap off.
+    double_tap_s: float = 0.45
+    # The user has moved when their head stays further than this from where it
+    # was at calibration (or at the last re-centre) for a few seconds. The unit
+    # is the model's head scale; see posture.py. The box is then made
+    # posture_widen times larger, within its cap, and the next hold says so.
+    # 1.0 is where the simulated error has grown by about 100 px, which takes
+    # about 3 cm sideways or a turn of 3 to 4 degrees. It is provisional: the
+    # simulated head sways far less than a person does, and the right figure
+    # has to come from traces recorded with a real camera. 0 turns it off.
+    posture_threshold: float = 1.0
+    posture_widen: float = 1.5
     # Ask Claude to pick the most likely target inside the box.
     snap: bool = False
     model: str = "claude-opus-5-5"

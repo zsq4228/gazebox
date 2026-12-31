@@ -22,12 +22,14 @@ from gazebox.selection import (
     LiveBox,
     Rect,
     box_around,
-    box_size,
+    box_dims,
     dead_zone_px,
+    expected_coverage,
     latest_selection,
     make_latest,
     save_selection,
     settle_point,
+    widen,
 )
 
 # The simulated user: eyes rest on START, the target is TARGET, and AFTER is
@@ -331,14 +333,71 @@ def test_make_latest_points_back_at_an_earlier_selection():
     assert len(list(config.selections_dir().glob("*.json"))) == 2  # nothing new was written
 
 
-def test_box_size_and_clamping():
-    assert box_size(None, 1.5, 160, 640, 360) == 360
-    assert box_size(100, 1.5, 160, 640, 360) == 300
-    assert box_size(20, 1.5, 160, 640, 360) == 160
-    assert box_size(900, 1.5, 160, 640, 360) == 640
-    assert box_around((10, 10), 300, 1440, 900) == Rect(0, 0, 300, 300)
-    assert box_around((1435, 895), 300, 1440, 900) == Rect(1140, 600, 300, 300)
-    assert box_around((720, 450), 2000, 1440, 900) == Rect(0, 0, 1440, 900)
+# ---- a box that contains the target ---------------------------------------------
+
+
+def share_inside(rng, w, h, rms_x, rms_y, trials=200_000) -> float:
+    """How often a Gaussian gaze error lands inside a w x h box centred on the estimate."""
+    error = rng.normal(0, (rms_x, rms_y), (trials, 2))
+    return float(np.mean((np.abs(error[:, 0]) < w / 2) & (np.abs(error[:, 1]) < h / 2)))
+
+
+def test_box_dims_is_2_24_rms_either_side_on_each_axis():
+    assert box_dims(50.0, 80.0, 0.95, 160, 900, 900) == (224, 358)  # 2 x 2.2365 x the RMS
+    assert box_dims(50.0, 50.0, 0.95, 160, 900, 900) == (224, 224)
+    assert box_dims(20.0, 80.0, 0.95, 160, 900, 900) == (160, 358)  # never narrower than the minimum
+    assert box_dims(50.0, 300.0, 0.95, 160, 900, 540) == (224, 540)  # nor taller than the cap
+    assert box_dims(300.0, 50.0, 0.95, 160, 540, 900) == (540, 224)
+    assert box_dims(50.0, 80.0, 0.80, 160, 900, 900) == (162, 259)  # less coverage, smaller box
+    for bad in (0.0, 1.0, 1.5, -0.2):
+        with pytest.raises(ValueError, match="box_coverage"):
+            box_dims(50.0, 80.0, bad, 160, 900, 900)
+
+
+def test_the_box_contains_the_point_looked_at_95_times_in_100():
+    rng = np.random.default_rng(2)
+    for rms_x, rms_y in [(80.0, 80.0), (60.0, 110.0), (120.0, 90.0)]:
+        w, h = box_dims(rms_x, rms_y, 0.95, 1, 10_000, 10_000)
+        assert share_inside(rng, w, h, rms_x, rms_y) == pytest.approx(0.95, abs=0.004)
+        assert expected_coverage(w, h, rms_x, rms_y) == pytest.approx(0.95, abs=0.002)
+
+    # A square box of three times the mean error contains it about 88 times in 100.
+    rms = 80.0
+    mean_error = rms * np.sqrt(np.pi / 2)
+    assert share_inside(rng, 3 * mean_error, 3 * mean_error, rms, rms) == pytest.approx(0.88, abs=0.01)
+    # And it is too narrow where it matters when the error is larger up and
+    # down than across, as it usually is.
+    rms_x, rms_y = 60.0, 110.0
+    side = 3 * np.mean(np.hypot(*rng.normal(0, (rms_x, rms_y), (200_000, 2)).T))
+    assert share_inside(rng, side, side, rms_x, rms_y) < 0.90
+
+
+def test_expected_coverage_says_what_a_capped_box_still_delivers():
+    rng = np.random.default_rng(3)
+    rms_x, rms_y = 150.0, 190.0  # about 5 degrees: the box wants to be 671 x 850
+    w, h = box_dims(rms_x, rms_y, 0.95, 160, 540, 540)
+    assert (w, h) == (540, 540)
+    covered = expected_coverage(w, h, rms_x, rms_y)
+    assert covered == pytest.approx(share_inside(rng, w, h, rms_x, rms_y), abs=0.004)
+    assert 0.75 < covered < 0.80
+    # A box held at its minimum covers more than was asked for.
+    assert expected_coverage(*box_dims(20.0, 25.0, 0.95, 160, 540, 540), 20.0, 25.0) > 0.99
+
+
+def test_widen_scales_the_box_up_to_its_cap():
+    assert widen((200, 300), 1.5, 540, 540) == (300, 450)
+    assert widen((200, 400), 1.5, 540, 540) == (300, 540)  # within the cap
+    assert widen((540, 540), 1.5, 540, 540) == (540, 540)
+    assert widen((200, 300), 1.0, 540, 540) == (200, 300)
+    assert widen((600, 300), 1.5, 540, 540) == (600, 450)  # a side already past the cap is left alone
+
+
+def test_box_around_takes_width_and_height_and_stays_on_screen():
+    assert box_around((10, 10), (300, 300), 1440, 900) == Rect(0, 0, 300, 300)
+    assert box_around((1435, 895), (300, 300), 1440, 900) == Rect(1140, 600, 300, 300)
+    assert box_around((720, 450), (2000, 2000), 1440, 900) == Rect(0, 0, 1440, 900)
+    assert box_around((720, 450), (200, 360), 1440, 900) == Rect(620, 270, 200, 360)
+    assert box_around((50, 880), (200, 360), 1440, 900) == Rect(0, 540, 200, 360)
 
 
 def test_crop_maps_logical_to_physical_pixels():

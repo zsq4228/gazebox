@@ -3,6 +3,8 @@
   hold the key         a box follows your gaze; release to select the region
   tap the key          (while AI candidates are on screen) take the next one
                        (otherwise) dismiss the marker left by the last selection
+  tap it twice         (with nothing on screen) re-centre: line the gaze estimate
+                       up again with one look at a dot
   Esc                  cancel; while candidates are on screen, back to the whole region
   another key during   the hold is dropped: right Option plus a letter is typing,
   a hold               not a selection
@@ -30,6 +32,7 @@ class Action(enum.Enum):
     REVIEW_END = "review_end"
     CANCEL = "cancel"
     DISMISS = "dismiss"
+    RECENTER = "recenter"
 
 
 class State(enum.Enum):
@@ -39,13 +42,16 @@ class State(enum.Enum):
 
 
 class HoldTapMachine:
-    def __init__(self, min_hold: float, review_timeout: float, max_hold: float = 15.0):
+    def __init__(self, min_hold: float, review_timeout: float, max_hold: float = 15.0, double_tap: float = 0.0):
         self.min_hold = min_hold
         self.review_timeout = review_timeout
         # A hold this long is dropped. Key-ups do get lost (pynput reports the
         # release of right Option as a press while left Option is down), and the
         # box must not follow the eyes for ever.
         self.max_hold = max_hold
+        # Two taps whose key-downs are no further apart than this are a double
+        # tap. 0 means there are no double taps.
+        self.double_tap = double_tap
         self.reset()
 
     def reset(self) -> None:
@@ -56,6 +62,7 @@ class HoldTapMachine:
         self._deadline = 0.0
         self._dropped = False  # the hold was dropped while the key was still down
         self._last_down = -math.inf
+        self._tap_t = -math.inf  # key-down time of a tap that may turn out to be the first of two
 
     @property
     def holding(self) -> bool:
@@ -92,15 +99,27 @@ class HoldTapMachine:
             self._deadline = t + self.review_timeout
             return [Action.NEXT]
         self.state = State.IDLE
+        if self.double_tap > 0 and self.press_t - self._tap_t <= self.double_tap:
+            self._tap_t = -math.inf  # a third tap starts counting again
+            return [Action.RECENTER]
+        # A single tap, as far as anyone can tell yet. It does what a single
+        # tap does; if a second one follows, that one asks for the re-centre.
+        self._tap_t = self.press_t
         return [Action.DISMISS]
+
+    def forget_tap(self) -> None:
+        """The tap just reported did something (it cleared a marker), so it is not the first of a double tap."""
+        self._tap_t = -math.inf
 
     def other_key(self, t: float) -> list[Action]:
         """Another key went down while ours is held: a chord, so not a selection."""
         if self.state is not State.HOLDING:
             return []
+        self._tap_t = -math.inf
         return self._drop()
 
     def escape(self, t: float) -> list[Action]:
+        self._tap_t = -math.inf
         if self.state is State.IDLE:
             return []
         if self.state is State.HOLDING:
@@ -114,6 +133,7 @@ class HoldTapMachine:
                 return self._drop()
             if not self._started and t - self.press_t >= self.min_hold:
                 self._started = True
+                self._tap_t = -math.inf
                 return [Action.SELECT_START]
         if self.state is State.REVIEW and t >= self._deadline:
             self.state = State.IDLE

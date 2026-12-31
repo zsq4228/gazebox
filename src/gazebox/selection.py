@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import NormalDist
 from typing import Iterable
 
 import numpy as np
@@ -111,9 +113,15 @@ class LiveBox:
         self.lead = lead
         self.press_t = 0.0
 
-    def press(self, press_t: float) -> None:
-        """Start a new hold. Gaze from before `press_t + lead` is never read."""
+    def press(self, press_t: float, dead_zone: float | None = None) -> None:
+        """Start a new hold. Gaze from before `press_t + lead` is never read.
+
+        `dead_zone` replaces the dead zone from this hold on. The app passes
+        it because the box is not the same size on every hold.
+        """
         self.press_t = press_t
+        if dead_zone is not None:
+            self.sticky.dead_zone = dead_zone
         self.sticky.reset()
 
     def frame(
@@ -171,7 +179,9 @@ class LiveBox:
 def dead_zone_px(box: int, ratio: float, jitter_px: float | None = None, jitter_scale: float = 2.0) -> float:
     """How far the settled gaze may sit from the centre of a steady box before the box jumps to it.
 
-    It is `ratio` of the box side, and wider when the gaze signal is jittery.
+    `box` is the side of the box, the shorter one when they differ: the dead
+    zone is a circle and has to fit inside. It is `ratio` of that side, and
+    wider when the gaze signal is jittery.
     `jitter_px` is what calibration measured: the median distance of single
     frames from their median while the eyes rest on a dot. The median over a
     third of a second of such frames still wanders, and a box whose dead zone is
@@ -187,17 +197,45 @@ def dead_zone_px(box: int, ratio: float, jitter_px: float | None = None, jitter_
     return max(zone, min(jitter_scale * jitter_px, box * DEAD_ZONE_MAX_RATIO))
 
 
-def box_size(error_px: float | None, scale: float, lo: int, hi: int, default: int) -> int:
-    """Side length of the box: big enough to contain the expected gaze error."""
-    if not error_px:
-        return default
-    return int(np.clip(2 * scale * error_px, lo, hi))
+def box_dims(
+    rms_x: float, rms_y: float, coverage: float, lo: int, hi_w: int, hi_h: int
+) -> tuple[int, int]:
+    """Width and height of a box that contains the point being looked at `coverage` of the time.
+
+    `rms_x` and `rms_y` are the gaze error on each axis. With a Gaussian error
+    the point is inside the box when it is inside on both axes, so each axis
+    gets the share sqrt(coverage), and the half-side is the normal quantile
+    for that share times the RMS: 2.24 x RMS for 95%. Vertical error is
+    usually the larger, so the box is usually taller than wide.
+
+    Each side is kept between `lo` and its cap (`hi_w`, `hi_h`). A capped box
+    covers less than was asked for; `expected_coverage` says how much.
+    """
+    if not 0.0 < coverage < 1.0:
+        raise ValueError(f"box_coverage must be between 0 and 1, not {coverage!r}")
+    z = NormalDist().inv_cdf((1.0 + math.sqrt(coverage)) / 2.0)
+    w = min(max(round(2 * z * rms_x), lo), hi_w)
+    h = min(max(round(2 * z * rms_y), lo), hi_h)
+    return int(w), int(h)
 
 
-def box_around(center: tuple[float, float], size: int, screen_w: int, screen_h: int) -> Rect:
-    """A size x size box centred on `center`, shifted to stay fully on screen."""
-    w = min(size, screen_w)
-    h = min(size, screen_h)
+def expected_coverage(w: float, h: float, rms_x: float, rms_y: float) -> float:
+    """How often a `w` x `h` box centred on the gaze estimate contains the point being looked at."""
+    across = math.erf(w / 2 / (rms_x * math.sqrt(2)))
+    down = math.erf(h / 2 / (rms_y * math.sqrt(2)))
+    return across * down
+
+
+def widen(size: tuple[int, int], factor: float, hi_w: int, hi_h: int) -> tuple[int, int]:
+    """`size` scaled up by `factor`, each side no larger than its cap (or than it already was)."""
+    w, h = size
+    return max(w, min(round(w * factor), hi_w)), max(h, min(round(h * factor), hi_h))
+
+
+def box_around(center: tuple[float, float], size: tuple[int, int], screen_w: int, screen_h: int) -> Rect:
+    """A box of `size` (width, height) centred on `center`, shifted to stay fully on screen."""
+    w = min(size[0], screen_w)
+    h = min(size[1], screen_h)
     x = int(round(center[0] - w / 2))
     y = int(round(center[1] - h / 2))
     x = max(0, min(x, screen_w - w))

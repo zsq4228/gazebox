@@ -76,13 +76,30 @@ def model():
     return m
 
 
-def make_app(monkeypatch, qt_app, model, snap=False, candidates=None, warp=False, pin_s=0.0, **settings):
+class OtherScreen:
+    """Stands in for the Qt application when a test needs a screen of a size Qt does not offer here."""
+
+    def __init__(self, width, height):
+        from PySide6.QtCore import QRect
+
+        self._geometry = QRect(0, 0, width, height)
+
+    def primaryScreen(self):
+        return self
+
+    def geometry(self):
+        return self._geometry
+
+
+def make_app(monkeypatch, qt_app, model, snap=False, candidates=None, warp=False, pin_s=0.0, screen=None, **settings):
     monkeypatch.setattr(app_mod, "KeyListener", FakeKeys)
     moved = []
     monkeypatch.setattr(app_mod, "warp_cursor", lambda x, y: moved.append((x, y)))
     import gazebox.tracker
 
     monkeypatch.setattr(gazebox.tracker, "GazeTracker", FakeTracker)
+    if screen is not None:
+        qt_app = OtherScreen(*screen)
     screen_w = qt_app.primaryScreen().geometry().width()
     screen_h = qt_app.primaryScreen().geometry().height()
     frame = np.zeros((screen_h * 2, screen_w * 2, 3), dtype=np.uint8)
@@ -161,7 +178,7 @@ def test_hold_release_captures_region(monkeypatch, qt_app, model):
     assert rec["kind"] == "region"
     assert rec["rect"] == shown.as_list()  # exactly the box that was on screen
     x, y, w, h = rec["rect"]
-    assert w == a.box_px and abs(x + w / 2 - sx) < 60
+    assert (w, h) == a.box_wh and abs(x + w / 2 - sx) < 60
     assert clipboard_size()[0] == 2 * w  # Retina-style 2x frame
     assert a.moved == []  # pointer untouched without --warp
 
@@ -244,7 +261,7 @@ def run_scenario(a, monkeypatch, scenario, rng, base):
 
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda s: s.name)
 def test_the_saved_selection_is_the_box_that_was_painted(monkeypatch, qt_app, model, scenario):
-    model.error_px = 120.0  # a 360 px box, the size the scenarios were simulated with
+    model.rms_x_px = model.rms_y_px = 80.5  # a 360 px box, the size the scenarios were simulated with
     a = make_app(monkeypatch, qt_app, model)
     a.machine.min_hold = 0.18
     rng = np.random.default_rng(5)
@@ -261,7 +278,7 @@ def test_the_saved_selection_is_the_box_that_was_painted(monkeypatch, qt_app, mo
             assert saved == (earlier[-1] if earlier else painted[-1][1])
         if scenario is not LEAVE_300:  # that one is on the edge; see test_selection.py
             cx, cy = saved.center
-            assert np.hypot(cx - TARGET[0], cy - TARGET[1]) < a.box_px / 2
+            assert a.box_wh == (360, 360) and np.hypot(cx - TARGET[0], cy - TARGET[1]) < 180
     assert seen_a_box >= 6
 
 
@@ -286,7 +303,9 @@ def test_a_quick_second_hold_somewhere_else_shows_and_captures_the_new_place(mon
 
 
 def test_a_jittery_calibration_widens_the_dead_zone_of_a_steady_box_only(monkeypatch, qt_app, model):
-    model.jitter_px = 47.0  # the 80 px error makes a 240 px box; a quarter of its side is 60 px
+    model.rms_x_px = model.rms_y_px = 53.66  # a 240 px box; a quarter of its side is 60 px
+    model.jitter_px = 47.0
+    assert make_app(monkeypatch, qt_app, model).box_wh == (240, 240)
     assert make_app(monkeypatch, qt_app, model).live.sticky.dead_zone == 94
     assert make_app(monkeypatch, qt_app, model, sticky_jitter=0.0).live.sticky.dead_zone == 60
     # A dragged box trails the gaze by its dead zone, so there it stays a quarter of the side.
@@ -312,7 +331,7 @@ def test_a_dragged_box_follows_at_once_and_the_capture_is_where_the_gaze_settled
     a.clock.t = t0 + 1.0
     a.step()
     dragged = a.state.box
-    assert first.center[0] < dragged.center[0] < 500 - a.box_px * a.settings.sticky_ratio / 2  # trailing
+    assert first.center[0] < dragged.center[0] < 500 - min(a.box_wh) * a.settings.sticky_ratio / 2  # trailing
 
     release(a, monkeypatch)
     # The capture is the gaze as it settled inside the hold. The box on screen
@@ -443,7 +462,7 @@ def test_snap_takes_the_first_candidate_at_once_and_a_tap_takes_the_next(monkeyp
     a = make_app(monkeypatch, qt_app, model, snap=True, candidates=cands)
     region = select_region(a, monkeypatch, 0.6, 0.3)
     assert latest_selection()["kind"] == "region"  # while Claude is looking
-    assert clipboard_size() == (2 * a.box_px, 2 * a.box_px)
+    assert clipboard_size() == (2 * a.box_wh[0], 2 * a.box_wh[1])
 
     a.pending.result(timeout=5)
     a.step()
@@ -537,7 +556,7 @@ def test_escape_during_review_goes_back_to_the_whole_region(monkeypatch, qt_app,
     a.step()
     rec = latest_selection()
     assert rec["kind"] == "region" and rec["rect"] == region
-    assert clipboard_size() == (2 * a.box_px, 2 * a.box_px)
+    assert clipboard_size() == (2 * a.box_wh[0], 2 * a.box_wh[1])
     assert a.moved[-1] == (region[0] + region[2] / 2, region[1] + region[3] / 2)
     assert a.state.candidates == [] and a.state.flash.as_list() == region
     assert a.state.status == "Region copied · pointer moved"
@@ -773,3 +792,614 @@ def test_status_text_shows_even_when_there_is_no_box_to_hang_it_on(qt_app):
     assert any(img.pixelColor(x, 300).alpha() > 150 for x in range(250, 550))
     o.state = OverlayState()
     assert all(render(o).pixelColor(x, 300).alpha() == 0 for x in range(0, 800, 4))
+
+
+# ---- a box sized to contain the target ------------------------------------------
+
+
+def test_the_box_is_sized_per_axis_and_the_selection_says_how_well_it_covers(monkeypatch, qt_app, model):
+    model.rms_x_px, model.rms_y_px = 50.0, 80.0  # more error up and down than across, as usual
+    a = make_app(monkeypatch, qt_app, model)
+    assert a.box_wh == (224, 358)  # 2.24 x the RMS either side, on each axis
+    assert a.live.sticky.dead_zone == 56  # a quarter of the shorter side
+
+    look_and_hold(a, 400.0, 400.0)
+    assert (a.state.box.w, a.state.box.h) == (224, 358)
+    release(a, monkeypatch)
+    rec = latest_selection()
+    assert rec["rect"][2:] == [224, 358] and rec["box_wh"] == [224, 358]
+    assert rec["expected_coverage"] == pytest.approx(0.95, abs=0.002)
+    assert clipboard_size() == (448, 716)
+
+
+def test_an_old_calibration_gets_a_square_box_from_its_mean_error(monkeypatch, qt_app, model):
+    assert model.rms_x_px is None and model.error_px == 80.0  # what a 0.3 calibration file holds
+    a = make_app(monkeypatch, qt_app, model)
+    assert a.box_wh == (286, 286)  # 3.57 x the mean error, the same 95% rule
+    select_region(a, monkeypatch)
+    rec = latest_selection()
+    assert rec["box_wh"] == [286, 286] and rec["expected_coverage"] == pytest.approx(0.95, abs=0.002)
+
+
+def test_a_calibration_with_no_error_figure_gets_the_default_box(monkeypatch, qt_app, model):
+    model.error_px = None
+    a = make_app(monkeypatch, qt_app, model)
+    assert a.box_wh == (360, 360) and a.coverage is None
+    assert make_app(monkeypatch, qt_app, model, box_max_frac=0.4).box_wh == (320, 320)  # the cap holds for it too
+    select_region(a, monkeypatch)
+    rec = latest_selection()
+    assert rec["box_wh"] == [360, 360] and rec["expected_coverage"] is None
+
+
+def test_the_cap_is_a_share_of_the_screen_height_on_both_sides(monkeypatch, qt_app, model):
+    model.rms_x_px, model.rms_y_px = 150.0, 190.0  # about 5 degrees: the box wants to be 671 x 850
+    a = make_app(monkeypatch, qt_app, model, screen=SCREEN)
+    assert (a.screen_w, a.screen_h) == (1440, 900)
+    assert a.box_wh == (540, 540)  # 0.6 of the height, across as well
+    assert make_app(monkeypatch, qt_app, model, screen=SCREEN, box_max_frac=0.5).box_wh == (450, 450)
+    assert make_app(monkeypatch, qt_app, model, screen=(1728, 1117)).box_wh == (670, 670)  # a 16-inch screen
+    assert 0.75 < a.coverage < 0.80  # the cap costs coverage, and the selection says so
+    select_region(a, monkeypatch)
+    rec = latest_selection()
+    assert rec["rect"][2:] == [540, 540] and rec["expected_coverage"] == round(a.coverage, 3)
+
+
+def start_app(a, monkeypatch):
+    """What run_app does first: print the hints and, unless switched off, put the re-centre dot up."""
+    monkeypatch.setattr(app_mod.signal, "signal", lambda *args: None)
+    a.start()
+    a.timer.stop()  # the tests step the app themselves
+
+
+def test_start_up_says_so_when_the_box_is_capped(monkeypatch, qt_app, model, capsys):
+    model.rms_x_px, model.rms_y_px = 150.0, 190.0
+    a = make_app(monkeypatch, qt_app, model)
+    start_app(a, monkeypatch)
+    out = capsys.readouterr().out
+    assert "box 480 x 480 px" in out
+    assert f"will contain what you look at about {a.coverage:.0%} of the time" in out
+    assert "run `gazebox calibrate` again in better light" in out
+
+    model.rms_x_px, model.rms_y_px = 50.0, 80.0
+    start_app(make_app(monkeypatch, qt_app, model), monkeypatch)
+    out = capsys.readouterr().out
+    assert "box 224 x 358 px" in out and "of the time" not in out and "better light" not in out
+
+
+def test_cap_notice_only_speaks_when_the_box_covers_less_than_asked():
+    assert app_mod.cap_notice((540, 540), 0.76, 0.95).startswith("This calibration is coarse: the box is at its largest (540 x 540 px)")
+    assert "about 76% of the time" in app_mod.cap_notice((540, 540), 0.76, 0.95)
+    assert app_mod.cap_notice((224, 358), 0.9502, 0.95) == ""
+    assert app_mod.cap_notice((224, 358), 0.948, 0.95) == ""  # rounding, not the cap
+    assert app_mod.cap_notice((160, 160), 0.999, 0.95) == ""  # the minimum covers more
+    assert app_mod.cap_notice((360, 360), None, 0.95) == ""  # no error figure, nothing to promise
+
+
+def test_a_snapped_target_also_says_what_box_it_came_from(monkeypatch, qt_app, model):
+    model.rms_x_px, model.rms_y_px = 50.0, 80.0
+    cands = [Candidate("Run button", 10, 10, 80, 40)]
+    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=cands)
+    select_and_snap(a, monkeypatch)
+    rec = latest_selection()
+    assert rec["kind"] == "target" and rec["box_wh"] == [224, 358]
+    assert rec["expected_coverage"] == pytest.approx(0.95, abs=0.002)
+
+
+# ---- re-centre from one dot ---------------------------------------------------------
+
+# Today the model puts the gaze this far from where the user really looks.
+OFF = (150.0, -100.0)
+# What a re-centre keeps of the 180 px it measures (see recenter_offset): the
+# part put down to the model's own error at one dot, 0.5 x 80 px, is taken off.
+KEEP = 1 - (40 / np.hypot(*OFF)) ** 2
+MOVED_HEAD = (0.54, 0.45, 0.025, 0.6)  # about 3 cm to the side and a turn of 3 degrees
+
+
+def seen(x, y, head=None):
+    """Camera features while the user looks at (x, y) on a day when the model is OFF."""
+    return synthetic_features(x + OFF[0], y + OFF[1], **({"head": head} if head else {}))
+
+
+def watch(a, features, seconds, fps=30):
+    """`seconds` of camera frames, all showing `features`; the app steps along with the camera."""
+    t0 = a.clock.t
+    for i in range(1, int(round(seconds * fps)) + 1):
+        a.clock.t = t0 + i / fps
+        a.tracker.q.put((a.clock.t, features))
+        a.step()
+
+
+def wait(a, seconds):
+    """Time goes by with no camera frames."""
+    for _ in range(int(round(seconds * 30))):
+        a.clock.t += 1 / 30
+        a.step()
+
+
+def double_tap(a):
+    tap(a)
+    a.clock.t += 0.1
+    tap(a)
+
+
+def dot_of(a):
+    return (a.screen_w / 2, a.screen_h / 2)
+
+
+def test_start_shows_a_dot_and_one_look_at_it_lines_the_predictions_up(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model)
+    start_app(a, monkeypatch)
+    out = capsys.readouterr().out
+    assert "Look at the dot in the middle of the screen" in out and "Esc skips it" in out
+    assert a.state.dot == dot_of(a) and a.state.dot_text == "Look at the dot"
+    assert a.offset == (0.0, 0.0)
+
+    watch(a, seen(*dot_of(a)), 1.0)
+    assert a.state.dot is not None and 0.5 < a.state.dot_progress < 0.6  # still collecting
+    watch(a, seen(*dot_of(a)), 1.0)
+    assert a.state.dot is None and a.recentering is None
+    assert a.state.status == "Re-centred" and "Re-centred" in capsys.readouterr().out
+    assert a.offset == pytest.approx((-OFF[0] * KEEP, -OFF[1] * KEEP), abs=6)
+    # Gaze recorded with the old offset, 180 px from the dot, is not kept for the next hold.
+    assert 0 < len(a.raw_history) < 10
+    assert all(np.hypot(x - dot_of(a)[0], y - dot_of(a)[1]) < 30 for _, x, y in a.raw_history)
+
+    a.clock.t += app_mod.FLASH_S + 0.01
+    a.step()
+    assert a.state.status == ""  # said briefly, then gone
+
+    # From here on a selection lands where the user looks, not 180 px from it.
+    target = (300.0, 520.0)
+    t0 = a.clock.t
+    a.keys.put(("down", t0))
+    for i in range(31):
+        a.tracker.q.put((t0 + i / 30, seen(*target)))
+    a.clock.t = t0 + 1.0
+    a.step()
+    release(a, monkeypatch)
+    cx, cy = Rect(*latest_selection()["rect"]).center
+    assert np.hypot(cx - target[0], cy - target[1]) < 30
+
+
+def test_without_the_recenter_the_same_selection_is_off_by_the_whole_shift(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    target = (300.0, 520.0)
+    t0 = a.clock.t
+    a.keys.put(("down", t0))
+    for i in range(31):
+        a.tracker.q.put((t0 + i / 30, seen(*target)))
+    a.clock.t = t0 + 1.0
+    a.step()
+    release(a, monkeypatch)
+    cx, cy = Rect(*latest_selection()["rect"]).center
+    assert np.hypot(cx - target[0], cy - target[1]) > 150
+
+
+def test_the_offset_is_added_to_every_prediction_and_the_result_stays_on_screen(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model)
+    a.offset = (-120.0, 80.0)
+    points = [(500.0, 300.0), (60.0, 850.0)]
+    for i, (x, y) in enumerate(points):
+        a.tracker.q.put((a.clock.t + i / 30, synthetic_features(x, y)))
+    a.step()
+    (_, x0, y0), (_, x1, y1) = a.raw_history
+    px, py = model.predict_point(synthetic_features(*points[0]))
+    assert (x0, y0) == pytest.approx((px - 120, py + 80))
+    assert x1 == 0.0 and y1 == model.screen[1] - 1  # pushed off the screen by the offset, and held at its edge
+
+
+def test_the_dot_waits_for_the_camera(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model)
+    start_app(a, monkeypatch)
+    wait(a, 3.0)  # the camera is still starting up
+    assert a.state.dot is not None and a.state.dot_progress == 0.0
+    watch(a, seen(*dot_of(a)), 1.7)
+    assert a.state.dot is not None  # the clock started with the first frame
+    watch(a, seen(*dot_of(a)), 0.2)
+    assert a.state.dot is None and a.state.status == "Re-centred"
+
+
+def test_no_face_at_start_takes_the_dot_down_and_says_what_to_do(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model)
+    start_app(a, monkeypatch)
+    wait(a, 7.9)
+    assert a.state.dot is not None
+    wait(a, 0.2)
+    assert a.state.dot is None and a.recentering is None and a.offset == (0.0, 0.0)
+    assert a.state.status == "No face in view, so no re-centre. Double-tap to try again."
+    assert "No face in view" in capsys.readouterr().out
+    wait(a, 2.5)
+    assert a.state.status != ""  # long enough to read
+    wait(a, 0.6)
+    assert a.state.status == ""
+
+
+def test_a_camera_that_cannot_open_takes_the_dot_down_at_once(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model)
+    start_app(a, monkeypatch)
+    a.tracker.error = "cannot open camera 0"
+    a.step()
+    assert a.state.dot is None and a.recentering is None
+    assert "error: cannot open camera 0" in capsys.readouterr().out
+
+
+def test_escape_skips_the_dot(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model)
+    start_app(a, monkeypatch)
+    watch(a, seen(*dot_of(a)), 1.2)
+    a.keys.put(("esc", a.clock.t))
+    a.step()
+    assert a.state.dot is None and a.recentering is None
+    watch(a, seen(*dot_of(a)), 2.0)
+    assert a.offset == (0.0, 0.0) and a.state.status == ""  # nothing was applied, nothing is said
+
+
+def test_a_hold_during_the_dot_takes_over(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model)
+    start_app(a, monkeypatch)
+    watch(a, seen(*dot_of(a)), 0.5)
+    look_and_hold(a, 300.0, 300.0)  # the user got straight to work
+    assert a.state.dot is None and a.recentering is None and a.state.box is not None
+    release(a, monkeypatch)
+    assert latest_selection()["kind"] == "region" and a.offset == (0.0, 0.0)
+    watch(a, seen(*dot_of(a)), 2.0)
+    assert a.offset == (0.0, 0.0) and a.state.dot is None
+
+
+def test_no_dot_at_start_when_recenter_is_off(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    out = capsys.readouterr().out
+    assert a.state.dot is None and a.recentering is None
+    assert "Look at the dot" not in out
+    assert "Double-tap [alt_r] to re-centre" in out  # that still works
+    watch(a, seen(*dot_of(a)), 2.5)
+    assert a.offset == (0.0, 0.0)
+    double_tap(a)
+    assert a.state.dot == dot_of(a)
+
+
+def test_an_unknown_recenter_setting_is_refused(monkeypatch, qt_app, model):
+    with pytest.raises(ValueError, match="recenter must be one of start, off"):
+        make_app(monkeypatch, qt_app, model, recenter="always")
+
+
+def test_a_double_tap_recenters_on_demand(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model)
+    watch(a, seen(500.0, 500.0), 1.0)  # at work, looking somewhere
+    tap(a)
+    assert a.state.dot is None  # one tap is one tap
+    a.clock.t += 0.1
+    tap(a)
+    assert a.state.dot == dot_of(a) and a.state.dot_text == "Look at the dot"
+    watch(a, seen(*dot_of(a)), 1.9)
+    assert a.state.dot is None and a.state.status == "Re-centred"
+    assert a.offset == pytest.approx((-OFF[0] * KEEP, -OFF[1] * KEEP), abs=6)
+
+
+def test_a_double_tap_while_the_dot_is_up_does_not_start_it_over(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model)
+    double_tap(a)
+    watch(a, seen(*dot_of(a)), 1.2)
+    double_tap(a)  # impatient
+    assert a.state.dot is not None
+    watch(a, seen(*dot_of(a)), 0.5)
+    assert a.state.dot is None and a.state.status == "Re-centred"  # 1.8 s after the first frame, not later
+
+
+def test_a_recenter_request_is_ignored_while_something_is_on_screen(monkeypatch, qt_app, model):
+    from gazebox.hotkey import Action
+
+    a = make_app(monkeypatch, qt_app, model, pin_s=20.0)
+    select_region(a, monkeypatch)
+    assert a.state.pin is not None
+    a.handle(Action.RECENTER, a.clock.t)  # however it got here, a marker is up
+    assert a.state.dot is None and a.recentering is None and a.state.pin is not None
+
+    cands = [Candidate("Run button", 10, 10, 80, 40), Candidate("Stop button", 100, 10, 60, 30)]
+    b = make_app(monkeypatch, qt_app, model, snap=True, candidates=cands)
+    select_and_snap(b, monkeypatch)
+    b.handle(Action.RECENTER, b.clock.t)
+    assert b.state.dot is None and b.recentering is None and len(b.state.candidates) == 2
+
+
+def test_after_escape_from_a_slow_answer_a_double_tap_recenters(monkeypatch, qt_app, model):
+    import threading
+
+    import gazebox.snap
+
+    answer = threading.Event()
+    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=[])
+    monkeypatch.setattr(gazebox.snap, "find_candidates", lambda rgb, model, effort: answer.wait(5) and [])
+    select_region(a, monkeypatch)
+    try:
+        a.keys.put(("esc", a.clock.t))
+        a.step()
+        assert a.state.region is None and a.pending is not None  # cancelled; the request is still out
+        a.clock.t += 0.5
+        double_tap(a)
+        assert a.state.dot == dot_of(a)  # nothing is on screen, so nothing stands in the way
+    finally:
+        answer.set()
+
+
+def test_two_slow_taps_do_not_recenter(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model)
+    tap(a)
+    a.clock.t += 0.5
+    tap(a)
+    assert a.state.dot is None and a.recentering is None
+
+
+def test_a_double_tap_on_a_marker_only_clears_the_marker(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, pin_s=20.0)
+    select_region(a, monkeypatch)
+    a.clock.t += 1.0
+    assert a.state.pin is not None
+    double_tap(a)
+    assert a.state.pin is None and a.state.dot is None and a.recentering is None
+    a.clock.t += 1.0
+    double_tap(a)  # with nothing on screen it is a request
+    assert a.state.dot == dot_of(a)
+
+
+def test_taps_on_candidates_take_the_next_one_and_never_recenter(monkeypatch, qt_app, model):
+    cands = [Candidate("Run button", 10, 10, 80, 40), Candidate("Stop button", 100, 10, 60, 30)]
+    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=cands)
+    select_and_snap(a, monkeypatch)
+    double_tap(a)
+    assert a.state.dot is None and a.recentering is None
+    assert latest_selection()["label"] == "Run button" and len(a.state.candidates) == 2  # round once
+
+
+def test_a_double_tap_while_claude_is_looking_does_nothing(monkeypatch, qt_app, model):
+    import threading
+
+    answer = threading.Event()
+    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=[])
+    import gazebox.snap
+
+    monkeypatch.setattr(gazebox.snap, "find_candidates", lambda rgb, model, effort: answer.wait(5) and [])
+    select_region(a, monkeypatch)
+    try:
+        assert a.pending is not None and "looking" in a.state.status
+        double_tap(a)
+        assert a.state.dot is None and a.recentering is None
+        assert a.state.region is not None and "looking" in a.state.status
+    finally:
+        answer.set()
+
+
+def test_a_failed_recenter_says_so_and_keeps_the_previous_offset(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model)
+    double_tap(a)
+    watch(a, seen(*dot_of(a)), 1.9)
+    good = a.offset
+    assert a.state.status == "Re-centred" and np.hypot(*good) > 100
+    a.clock.t += 2.0
+    a.step()
+
+    # The dot comes up again, and the user goes on reading in the bottom left corner.
+    double_tap(a)
+    watch(a, seen(40.0, 760.0), 1.9)
+    failed = "Could not re-centre. Look at the dot, or run gazebox calibrate"
+    assert a.state.dot is None and a.state.status == failed
+    assert failed in capsys.readouterr().out
+    assert a.offset == good
+    wait(a, 2.5)
+    assert a.state.status == failed  # it asks for something, so it stays long enough to read
+    wait(a, 0.6)
+    assert a.state.status == ""
+
+    # Eyes wandering about instead of resting on the dot.
+    double_tap(a)
+    for i in range(57):
+        x = dot_of(a)[0] + (150 if i % 12 < 6 else -150)
+        watch(a, seen(x, dot_of(a)[1]), 1 / 30)
+    assert a.state.status == failed and a.offset == good
+
+
+# ---- noticing that the user has moved ---------------------------------------------
+
+
+def test_sitting_differently_widens_the_box_and_the_next_hold_says_so(monkeypatch, qt_app, model):
+    model.rms_x_px, model.rms_y_px = 50.0, 80.0
+    a = make_app(monkeypatch, qt_app, model)
+    assert a.box_wh == (224, 358)
+    watch(a, synthetic_features(400.0, 400.0), 2.0)
+    assert not a.posture.moved
+
+    watch(a, synthetic_features(400.0, 400.0, head=MOVED_HEAD), 6.0)
+    assert a.posture.moved
+    # Nothing happens by itself: no dot, no message, nothing on screen.
+    assert a.state == a._State() and a.recentering is None
+
+    t0 = a.clock.t
+    a.keys.put(("down", t0))
+    for i in range(31):
+        a.tracker.q.put((t0 + i / 30, synthetic_features(400.0, 400.0, head=MOVED_HEAD)))
+    a.clock.t = t0 + 1.0
+    a.step()
+    # Half as wide again, and no taller than the cap (0.6 of the 800 px screen).
+    assert (a.state.box.w, a.state.box.h) == (336, 480)
+    assert a.state.status == "You have moved since calibrating. Double-tap to re-centre."
+    assert a.live.sticky.dead_zone == 84  # a quarter of the shorter side, as before
+    release(a, monkeypatch)
+    rec = latest_selection()
+    assert rec["rect"][2:] == [336, 480] and rec["box_wh"] == [336, 480]  # the wider box is the one captured
+    # The box grew to keep up with an error half as large again. Across it
+    # did; the cap kept it shorter than that, so it covers a little less.
+    assert 0.90 < rec["expected_coverage"] < 0.945
+
+
+def test_a_recenter_makes_this_posture_the_reference_and_takes_the_widening_off(monkeypatch, qt_app, model):
+    model.rms_x_px, model.rms_y_px = 50.0, 80.0
+    a = make_app(monkeypatch, qt_app, model)
+    here = synthetic_features(*dot_of(a), head=MOVED_HEAD)
+    watch(a, here, 6.0)
+    assert a.posture.moved
+
+    double_tap(a)
+    watch(a, here, 1.9)
+    assert a.state.status == "Re-centred"
+    assert not a.posture.moved
+    np.testing.assert_allclose(a.posture.reference, MOVED_HEAD)
+
+    watch(a, here, 6.0)  # still sitting like this: that is no longer news
+    assert not a.posture.moved
+    look_and_hold(a, 400.0, 400.0)
+    assert (a.state.box.w, a.state.box.h) == (224, 358) and a.state.status == ""
+    release(a, monkeypatch)
+    assert latest_selection()["box_wh"] == [224, 358]
+
+
+def test_the_reference_is_where_the_head_was_while_the_dot_was_being_looked_at(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model)
+    # The head is still coming round when the eyes are on the dot already. It
+    # comes to rest a third of a second into the frames the offset is measured on.
+    turning = (0.52, 0.45, 0.012, 0.6)
+    watch(a, synthetic_features(*dot_of(a), head=turning), 1.0)
+    double_tap(a)
+    watch(a, synthetic_features(*dot_of(a), head=turning), 1.1)
+    watch(a, synthetic_features(*dot_of(a), head=MOVED_HEAD), 0.8)
+    assert a.state.status == "Re-centred"
+    # Most of those frames, though not most of the last two seconds.
+    np.testing.assert_allclose(a.posture.reference, MOVED_HEAD)
+
+
+def test_a_failed_recenter_leaves_the_widening_in_place(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model)
+    watch(a, synthetic_features(400.0, 400.0, head=MOVED_HEAD), 6.0)
+    double_tap(a)
+    watch(a, synthetic_features(20.0, 780.0, head=MOVED_HEAD), 1.9)  # not looking at the dot
+    assert a.state.status.startswith("Could not re-centre")
+    assert a.posture.moved
+    np.testing.assert_allclose(a.posture.reference, model.head_reference())
+
+
+def test_a_steady_user_gets_the_calibrated_box_and_no_hint(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model)
+    rng = np.random.default_rng(0)
+    for _ in range(300):  # ten seconds of ordinary sitting
+        head = np.array([0.5, 0.45, 0.0, 0.6]) + rng.normal(0, 0.004, 4)
+        watch(a, synthetic_features(400.0, 400.0, head=tuple(head)), 1 / 30)
+    assert not a.posture.moved
+    look_and_hold(a, 400.0, 400.0)
+    assert (a.state.box.w, a.state.box.h) == a.box_wh and a.state.status == ""
+
+
+def test_the_box_keeps_its_size_for_the_whole_hold(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model)
+    moved = synthetic_features(400.0, 400.0, head=MOVED_HEAD)
+    watch(a, synthetic_features(400.0, 400.0), 1.0)
+    a.keys.put(("down", a.clock.t))
+    watch(a, moved, 7.0)  # the user shifts in the chair with the key down
+    assert a.posture.moved and a.machine.selecting
+    assert (a.state.box.w, a.state.box.h) == a.box_wh and a.state.status == ""
+    release(a, monkeypatch)
+    assert latest_selection()["box_wh"] == list(a.box_wh)
+
+    a.clock.t += 0.5
+    a.keys.put(("down", a.clock.t))
+    watch(a, moved, 1.0)
+    assert a.state.box.w > a.box_wh[0] and a.state.status.startswith("You have moved")
+
+
+def test_the_posture_check_can_be_switched_off_or_left_without_widening(monkeypatch, qt_app, model):
+    moved = synthetic_features(400.0, 400.0, head=MOVED_HEAD)
+    off = make_app(monkeypatch, qt_app, model, posture_threshold=0.0)
+    watch(off, moved, 8.0)
+    assert not off.posture.moved
+    look_and_hold(off, 400.0, 400.0)
+    assert (off.state.box.w, off.state.box.h) == off.box_wh and off.state.status == ""
+
+    hint_only = make_app(monkeypatch, qt_app, model, posture_widen=1.0)
+    watch(hint_only, moved, 8.0)
+    look_and_hold(hint_only, 400.0, 400.0)
+    assert (hint_only.state.box.w, hint_only.state.box.h) == hint_only.box_wh
+    assert hint_only.state.status.startswith("You have moved")
+
+    no_double_tap = make_app(monkeypatch, qt_app, model, double_tap_s=0.0)
+    watch(no_double_tap, moved, 8.0)
+    look_and_hold(no_double_tap, 400.0, 400.0)
+    assert no_double_tap.state.status == "You have moved since calibrating."  # no promise it cannot keep
+    release(no_double_tap, monkeypatch)
+    double_tap(no_double_tap)
+    assert no_double_tap.state.dot is None
+
+
+def test_overlay_draws_the_recenter_dot_and_its_text(qt_app):
+    from gazebox.overlay import Overlay, OverlayState
+
+    o = Overlay(qt_app.primaryScreen())
+    o.resize(800, 600)
+    o.state = OverlayState(dot=(400.0, 300.0), dot_text="Look at the dot")
+    img = render(o)
+    centre = img.pixelColor(400, 300)
+    assert (centre.red(), centre.green(), centre.blue(), centre.alpha()) == (255, 255, 255, 255)
+    assert img.pixelColor(400 + 30, 300).alpha() > 200  # the ring, wide open at the start
+    assert img.pixelColor(400 + 18, 300).alpha() == 0  # and clear between ring and dot
+    text_rows = [y for y in range(335, 380) if img.pixelColor(400, y).alpha() > 150]
+    assert text_rows, "expected the text under the dot"
+    assert all(img.pixelColor(x, 300).alpha() == 0 for x in range(0, 360, 5))  # nothing else on screen
+
+    o.state = OverlayState(dot=(400.0, 300.0), dot_text="Look at the dot", dot_progress=1.0)
+    closed = render(o)
+    assert closed.pixelColor(400 + 30, 300).alpha() == 0 and closed.pixelColor(400 + 11, 300).alpha() > 200
+
+    o.state = OverlayState(dot=(790.0, 590.0), dot_text="Look at the dot")  # in a corner: the text stays on screen
+    assert any(render(o).pixelColor(x, 585).alpha() > 150 for x in range(600, 760, 4))
+
+
+# ---- the whole chain, with a head that really moves --------------------------------
+
+
+def selections_that_contain_their_target(monkeypatch, qt_app, pose, seed, **settings):
+    """Calibrate with the simulated head, then sit in `pose`, start the app and select twelve things.
+
+    Returns how many of the saved boxes contain what was being looked at.
+    """
+    import gaze_sim
+
+    rng = np.random.default_rng(seed)
+    sim_model, _ = gaze_sim.calibrate(rng).finish()
+    path = config.calibration_path()
+    sim_model.save(path)
+    a = make_app(monkeypatch, qt_app, GazeModel.load(path), screen=gaze_sim.SCREEN, **settings)
+    a.machine.min_hold = 0.18
+    start_app(a, monkeypatch)
+
+    def look(target, seconds):
+        for f in gaze_sim.fixation(target, pose, rng, int(round(seconds * 30))):
+            a.clock.t += 1 / 30
+            a.tracker.q.put((a.clock.t - 0.03, f))  # the tracker takes a moment with each frame
+            a.step()
+
+    look(gaze_sim.CENTRE, 2.5)  # at the dot, if there is one
+    hits = 0
+    for _ in range(12):
+        target = (rng.uniform(150, 1290), rng.uniform(120, 780))
+        look(target, 0.4)
+        a.keys.put(("down", a.clock.t))
+        look(target, 0.6)
+        release(a, monkeypatch)
+        x, y, w, h = latest_selection()["rect"]
+        hits += x <= target[0] <= x + w and y <= target[1] <= y + h
+    return hits
+
+
+def test_after_sitting_down_differently_selections_still_contain_the_target(monkeypatch, qt_app):
+    import gaze_sim
+
+    def hits(**settings):
+        return sum(
+            selections_that_contain_their_target(monkeypatch, qt_app, gaze_sim.COMBINED, seed, **settings)
+            for seed in range(3)
+        )
+
+    # Thirty-six selections after sitting down differently. With neither the
+    # dot nor the posture check, a good third of them miss what was looked at.
+    neither = hits(recenter="off", posture_threshold=0.0)
+    as_shipped = hits()
+    assert neither <= 27
+    assert as_shipped >= 30 and as_shipped >= neither + 6

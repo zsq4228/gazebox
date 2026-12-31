@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,6 +35,15 @@ class GazeModel:
     screen: tuple[int, int]
     error_px: float | None = None
     jitter_px: float | None = None
+    # The error on each axis (root mean square over the calibration dots, each
+    # predicted by a model fitted without it). The box is sized from these.
+    # None in a calibration file written before they were measured.
+    rms_x_px: float | None = None
+    rms_y_px: float | None = None
+    # Where the head was during calibration, as the four head features, and how
+    # much it moved from dot to dot. None in an older calibration file.
+    head_mean: np.ndarray | None = None
+    head_std: np.ndarray | None = None
     meta: dict = field(default_factory=dict)
 
     @classmethod
@@ -64,11 +74,37 @@ class GazeModel:
         xs = (design(features) - self.mean) / self.scale
         return xs @ self.weights + self.y_mean
 
-    def predict_point(self, feature: np.ndarray) -> tuple[float, float]:
-        """One feature vector -> one point, clamped to the screen."""
+    def predict_point(
+        self, feature: np.ndarray, offset: tuple[float, float] = (0.0, 0.0)
+    ) -> tuple[float, float]:
+        """One feature vector -> one point, moved by `offset` and then clamped to the screen."""
         x, y = self.predict(feature)[0]
         w, h = self.screen
-        return float(np.clip(x, 0, w - 1)), float(np.clip(y, 0, h - 1))
+        return float(np.clip(x + offset[0], 0, w - 1)), float(np.clip(y + offset[1], 0, h - 1))
+
+    def axis_rms(self) -> tuple[float, float] | None:
+        """The gaze error on each axis (RMS, px), or None when no error was measured.
+
+        A calibration file from before the per-axis figures has only the mean
+        distance. For an error that is Gaussian and the same on both axes, that
+        mean is sqrt(pi / 2) times the RMS on one axis.
+        """
+        if self.rms_x_px and self.rms_y_px:
+            return float(self.rms_x_px), float(self.rms_y_px)
+        if self.error_px:
+            rms = float(self.error_px) / math.sqrt(math.pi / 2)
+            return rms, rms
+        return None
+
+    def head_reference(self) -> np.ndarray:
+        """The four head features as they were during calibration.
+
+        A file that did not record them still has the mean the regression
+        centres its head columns on, which is the mean over the fitted frames.
+        """
+        if self.head_mean is not None:
+            return np.asarray(self.head_mean, dtype=float)
+        return np.asarray(self.mean[EYE_COLS:], dtype=float).copy()
 
     def to_dict(self) -> dict:
         return {
@@ -80,6 +116,10 @@ class GazeModel:
             "screen": list(self.screen),
             "error_px": self.error_px,
             "jitter_px": self.jitter_px,
+            "rms_x_px": self.rms_x_px,
+            "rms_y_px": self.rms_y_px,
+            "head_mean": None if self.head_mean is None else np.asarray(self.head_mean).tolist(),
+            "head_std": None if self.head_std is None else np.asarray(self.head_std).tolist(),
             "meta": self.meta,
         }
 
@@ -87,6 +127,10 @@ class GazeModel:
     def from_dict(cls, d: dict) -> "GazeModel":
         if d.get("version") != FORMAT_VERSION:
             raise ValueError("calibration file is from another gazebox version; recalibrate")
+
+        def optional_array(key: str) -> np.ndarray | None:
+            return None if d.get(key) is None else np.array(d[key], dtype=float)
+
         return cls(
             mean=np.array(d["mean"]),
             scale=np.array(d["scale"]),
@@ -95,6 +139,10 @@ class GazeModel:
             screen=tuple(d["screen"]),
             error_px=d.get("error_px"),
             jitter_px=d.get("jitter_px"),
+            rms_x_px=d.get("rms_x_px"),
+            rms_y_px=d.get("rms_y_px"),
+            head_mean=optional_array("head_mean"),
+            head_std=optional_array("head_std"),
             meta=d.get("meta", {}),
         )
 

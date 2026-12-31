@@ -22,6 +22,7 @@ IRIS_CENTERS = (468, 473)
 NOSE_TIP = 1
 N_LANDMARKS = 478
 FEATURE_NAMES = ("h_a", "v_a", "h_b", "v_b", "face_x", "face_y", "yaw", "pitch")
+HEAD_FEATURES = slice(4, 8)  # where the head is and how it is turned
 # Lid gap / eye width below this counts as a blink and the frame is dropped.
 BLINK_OPENNESS = 0.12
 

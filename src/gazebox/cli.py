@@ -46,6 +46,29 @@ def main(argv: list[str] | None = None) -> int:
         help="keep a hold going when another key is pressed (normally it is dropped, "
         "so that typing with the key is not taken for a selection)",
     )
+    run.add_argument(
+        "--no-recenter",
+        action="store_true",
+        help="skip the dot shown at start-up, which lines the gaze estimate up with how you sit today "
+        "(a double tap of the key still re-centres)",
+    )
+    run.add_argument(
+        "--box-coverage",
+        type=float,
+        default=defaults.box_coverage,
+        metavar="SHARE",
+        help="how often the box should contain what you look at, between 0 and 1 "
+        f"(default {defaults.box_coverage}); lower gives a tighter box that misses more often",
+    )
+    run.add_argument(
+        "--posture-threshold",
+        type=float,
+        default=defaults.posture_threshold,
+        metavar="UNITS",
+        help="how far your head may settle from where it was at calibration before the box widens "
+        f"and the next hold says so (default {defaults.posture_threshold}, roughly 3 cm sideways or a "
+        "turn of 3 degrees); 0 turns the check off",
+    )
     run.add_argument("--show-gaze", action="store_true", help="draw a debug dot at the gaze point")
     run.add_argument("--warp", action="store_true", help="move the mouse pointer to each selection")
     run.add_argument(
@@ -77,6 +100,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "run":
         from gazebox.app import run_app
 
+        if not 0.0 < args.box_coverage < 1.0:
+            parser.error("--box-coverage must be between 0 and 1, for example 0.95")
         settings = config.Settings(
             camera_index=args.camera,
             hotkey=args.key,
@@ -85,6 +110,9 @@ def main(argv: list[str] | None = None) -> int:
             effort=args.effort,
             review_timeout_s=args.review_timeout,
             box_follow=args.box_follow,
+            box_coverage=args.box_coverage,
+            recenter="off" if args.no_recenter else defaults.recenter,
+            posture_threshold=max(0.0, args.posture_threshold),
             chord_cancel=not args.no_chord_cancel,
             show_gaze=args.show_gaze,
             warp=args.warp,
