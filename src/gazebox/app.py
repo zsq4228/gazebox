@@ -16,7 +16,7 @@ from gazebox.filters import OneEuroFilter
 from gazebox.hotkey import Action, HoldTapMachine, KeyListener
 from gazebox.model import GazeModel
 from gazebox.pointer import warp_cursor
-from gazebox.selection import LiveBox, Rect, box_around, box_size, make_latest, save_selection
+from gazebox.selection import LiveBox, Rect, box_around, box_size, dead_zone_px, make_latest, save_selection
 
 FLASH_S = 0.9
 CAPTURE_DELAY_MS = 120  # let the overlay disappear before the screenshot
@@ -60,8 +60,17 @@ class GazeboxApp:
         self.box_px = box_size(
             model.error_px, settings.box_scale, settings.box_min, settings.box_max, settings.box_default
         )
+        # A steady box gets a wider dead zone when the calibration found the gaze
+        # jittery, so that it does not hop about under a still gaze. A dragged
+        # box trails the gaze by its dead zone, so that one stays as it is.
+        steady = settings.box_follow == "steady"
         self.live = LiveBox(
-            self.box_px * settings.sticky_ratio,
+            dead_zone_px(
+                self.box_px,
+                settings.sticky_ratio,
+                model.jitter_px if steady else None,
+                settings.sticky_jitter,
+            ),
             settings.settle_window_s,
             settings.settle_skip_s,
             settings.settle_lead_s,

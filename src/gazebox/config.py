@@ -87,14 +87,21 @@ class Settings:
     # The box only moves once gaze leaves a dead zone of this fraction of its side.
     # This keeps the eyes from chasing the box.
     sticky_ratio: float = 0.25
-    # How the box moves once gaze has left the dead zone.
-    #   "steady"  it jumps to where the gaze has settled, about 0.2 s after the eyes land
-    #   "drag"    it is pulled along by its edge at once and trails the gaze
-    # Either way, a release captures the box that was on screen.
+    # For a steady box the dead zone is also at least this many times the jitter
+    # that calibration measured (and at most 0.4 of the side). With less, a
+    # jittery gaze makes the box hop while the eyes are still. 0 turns it off.
+    sticky_jitter: float = 2.0
+    # How the box moves once gaze has left the dead zone, and what a release captures.
+    #   "steady"  The box jumps to where the gaze has settled, about 0.2 s after
+    #             the eyes land. A release captures the box that was on screen.
+    #   "drag"    The box is pulled along by its edge at once and trails the
+    #             gaze. A release captures the median gaze inside the hold,
+    #             which is a little ahead of that box.
     box_follow: str = "steady"
     # A steady box sits on the median gaze over this window. A release captures
     # the box that was on screen settle_skip_s earlier, because the eyes often
-    # move away just as the key comes up.
+    # move away just as the key comes up. For a dragged box the same window,
+    # ending settle_skip_s before the release, gives the capture.
     settle_window_s: float = 0.35
     settle_skip_s: float = 0.08
     # Gaze from the first moments of a hold is not used: people press before

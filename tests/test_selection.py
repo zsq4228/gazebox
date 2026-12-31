@@ -11,7 +11,9 @@ from gaze_scenarios import (
     LEAVE_150,
     LEAVE_300,
     LOOK_THEN_RELEASE,
+    QUICK_KEY_FIRST,
     hold_with_live_box,
+    moves_under_a_still_gaze,
 )
 from gazebox import config
 from gazebox.capture import crop
@@ -21,6 +23,7 @@ from gazebox.selection import (
     Rect,
     box_around,
     box_size,
+    dead_zone_px,
     latest_selection,
     make_latest,
     save_selection,
@@ -200,14 +203,122 @@ def test_a_box_that_has_only_just_appeared_is_captured_as_it_stands():
     assert live.release(1.30, history) == (900.0, 500.0)
 
 
-def test_a_dragged_box_is_also_captured_where_it_was_shown():
+def test_a_quick_hold_with_a_slow_tracker_paints_no_box_and_still_captures_the_target():
+    # The face tracker takes about 30 ms with a frame. A quarter-second hold is
+    # then over before three frames from inside it have arrived, so most of
+    # these holds never paint a box and the capture is the median inside the hold.
+    rng = np.random.default_rng(11)
+    no_box = 0
+    for _ in range(TRIALS):
+        samples = GLANCE_AND_GRAB.samples(rng, START, TARGET, AFTER)
+        painted, captured = hold_with_live_box(
+            live_box(), GLANCE_AND_GRAB, samples, phase=float(rng.uniform(0, 1 / 60)), delay=0.03
+        )
+        shown = shown_at_release(painted, GLANCE_AND_GRAB.release)
+        if shown is None:
+            no_box += 1
+        else:
+            assert captured == shown
+        assert off_target(captured) < BOX / 2
+    assert no_box > 0.5 * TRIALS
+
+
+# ---- a steady box stays put under a still gaze -----------------------------------
+
+# What calibration reports as jitter for Gaussian noise of 1 px on each axis:
+# the median distance of single frames from their median.
+JITTER_PER_NOISE = 1.177
+
+
+def test_dead_zone_is_a_share_of_the_box_made_wider_for_a_jittery_gaze():
+    assert dead_zone_px(360, 0.25) == 90
+    assert dead_zone_px(360, 0.25, jitter_px=20.0) == 90  # a quiet signal changes nothing
+    assert dead_zone_px(240, 0.25, jitter_px=47.0) == 94  # twice the jitter
+    assert dead_zone_px(160, 0.25, jitter_px=47.0) == 64  # but no more than 0.4 of the side
+    assert dead_zone_px(240, 0.25, jitter_px=47.0, jitter_scale=0.0) == 60  # switched off
+    assert dead_zone_px(240, 0.5, jitter_px=47.0) == 120  # a share set wider than that is kept
+    assert dead_zone_px(240, 0.25, jitter_px=0.0) == 60
+
+
+@pytest.mark.parametrize(
+    "box, noise, limit",
+    [
+        (360, 40.0, 0.15),
+        (360, 60.0, 0.15),
+        (240, 40.0, 0.15),
+        (160, 27.0, 0.15),
+        # Too much noise for so small a box: the dead zone stops at 0.4 of the
+        # side, so the box still moves now and then. With a quarter of the side
+        # it moved more than twice a second.
+        (160, 40.0, 0.8),
+    ],
+)
+def test_a_still_gaze_does_not_make_the_steady_box_hop(box, noise, limit):
+    rng = np.random.default_rng(3)
+    trials, seconds = 30, 4.0
+    moves = 0
+    for _ in range(trials):
+        live = LiveBox(dead_zone_px(box, 0.25, JITTER_PER_NOISE * noise), WINDOW, SKIP, LEAD)
+        moves += moves_under_a_still_gaze(live, rng, noise, seconds)
+    assert moves / (trials * seconds) < limit  # moves per second
+
+
+@pytest.mark.parametrize(
+    "scenario", [GLANCE_AND_GRAB, KEY_FIRST, LOOK_THEN_RELEASE, LEAVE_150], ids=lambda s: s.name
+)
+def test_the_wider_dead_zone_costs_no_captures(scenario):
+    # A 240 px box with the usual 40 px of noise: the dead zone goes from 60 to
+    # 94 px. The same holds, run through both, must land on the target as often.
+    box, half = 240, 120
+    plain = wide = 0
+    for seed in range(TRIALS):
+        results = []
+        for zone in (dead_zone_px(box, 0.25), dead_zone_px(box, 0.25, JITTER_PER_NOISE * 40.0)):
+            rng = np.random.default_rng(seed)
+            samples = scenario.samples(rng, START, TARGET, AFTER)
+            live = LiveBox(zone, WINDOW, SKIP, LEAD)
+            _, captured = hold_with_live_box(live, scenario, samples, phase=float(rng.uniform(0, 1 / 60)))
+            results.append(off_target(captured) < half)
+        plain += results[0]
+        wide += results[1]
+    assert wide >= plain - 1 and wide >= 0.97 * TRIALS
+
+
+# ---- a dragged box --------------------------------------------------------------
+
+
+def test_a_dragged_box_trails_the_gaze_and_the_capture_is_where_the_gaze_settled():
     live = live_box("drag")
     live.press(1.0)
-    assert live.frame(1.20, [], smoothed=(500.0, 500.0)) == (500.0, 500.0)
-    assert live.frame(1.30, [], smoothed=(700.0, 500.0)) == (610.0, 500.0)  # trails by the dead zone (90)
-    assert live.frame(1.45, [], smoothed=(900.0, 500.0)) == (810.0, 500.0)
-    # Released at 1.50: the box on screen 80 ms earlier is the one painted at 1.30.
-    assert live.release(1.50, []) == (610.0, 500.0)
+    raw = [(0.5 + i / 30, 100.0, 100.0) for i in range(15)]  # before the press
+    raw += [(1.0 + i / 30, 900.0, 500.0) for i in range(16)]  # the whole hold, 1.0 to 1.5
+    assert live.frame(1.20, raw, smoothed=(500.0, 500.0)) == (500.0, 500.0)
+    assert live.frame(1.30, raw, smoothed=(700.0, 500.0)) == (610.0, 500.0)  # trails by the dead zone (90)
+    assert live.frame(1.45, raw, smoothed=(900.0, 500.0)) == (810.0, 500.0)
+    # The capture is the median gaze inside the hold. The box on screen only
+    # trails after it.
+    assert live.release(1.50, raw) == (900.0, 500.0)
+    assert live.release(1.50, raw[:15]) is None  # nothing but gaze from before the press
+
+
+@pytest.mark.parametrize(
+    "scenario, latency",
+    [(LEAVE_150, 0.03), (LEAVE_300, 0.10), (QUICK_KEY_FIRST, 0.06)],
+    ids=["eyes leave 150 ms early", "eyes leave 300 ms early, slow camera", "key first, quick"],
+)
+def test_a_dragged_box_that_was_off_the_target_is_not_what_gets_captured(scenario, latency):
+    # A box that follows at once also follows the eyes away before the key is
+    # up, and is still on its way to the target when the key went down first.
+    rng = np.random.default_rng(11)
+    box_was_off = 0
+    for _ in range(TRIALS):
+        samples = scenario.samples(rng, START, TARGET, AFTER, latency=latency)
+        painted, captured = hold_with_live_box(
+            live_box("drag"), scenario, samples, phase=float(rng.uniform(0, 1 / 60)), delay=0.02
+        )
+        box_was_off += off_target(shown_at_release(painted, scenario.release)) > BOX / 2
+        assert off_target(captured) < BOX / 2
+    assert box_was_off > 0.2 * TRIALS
 
 
 def test_make_latest_points_back_at_an_earlier_selection():

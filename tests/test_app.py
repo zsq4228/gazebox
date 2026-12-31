@@ -209,20 +209,19 @@ def test_quick_look_press_release_captures_where_you_looked_not_where_you_looked
 START, TARGET, AFTER = (200.0, 220.0), (600.0, 420.0), (240.0, 600.0)
 
 
-def run_scenario(a, monkeypatch, scenario, rng, base):
-    """Step the app at 60 Hz through one simulated hold that starts at `base`.
+def run_hold(a, monkeypatch, frames, down, up, now):
+    """Step the app at 60 Hz, starting at `now`, through one hold of the key.
 
-    Returns the boxes it painted while the key was down, as (time, Rect), and
-    the Rect it saved.
+    `frames` are (time, features) for the camera. Returns the boxes painted
+    while the key was down, as (time, Rect), and the Rect that was saved.
     """
-    frames = [(base + t, synthetic_features(x, y)) for t, x, y in scenario.samples(rng, START, TARGET, AFTER)]
-    keys = [("down", base + KEY_DOWN), ("up", base + scenario.release)]
+    frames = list(frames)
+    keys = [("down", down), ("up", up)]
     shot = {}
     monkeypatch.setattr("PySide6.QtCore.QTimer.singleShot", lambda ms, fn: shot.setdefault("fn", fn))
     painted = []
-    now = base + float(rng.uniform(0, STEP_S))
     while "fn" not in shot:
-        assert now < base + scenario.release + 0.1, "the release was never handled"
+        assert now < up + 0.1, "the release was never handled"
         while frames and frames[0][0] <= now:
             a.tracker.q.put(frames.pop(0))
         while keys and keys[0][1] <= now:
@@ -234,6 +233,13 @@ def run_scenario(a, monkeypatch, scenario, rng, base):
         now += STEP_S
     shot["fn"]()
     return painted, Rect(*latest_selection()["rect"])
+
+
+def run_scenario(a, monkeypatch, scenario, rng, base):
+    """One simulated hold that starts at `base`; see run_hold for what comes back."""
+    frames = [(base + t, synthetic_features(x, y)) for t, x, y in scenario.samples(rng, START, TARGET, AFTER)]
+    now = base + float(rng.uniform(0, STEP_S))
+    return run_hold(a, monkeypatch, frames, base + KEY_DOWN, base + scenario.release, now)
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda s: s.name)
@@ -259,7 +265,37 @@ def test_the_saved_selection_is_the_box_that_was_painted(monkeypatch, qt_app, mo
     assert seen_a_box >= 6
 
 
-def test_a_dragged_box_follows_at_once_and_is_captured_where_it_was_shown(monkeypatch, qt_app, model):
+def test_a_quick_second_hold_somewhere_else_shows_and_captures_the_new_place(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model)
+    a.machine.min_hold = 0.18
+    first_place, second_place = (150.0, 150.0), (650.0, 450.0)
+    select_region(a, monkeypatch, first_place[0] / a.screen_w, first_place[1] / a.screen_h)
+    assert np.hypot(*np.subtract(Rect(*latest_selection()["rect"]).center, first_place)) < 60
+
+    # Two seconds later the eyes have been on the second place for half a second
+    # when the key goes down, and it comes up a quarter of a second after that:
+    # the box has only just appeared, and 80 ms before the release there was
+    # none. Nothing of the first hold may be shown or captured in its place.
+    down = a.clock.t + 2.0
+    frames = [(down - 0.5 + i / 30, synthetic_features(*second_place)) for i in range(25)]
+    painted, saved = run_hold(a, monkeypatch, frames, down, down + 0.25, now=down - 0.5)
+    assert painted and painted[0][0] > down + 0.25 - a.settings.settle_skip_s
+    for _, box in painted:
+        assert np.hypot(*np.subtract(box.center, second_place)) < 60
+    assert np.hypot(*np.subtract(saved.center, second_place)) < 60
+
+
+def test_a_jittery_calibration_widens_the_dead_zone_of_a_steady_box_only(monkeypatch, qt_app, model):
+    model.jitter_px = 47.0  # the 80 px error makes a 240 px box; a quarter of its side is 60 px
+    assert make_app(monkeypatch, qt_app, model).live.sticky.dead_zone == 94
+    assert make_app(monkeypatch, qt_app, model, sticky_jitter=0.0).live.sticky.dead_zone == 60
+    # A dragged box trails the gaze by its dead zone, so there it stays a quarter of the side.
+    assert make_app(monkeypatch, qt_app, model, box_follow="drag").live.sticky.dead_zone == 60
+    model.jitter_px = None  # a calibration that did not record it
+    assert make_app(monkeypatch, qt_app, model).live.sticky.dead_zone == 60
+
+
+def test_a_dragged_box_follows_at_once_and_the_capture_is_where_the_gaze_settled(monkeypatch, qt_app, model):
     a = make_app(monkeypatch, qt_app, model, box_follow="drag")
     t0 = a.clock.t
     a.keys.put(("down", t0))
@@ -270,15 +306,38 @@ def test_a_dragged_box_follows_at_once_and_is_captured_where_it_was_shown(monkey
     first = a.state.box
     assert abs(first.center[0] - 300) < 20
 
-    a.tracker.q.put((t0 + 0.5, synthetic_features(500.0, 400.0)))
-    a.clock.t = t0 + 0.5
+    # The eyes move on to (500, 400) and rest there until the key comes up.
+    for i in range(4, 31):
+        a.tracker.q.put((t0 + i / 30, synthetic_features(500.0, 400.0)))
+    a.clock.t = t0 + 1.0
     a.step()
     dragged = a.state.box
     assert first.center[0] < dragged.center[0] < 500 - a.box_px * a.settings.sticky_ratio / 2  # trailing
 
-    a.clock.t = t0 + 0.55
     release(a, monkeypatch)
-    assert latest_selection()["rect"] == first.as_list()  # the box on screen 80 ms before release
+    # The capture is the gaze as it settled inside the hold. The box on screen
+    # trails behind it.
+    saved = Rect(*latest_selection()["rect"])
+    assert abs(saved.center[0] - 500) < 15 and abs(saved.center[1] - 400) < 15
+    assert saved.center[0] - dragged.center[0] > 30
+
+
+def test_a_dragged_box_drawn_from_gaze_before_the_hold_is_not_captured(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, box_follow="drag")
+    t0 = a.clock.t
+    a.tracker.q.put((t0 - 3.0, synthetic_features(400.0, 400.0)))  # the face was in view a while ago
+    a.keys.put(("down", t0))
+    a.clock.t = t0 + 0.5
+    a.step()
+    assert a.state.box is not None  # a dragged box sits on the last gaze there was, however old
+
+    shots = []
+    monkeypatch.setattr("PySide6.QtCore.QTimer.singleShot", lambda ms, fn: shots.append(fn))
+    a.keys.put(("up", a.clock.t))
+    a.step()
+    assert shots == [] and latest_selection() is None
+    assert a.state.status == "No gaze data: check camera and lighting"
+    assert "No gaze data" in capsys.readouterr().out
 
 
 # ---- hold-key safety --------------------------------------------------------------
@@ -406,6 +465,27 @@ def test_snap_takes_the_first_candidate_at_once_and_a_tap_takes_the_next(monkeyp
     assert clipboard_size() == (60, 30)
     assert a.state.flash.as_list() == rec["rect"]
     assert len(a.candidates) == 2  # still there for another tap
+
+
+def test_a_second_snap_selection_takes_its_own_first_candidate(monkeypatch, qt_app, model):
+    cands = [Candidate("Run button", 10, 10, 80, 40), Candidate("Stop button", 100, 10, 60, 30)]
+    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=cands)
+    first_region = select_and_snap(a, monkeypatch, 0.3, 0.3)
+    first = latest_selection()
+    tap(a)
+    a.clock.t += 5.0
+    a.step()  # that review is over
+
+    second_region = select_and_snap(a, monkeypatch, 0.7, 0.7)
+    second = latest_selection()
+    assert second_region != first_region
+    assert second["kind"] == "target" and second["label"] == "Run button"
+    assert second["id"] != first["id"] and second["image"] != first["image"]
+    assert second["region_rect"] == second_region
+    assert second["rect"][:2] == [second_region[0] + 5, second_region[1] + 5]  # 10 physical px at 2x
+    tap(a)
+    assert latest_selection()["label"] == "Stop button"
+    assert latest_selection()["region_rect"] == second_region
 
 
 def test_tapping_round_to_a_candidate_again_writes_no_new_files(monkeypatch, qt_app, model):

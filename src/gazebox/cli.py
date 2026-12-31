@@ -36,8 +36,9 @@ def main(argv: list[str] | None = None) -> int:
         "--box-follow",
         default=defaults.box_follow,
         choices=["steady", "drag"],
-        help="how the box moves while you hold: steady (default) waits for your gaze to settle, "
-        "then jumps there; drag follows at once and trails behind",
+        help="how the box moves while you hold. steady (default): it waits for your gaze to settle, "
+        "then jumps there, and you get the box you saw. drag: it follows at once and trails behind, "
+        "and you get the spot your gaze settled on, a little ahead of that box",
     )
     run.add_argument(
         "--no-chord-cancel",

@@ -20,6 +20,9 @@ MIN_SETTLE_SAMPLES = 3
 # no earlier than about two frames (at 30 fps) before the window may start.
 FALLBACK_SAMPLES = 4
 FALLBACK_REACH_S = 0.06
+# However jittery the gaze, the dead zone stays inside the box: a gaze that has
+# settled in the outer tenth of the box, or outside it, always moves the box.
+DEAD_ZONE_MAX_RATIO = 0.4
 
 
 @dataclass(frozen=True)
@@ -83,10 +86,22 @@ def settle_point(
 
 
 class LiveBox:
-    """Where the box sits during one hold of the key, and which box a release captures.
+    """Where the box sits during one hold of the key, and what a release captures.
 
-    The box on screen and the capture come from the same estimate, so the user
-    gets the box they saw. It is pure: times and gaze samples in, centres out.
+    It is pure: times and gaze samples in, centres out. `follow` picks one of
+    two ways for the box to move.
+
+    "steady": the box sits on the median of the last moments of unfiltered
+    gaze. It stays put while that median moves about inside the dead zone and
+    jumps to it when it leaves. A release captures the box that was on screen,
+    so the user gets the box they saw.
+
+    "drag": the box is pulled along by its edge behind the filtered gaze. It
+    moves at once and trails by the dead zone, so it is still on its way while
+    the eyes are landing, and it follows them away when they leave before the
+    key is up. Capturing that box would miss the target in both cases. A
+    release captures the median gaze inside the hold instead, and the box only
+    shows roughly where that is.
     """
 
     def __init__(self, dead_zone: float, window: float, skip: float, lead: float, follow: str = "steady"):
@@ -132,19 +147,44 @@ class LiveBox:
         return float(self.sticky.center[0]), float(self.sticky.center[1])
 
     def release(self, t: float, raw: Iterable[tuple[float, float, float]]) -> tuple[float, float] | None:
-        """The centre to capture when the key comes up at `t`.
+        """The centre to capture when the key comes up at `t`, or None with no gaze from inside the hold.
 
-        That is the box that was on screen `skip` seconds earlier, because the
-        eyes often leave just as the key comes up. A box that had been up for
-        less than that is taken as it stands: nobody has reacted to it yet. If
-        no box was painted at all, fall back to the median inside the hold.
+        For a "steady" box that is the box that was on screen `skip` seconds
+        earlier, because the eyes often leave just as the key comes up. A box
+        that had been up for less than that is taken as it stands: nobody has
+        reacted to it yet. If no box was painted at all, it is the median gaze
+        inside the hold.
+
+        For a "drag" box it is always the median gaze inside the hold.
         """
+        inside_the_hold = self.press_t + self.lead
+        if self.sticky.follow == "drag":
+            return settle_point(raw, t, self.window, self.skip, not_before=inside_the_hold)
         centre = self.sticky.at(t - self.skip)
         if centre is None:
             centre = self.sticky.center
         if centre is None:
-            return settle_point(raw, t, self.window, self.skip, not_before=self.press_t + self.lead)
+            return settle_point(raw, t, self.window, self.skip, not_before=inside_the_hold)
         return float(centre[0]), float(centre[1])
+
+
+def dead_zone_px(box: int, ratio: float, jitter_px: float | None = None, jitter_scale: float = 2.0) -> float:
+    """How far the settled gaze may sit from the centre of a steady box before the box jumps to it.
+
+    It is `ratio` of the box side, and wider when the gaze signal is jittery.
+    `jitter_px` is what calibration measured: the median distance of single
+    frames from their median while the eyes rest on a dot. The median over a
+    third of a second of such frames still wanders, and a box whose dead zone is
+    smaller than about `jitter_scale` = 2 times the jitter hops about under a
+    still gaze (in simulation: once every two seconds with a quarter-side dead
+    zone when the jitter is a fifth of the side, and hardly ever with this
+    one). The dead zone never grows past DEAD_ZONE_MAX_RATIO of the side, or
+    the box would stay where it is while the eyes settle at its edge.
+    """
+    zone = box * ratio
+    if not jitter_px or jitter_scale <= 0:
+        return zone
+    return max(zone, min(jitter_scale * jitter_px, box * DEAD_ZONE_MAX_RATIO))
 
 
 def box_size(error_px: float | None, scale: float, lo: int, hi: int, default: int) -> int:
