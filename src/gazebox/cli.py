@@ -364,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "skydive":
         from gazebox.skydive import main as skydive_main
 
-        return skydive_main(raw=args.raw, open_app=args.open, key=defaults.hotkey)
+        return skydive_main(raw=args.raw, open_app=args.open, settings=defaults)
     if args.cmd == "mcp":
         from gazebox.mcp_server import main as mcp_main
 

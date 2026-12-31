@@ -9,8 +9,8 @@ and the text in the box is added when it has been read.
 
 While selections are marked for Skydive, or with --pin, a marker stays on the
 selection for an agent that watches the screen. It goes with the next
-selection, a tap of the key, when its time is up, or when what it frames has
-been replaced (marker.py).
+selection, a tap of the key, when its time is up, or when what it frames is
+no longer what the selection's screenshot showed there (marker.py).
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ from gazebox.selection import (
     Rect,
     element_rect,
     make_latest,
+    marker_inside,
     marker_rect,
     rewrite_selection,
     save_element_crop,
@@ -109,16 +110,22 @@ SKYDIVE_HINT = (
     "Run `gazebox skydive` once for the custom instructions to paste into Skydive."
 )
 NO_WARP_WHY = "Skydive takes a moving pointer for you taking over"
+# Why nothing is marked although selections would be marked for Skydive.
+NO_MARKER_WHY = "the marker time is set to 0 (--pin, or pin_seconds in the config file)"
 # What is inside a marker's frame is looked at this often (marker.ContentWatch),
 # and this often while something else is there and it is not yet known
 # whether it stays.
 LOOK_S = 0.5
 LOOK_AGAIN_S = 0.2
-# The first look, which is what later ones are compared with, waits this long
-# after the marker went up. By then the overlay has painted it where it now
-# is. Sooner, the look could still show what gazebox itself had on screen a
-# moment before: the marker where it was before it moved onto a control.
+# The first look waits this long after the marker went up. By then the overlay
+# has painted it where it now is. Sooner, the look could still show what
+# gazebox itself had on screen a moment before: the marker where it was before
+# it moved onto a control.
 FIRST_LOOK_S = 0.25
+# The dot of --show-gaze is 5 px in radius. Nearer than this to the part of
+# the screen that is looked at, it is in the picture or in the windows the
+# picture is compared in (marker.WINDOW cells of marker.CELL_PX).
+GAZE_DOT_REACH = 12
 CONTENT_GONE_TEXT = (
     "The marker went because what it framed had changed. "
     "--no-marker-follows-content keeps a marker until its time is up."
@@ -237,10 +244,18 @@ class Capture:
     lookup: dict | None = None
 
 
-def look_inside(rect: Rect, screen_w: int) -> np.ndarray:
-    """A small picture of what is on screen in `rect` now, for marker.ContentWatch. It runs on a thread of its own."""
-    frame = grab_primary()
+def picture_of(frame: np.ndarray, rect: Rect, screen_w: int) -> np.ndarray:
+    """A small picture of what `frame`, a grab of the whole screen, shows in `rect`, for marker.ContentWatch."""
     return marker.thumbnail(crop(frame, rect, frame.shape[1] / screen_w), rect.w, rect.h)
+
+
+def look_inside(watch: marker.ContentWatch, t: float, rect: Rect, screen_w: int) -> bool:
+    """Look at what is on screen in `rect` now, at time `t`, and ask `watch` whether the marker should go.
+
+    It runs on a thread of its own, the comparing included: for a large
+    frame that takes as long as a frame of the overlay does.
+    """
+    return watch.feed(t, picture_of(grab_primary(), rect, screen_w))
 
 
 def headline(text: str) -> str:
@@ -343,6 +358,10 @@ class GazeboxApp:
         self.sampler = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gazebox-marker")
         self.watch: marker.ContentWatch | None = None  # for the marker now on screen
         self.watched: Rect | None = None  # that marker's frame
+        # The latest selection's screenshot, for as long as a marker may still
+        # be put on that selection: what the marker frames is compared with
+        # what this shows there.
+        self.shot: np.ndarray | None = None
         self.look_due = 0.0
         self.looking: Future | None = None  # a look on its way
         self.looked_at = 0.0  # when it was asked for
@@ -610,8 +629,12 @@ class GazeboxApp:
         self.settings.mode = "skydive" if on else "plain"
         self._mark_for_skydive(bool(on))
         if self.skydive_on:
+            if self.pin_s > 0:
+                marked = f": {self._marked_text()}. {SKYDIVE_HINT}"
+            else:
+                marked = f", but {self._not_marked_text()}."
             print(
-                f"Skydive mode on: {self._marked_text()}. {SKYDIVE_HINT}\n"
+                f"Skydive mode on{marked}\n"
                 'It stays on until gazebox quits. To start in it every time, set mode = "skydive" in the config file.'
             )
         else:
@@ -663,7 +686,11 @@ class GazeboxApp:
         self._mark_for_skydive(running)
         if running:
             pointer = " The pointer is not moved while it runs." if self.settings.warp else ""
-            print(f"Skydive is running: {self._marked_text()}. {SKYDIVE_HINT}{pointer}")
+            if self.pin_s <= 0:
+                print(f"Skydive is running, but {self._not_marked_text()}.{pointer}")
+                return
+            stop = f" {self._stop_marking_how()}" if self.settings.pin_s is None else ""
+            print(f"Skydive is running: {self._marked_text()}.{stop} {SKYDIVE_HINT}{pointer}")
         else:
             pointer = " The pointer moves to each selection again." if self.settings.warp else ""
             print(f"Skydive is no longer running: {self._marked_text()}.{pointer}")
@@ -671,6 +698,21 @@ class GazeboxApp:
     def _marked_text(self) -> str:
         pin = self.pin_s
         return f"each selection stays marked for up to {pin:.0f} s" if pin > 0 else "selections are not marked"
+
+    def _not_marked_text(self) -> str:
+        """What is said where selections would be marked for Skydive and the user's own marker time of 0 forbids it."""
+        return f"selections are not marked: {NO_MARKER_WHY}"
+
+    def _stop_marking_how(self) -> str:
+        """How to keep gazebox from marking selections whenever Skydive runs, for the lines that say it does.
+
+        Skydive may well be running whenever it is installed, in use or
+        not. Someone at work with another agent then gets a marker on every
+        selection, and has to be told how to be rid of it.
+        """
+        if self.menu is not None and not getattr(self.menu, "error", None):
+            return "To stop that: untick Skydive mode in the gazebox menu, or start gazebox with --mode plain."
+        return "To stop that: start gazebox with --mode plain."
 
     def _marker_notice(self) -> str:
         """A line for start-up about the marker, when selections are marked as gazebox starts."""
@@ -684,11 +726,20 @@ class GazeboxApp:
         )
 
     def _skydive_notice(self) -> str:
-        """A line for start-up about Skydive: what gazebox does for it now, or will once it runs."""
+        """Lines for start-up about Skydive: what gazebox does for it now, or will once it runs.
+
+        A marker time the user set holds whatever Skydive does, so marking
+        is put down to Skydive only when no such figure was given.
+        """
+        auto = self.settings.mode == "auto"
         if self.skydive_on:
-            why = "Skydive is running, so selections are marked for it" if self.settings.mode == "auto" else "Skydive mode"
-            return f"{why}. {SKYDIVE_HINT}\n"
-        if self.settings.mode == "auto" and self.settings.pin_s is None:
+            what = "Skydive is running" if auto else "Skydive mode"
+            if self.pin_s <= 0:
+                return f"{what}, but {self._not_marked_text()}.\n"
+            if auto and self.settings.pin_s is None:
+                return f"{what}, so selections are marked for it. {self._stop_marking_how()}\n{SKYDIVE_HINT}\n"
+            return f"{what}. {SKYDIVE_HINT}\n"
+        if auto and self.settings.pin_s is None:
             return "When Skydive is running, each selection stays marked for it (--mode plain: never).\n"
         return ""
 
@@ -921,16 +972,21 @@ class GazeboxApp:
         Which marker is up is read from what the overlay shows, so every way
         a marker comes and goes is covered: a box, a control, a candidate,
         and a marker that moves from one to the other starts afresh. The
-        looks are taken on a worker and compared by marker.ContentWatch. A
-        look that fails is said once; the marker then stays until its time
-        is up, as with --no-marker-follows-content.
+        looks are taken on a worker and compared by marker.ContentWatch with
+        what the selection's screenshot shows in the same place. A look that
+        fails is said once; the marker then stays until its time is up, as
+        with --no-marker-follows-content.
         """
         pin = self.state.pin if self.settings.marker_follows_content else None
         if pin != self.watched:
             # Another marker, or none: a look that is on its way was of the one before.
             self.watched, self.looking = pin, None
-            self.watch = marker.ContentWatch(now) if pin is not None else None
+            self.watch = marker.ContentWatch(now, self._as_selected(pin)) if pin is not None else None
             self.look_due = now + FIRST_LOOK_S
+        if self.state.pin is None and not self.candidates and self.capture is None:
+            # No marker is up and none can follow: nothing is on its way for this selection any more
+            # (a reading, Claude's answer), and none of Claude's candidates is waiting for a tap.
+            self.shot = None
         if self.watch is None:
             return  # no marker, nothing inside this one to look at, or looking failed
         if self.looking is not None:
@@ -938,34 +994,90 @@ class GazeboxApp:
                 return
             looking, self.looking = self.looking, None
             try:
-                picture = looking.result()
+                replaced = looking.result()
             except Exception as e:
                 self.watch = None
                 if not self._look_failed:  # once is enough; the selections go on
                     print(f"Could not look at the screen under the marker ({e}), so the marker stays until its time is up.")
                     self._look_failed = True
                 return
-            if self.watch.feed(self.looked_at, picture):
+            if replaced:
                 self._unpin()
                 if not self._said_content_gone:
                     print(CONTENT_GONE_TEXT)
                     self._said_content_gone = True
                 return
-        if now < self.look_due or self.machine.holding:
-            # With the key down the marker is about to go, to a tap or to a new hold.
+            # Sooner while something else is there and it is not yet known whether it stays.
+            self.look_due = self.looked_at + (LOOK_AGAIN_S if self.watch.unsettled else LOOK_S)
+        if now < self.look_due or self.machine.holding or self.candidates:
+            # With the key down the marker is about to go, to a tap or to a new
+            # hold. While Claude's candidates are up their outlines are on the
+            # screen, and one of them may lie inside the frame: that is
+            # gazebox's own drawing, and gone again when the review ends.
             return
-        inset = marker.inset_px(self.screen_w, self.screen_h, self.settings.marker_scale)
-        inside = Rect(pin.x + inset, pin.y + inset, pin.w - 2 * inset, pin.h - 2 * inset)
-        if inside.w < 1 or inside.h < 1:
+        inside = self._watched_part(pin)
+        if inside is None:
             self.watch = None
             return
+        if self._gaze_dot_in(inside):
+            return  # gazebox's own drawing again: looked at once the dot has left
         try:
-            self.looking = self.sampler.submit(look_inside, inside, self.screen_w)
+            self.looking = self.sampler.submit(look_inside, self.watch, now, inside, self.screen_w)
         except Exception:  # the worker is gone: gazebox is quitting
             self.watch = None
             return
         self.looked_at = now
-        self.look_due = now + (LOOK_AGAIN_S if self.watch.unsettled else LOOK_S)
+
+    def _watched_part(self, pin: Rect) -> Rect | None:
+        """The part of the screen that is looked at for a marker at `pin`, or None when there is none.
+
+        It is the inside of the frame, where nothing of the marker is
+        painted. A frame as tall as the screen has its tag inside it, at
+        the top: then it is the inside from below the tag. The tag is in
+        every grab of the screen and in no selection's screenshot.
+        """
+        inside = marker_inside(pin, self.screen_w, self.screen_h, self.settings.marker_scale)
+        if inside is None:
+            return None
+        try:
+            tag = self.overlay.tag_rect(pin, self.state.pin_label)
+        except Exception:
+            return inside
+        apart = (
+            tag.x >= inside.x + inside.w
+            or inside.x >= tag.x + tag.w
+            or tag.y >= inside.y + inside.h
+            or inside.y >= tag.y + tag.h
+        )
+        if apart:
+            return inside
+        top = tag.y + tag.h + 1
+        below = Rect(inside.x, top, inside.w, inside.y + inside.h - top)
+        return below if below.h >= 1 else None
+
+    def _gaze_dot_in(self, part: Rect) -> bool:
+        """Whether the dot of --show-gaze is painted in or right beside `part` of the screen."""
+        gaze = self.state.gaze if self.settings.show_gaze else None
+        if gaze is None:
+            return False
+        reach = GAZE_DOT_REACH
+        return part.x - reach <= gaze[0] <= part.x + part.w + reach and part.y - reach <= gaze[1] <= part.y + part.h + reach
+
+    def _as_selected(self, pin: Rect) -> np.ndarray | None:
+        """What a look inside a marker at `pin` would have shown when the selection was made, or None.
+
+        It is cut from the selection's screenshot, which was taken with
+        nothing of gazebox's on the screen. None when there is no screenshot
+        (a marker that no selection put up) or no inside to look at; the
+        first look at the screen then takes its place.
+        """
+        inside = self._watched_part(pin)
+        if self.shot is None or inside is None:
+            return None
+        try:
+            return picture_of(self.shot, inside, self.screen_w)
+        except Exception:
+            return None
 
     # ---- box size, posture, re-centre ------------------------------------
 
@@ -1082,6 +1194,8 @@ class GazeboxApp:
         scale = frame.shape[1] / self.screen_w
         rgb = crop(frame, rect, scale)
         png = encode_png(rgb)
+        # What a marker on this selection frames is compared with this (see _poll_marker).
+        self.shot = frame if self.settings.marker_follows_content else None
         if self._reads_screen():
             outcome = None
         else:
@@ -1538,6 +1652,8 @@ class GazeboxApp:
         self._to_clipboard(sub)
         self._point_at(target)
         pinned = self.pin_s > 0
+        # As around a control, the marker stands outside the target, so that its line covers nothing of it.
+        frame = marker_rect(target, self.screen_w, self.screen_h, self.settings.marker_scale)
         self.state = self._State(
             region=self.region,
             candidates=[
@@ -1546,7 +1662,7 @@ class GazeboxApp:
             ],
             active=index,
             status=REVIEW_TEXT,
-            pin=target if pinned else None,
+            pin=frame if pinned else None,
             flash=None if pinned else target,
         )
         self.pin_until = self.clock() + self.pin_s if pinned else 0.0

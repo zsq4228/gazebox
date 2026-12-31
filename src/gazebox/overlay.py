@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QWidget
 
 from gazebox import marker
 from gazebox.config import MARKER_RGB, MARKER_TAG, marker_tag
-from gazebox.selection import Rect
+from gazebox.selection import Rect, marker_rect
 
 ACCENT = QColor(64, 156, 255)
 MARK = QColor(*MARKER_RGB)
@@ -97,8 +97,9 @@ class Overlay(QWidget):
             region_offset = s.region or Rect(0, 0, 0, 0)
             chosen = Rect(region_offset.x + rect.x, region_offset.y + rect.y, rect.w, rect.h)
             text = f"{s.active + 1}/{len(s.candidates)}  {label}"
-            if chosen == s.pin:
-                # The marker frames this candidate, and its tag sits where the
+            if s.pin in (chosen, marker_rect(chosen, self.width(), self.height(), self.marker_scale)):
+                # The marker frames this candidate, on its edge or just
+                # outside it as the app puts it, and its tag sits where the
                 # label would go. The label goes beside the tag instead.
                 marked_label = text
             else:
@@ -203,6 +204,16 @@ class Overlay(QWidget):
         font.setPointSizeF(marker.tag_pt(self.width(), self.height(), self.marker_scale))
         font.setBold(True)
         return font
+
+    def tag_rect(self, pin: Rect, label: str = "") -> Rect:
+        """Where on the screen the tag of a marker at `pin` is painted, in whole px, when it names `label`.
+
+        The tag is outside the frame wherever there is room. The app asks,
+        because a tag that had to go inside the frame is in the part of the
+        screen it looks at to see whether the selection is still there.
+        """
+        tag = self._tag_rect(self._q(pin), marker_tag(label)).toAlignedRect()
+        return Rect(tag.x() + self._origin.x(), tag.y() + self._origin.y(), tag.width(), tag.height())
 
     def _tag_rect(self, r: QRectF, text: str = MARKER_TAG) -> QRectF:
         """Where the marker's tag goes for a frame at `r`, when the tag reads `text`."""

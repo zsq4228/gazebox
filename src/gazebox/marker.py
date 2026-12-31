@@ -64,38 +64,68 @@ def inset_px(screen_w: float, screen_h: float, scale: float = 1.0) -> int:
 # something else, and an agent that is told "click this" would click that. So
 # the app looks at the screen inside the frame from time to time, and
 # ContentWatch says when what was there has been replaced.
+#
+# Replaced means that another pattern is there, and neither of two things
+# that leave the user's target where it was:
+#   - The same pattern in other colours. A row that is selected, a button
+#     under the pointer, a control whose window is no longer the key window
+#     (accent colour and white writing become grey and dark writing), a
+#     window that dims: every pixel may change, light may turn dark, and the
+#     letters and edges are where they were.
+#   - A change to a small part of what there is to see: a caret, a typed
+#     word, a tooltip, a banner over one end of the frame.
+# Other text on the same lines is another pattern, although its lines are
+# where the old ones were and most of the frame is background before and
+# after. That is the common case: a terminal scrolls by whole lines, and so
+# does a page under a mouse wheel.
 
-# A look at the screen is averaged down to cells of about this many logical px
-# before it is compared. Lines of text are still told apart at this size, and
-# no more of the screen is kept than a thumbnail.
-CELL_PX = 4.0
+# A look at the screen is averaged down to cells of about this many logical
+# px. Letters of the usual sizes are still told apart at 2 (they are not at
+# 4: one line of text is then much like the next), and what is kept of the
+# screen is a picture of the inside of the frame at half its size at most.
+CELL_PX = 2.0
 MIN_CELLS = 8
-MAX_CELLS = 160
-# A cell has changed when one of its colour channels has moved by more than
-# this (of 255). The light tint a button takes under the pointer stays below it.
-LEVELS = 30
-# What was framed has been replaced when at least this share of all cells
-# changed (less is a detail: a caret, a typed word, a tooltip) ...
-MIN_SHARE = 0.06
-# ... and the cells that changed are at least this share of everything there
-# is to see: of them and of the cells that show something and stayed as they
-# were. A highlighted row or button in a frame full of text is a small part
-# of that; a page of text scrolled by a line is most of it, although most of
-# the frame is background before and after.
-REPLACED_SHARE = 0.45
-# Two pictures that show the same thing in another light are this much alike
-# (1 is the same pattern exactly; a page of text against the same page
-# scrolled by a line or more is 0.5 at most). A control that changes colour
-# under the pointer, a window that goes dim: every cell has changed, and
-# nothing was replaced.
-ALIKE = 0.9
-# A picture whose cells are all within about this of one colour shows nothing.
-PLAIN_LEVELS = 3.0
-# The new picture has stayed put while no more than this share of the cells
-# is more than STILL_LEVELS away from where it was when the picture was first
-# seen. A caret may blink; a video, a spinner the size of the frame or a
-# slow fade may not. Two grabs of a screen that has not changed are the same
-# to the last level, so the figure can be this low.
+MAX_CELLS = 640
+# The two looks are compared in windows of this many cells a side, one around
+# every cell: about the height of a line of text, so that a window holds a
+# letter or two and their background, which is two colours and seldom more.
+WINDOW = 5
+# A window shows something when the brightness of its cells is spread by at
+# least SHOWS_LEVELS (the standard deviation, of 255), and nothing when by
+# less than PLAIN_LEVELS. Text of any colour a person can read is far above
+# the first. Between the two is too faint to be judged either way: the grid
+# lines of a table, the edge between two greys.
+SHOWS_LEVELS = 10.0
+PLAIN_LEVELS = 4.0
+# Two windows that both show something show the same pattern when their
+# brightness is correlated this strongly, one way or the other: 1 or -1 is
+# the same pattern exactly, light on dark or dark on light. The same text in
+# other colours is at 0.99 and above; other text in the same place is spread
+# from 0 to 1 with a median near 0.5.
+ALIKE = 0.85
+# What was framed has been replaced when the windows that show something
+# else are more than a detail and a good part of what there is to see.
+#
+# More than a detail: at least MIN_SHARE of the frame's windows, and at least
+# DETAIL_CELLS of them or half the frame. A few words typed into an empty
+# box are under the first. A caret is under the second: it counts as the 40
+# to 65 windows around it whatever the size of the frame, which is a tenth
+# and more of a narrow text field.
+MIN_SHARE = 0.04
+DETAIL_CELLS = 80
+# A good part: at least this share of the windows that show anything in
+# either look. Something that covers a quarter of the frame is less. Text
+# that scrolls in a box is 0.65 and more, and not 1, since some windows on
+# the new letters match the old ones by chance. A frame on one row of a list
+# is 0.45 and more when the next row moves into it: its icon and its date
+# are where the last row's were.
+REPLACED_SHARE = 0.4
+# A cell has moved when one of its colour channels differs by more than
+# STILL_LEVELS (of 255), and the new picture has stayed put while no more
+# than STILL_SHARE of the cells have moved from where they were when it was
+# first seen. A caret may blink; a video, a spinner the size of the frame or
+# a slow fade may not. Two grabs of a screen that has not changed are the
+# same to the last level, so the figures can be this low.
 STILL_LEVELS = 4
 STILL_SHARE = 0.02
 # How long the new picture has to stay put before the marker goes: a scroll or
@@ -124,51 +154,59 @@ def thumbnail(rgb: np.ndarray, width: float, height: float) -> np.ndarray:
     return cv2.resize(rgb, (across, down), interpolation=cv2.INTER_AREA)
 
 
-def _cells(picture) -> np.ndarray:
-    return np.atleast_3d(np.asarray(picture)).astype(np.int16)
+def _brightness(picture) -> np.ndarray:
+    """How bright each cell of a picture is, whatever its colour: the pattern two looks are compared by."""
+    import cv2
+
+    cells = np.asarray(picture)
+    if cells.ndim == 3 and cells.shape[2] == 3 and cells.dtype == np.uint8:
+        cells = cv2.cvtColor(cells, cv2.COLOR_RGB2GRAY)
+    elif cells.ndim == 3:
+        cells = cells.mean(axis=2)
+    return cells.astype(np.float32)
 
 
-def _changed(a: np.ndarray, b: np.ndarray, levels: int) -> np.ndarray:
-    return np.abs(a - b).max(axis=2) > levels
+def compare(before, now) -> tuple[int, int, int]:
+    """How much of `now` shows something else than `before`, counted in windows.
 
-
-def _shows_something(cells: np.ndarray) -> np.ndarray:
-    """The cells that are not plain background: they differ from the colour most of the picture has."""
-    background = np.median(cells.reshape(-1, cells.shape[2]), axis=0)
-    return np.abs(cells - background).max(axis=2) > LEVELS
-
-
-def alike(a: np.ndarray, b: np.ndarray) -> bool:
-    """Whether two pictures show the same pattern, whatever tint or brightness each has.
-
-    It is the correlation of the two, each colour channel taken about its
-    own mean. Two pictures that both show nothing are alike; one that shows
-    nothing and one that shows something are not.
+    Returns (windows that show something else, windows that show anything in
+    either picture, windows in all). There is a window around every cell.
+    One shows something else when something is there in one picture and
+    nothing in the other, or when both show something and it is not the same
+    pattern in other colours.
     """
-    a = a.reshape(-1, a.shape[2]).astype(np.float64)
-    b = b.reshape(-1, b.shape[2]).astype(np.float64)
-    a, b = a - a.mean(axis=0), b - b.mean(axis=0)
-    spread_a, spread_b = float(np.sqrt((a * a).mean())), float(np.sqrt((b * b).mean()))
-    if spread_a < PLAIN_LEVELS or spread_b < PLAIN_LEVELS:
-        return spread_a < PLAIN_LEVELS and spread_b < PLAIN_LEVELS
-    return float((a * b).mean()) / (spread_a * spread_b) >= ALIKE
+    import cv2
+
+    a, b = _brightness(before), _brightness(now)
+
+    def mean(cells: np.ndarray) -> np.ndarray:
+        return cv2.blur(cells, (WINDOW, WINDOW), borderType=cv2.BORDER_REPLICATE)
+
+    mean_a, mean_b = mean(a), mean(b)
+    spread_a = mean(a * a) - mean_a * mean_a  # the variance in each window, give or take the rounding
+    spread_b = mean(b * b) - mean_b * mean_b
+    together = mean(a * b) - mean_a * mean_b
+    shows = (spread_a >= SHOWS_LEVELS**2) | (spread_b >= SHOWS_LEVELS**2)
+    one_is_plain = (spread_a < PLAIN_LEVELS**2) | (spread_b < PLAIN_LEVELS**2)
+    # The correlation is below ALIKE, either way round: written in squares, which need no root and no sign.
+    other_pattern = together * together < ALIKE**2 * spread_a * spread_b
+    return int((shows & (one_is_plain | other_pattern)).sum()), int(shows.sum()), int(shows.size)
 
 
 def replaced(before, now) -> bool:
-    """Whether `now` shows something else than `before`: not a detail changed, and not the same in another light."""
-    before, now = _cells(before), _cells(now)
-    changed = _changed(before, now, LEVELS)
-    count = int(changed.sum())
-    if count < MIN_SHARE * changed.size:
-        return False
-    stayed = int(((_shows_something(before) | _shows_something(now)) & ~changed).sum())
-    return count >= REPLACED_SHARE * (count + stayed) and not alike(before, now)
+    """Whether `now` shows something else than `before`: not a detail changed, and not the same in other colours."""
+    other, anything, windows = compare(before, now)
+    more_than_a_detail = max(MIN_SHARE * windows, min(DETAIL_CELLS, windows / 2))
+    return other >= more_than_a_detail and other >= REPLACED_SHARE * anything
 
 
 def same(a, b) -> bool:
     """Whether two looks show the same picture, to within a detail: this is what "it has stayed put" means."""
-    a, b = _cells(a), _cells(b)
-    return float(_changed(a, b, STILL_LEVELS).mean()) <= STILL_SHARE
+    import cv2
+
+    a, b = (np.atleast_3d(np.asarray(picture, dtype=np.uint8)) for picture in (a, b))
+    moved = cv2.absdiff(a, b).reshape(*a.shape[:2], -1).max(axis=2) > STILL_LEVELS
+    return float(moved.mean()) <= STILL_SHARE
 
 
 class ContentWatch:
@@ -176,18 +214,20 @@ class ContentWatch:
 
     It is pure: small pictures of the inside of the frame go in with the
     time each was taken (`thumbnail` makes them), and `feed` answers whether
-    the marker should go. The first picture is what the marker was put on.
-    The marker goes when a later one shows something else (`replaced`) and
-    that has then stayed put for SETTLE_S, as after a scroll, a page change
-    or a dialog that closed. Content that keeps moving never stays put, so
-    a video or a spinner does not clear the marker, and neither does
-    something that came and went again, such as a menu. Nothing clears it
-    in the first MIN_AGE_S.
+    the marker should go. `reference` is what was in the frame when the
+    selection was made, cut from the selection's own screenshot. Without it
+    (a marker that no screenshot goes with) the first picture fed is taken
+    for that. The marker goes when a later picture shows something else
+    (`replaced`) and that has then stayed put for SETTLE_S, as after a
+    scroll, a page change or a dialog that closed. Content that keeps moving
+    never stays put, so a video or a spinner does not clear the marker, and
+    neither does something that came and went again, such as a menu. Nothing
+    clears it in the first MIN_AGE_S.
     """
 
-    def __init__(self, t0: float):
+    def __init__(self, t0: float, reference=None):
         self.t0 = t0  # when the marker went up
-        self.reference: np.ndarray | None = None  # what it was put on
+        self.reference: np.ndarray | None = None if reference is None else np.asarray(reference)  # what it was put on
         self._new: np.ndarray | None = None  # the picture that took its place, as first seen
         self._since = 0.0  # when that was
 
@@ -200,6 +240,8 @@ class ContentWatch:
         """Take a look at the inside of the frame, made at time `t`. True when the marker should be cleared."""
         picture = np.asarray(picture)
         if self.reference is None or picture.shape != self.reference.shape:
+            # Nothing to compare this look with, or nothing of its size (the screen has changed its
+            # resolution): from here on it is what the marker frames.
             self.reference, self._new = picture, None
             return False
         if not replaced(self.reference, picture):

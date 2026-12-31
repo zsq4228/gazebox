@@ -885,9 +885,11 @@ def test_the_marker_on_a_control_is_watched_where_the_control_is(monkeypatch, qt
     read_screen(a)
     control = Rect(x + 100, y + 120, 120, 32)
     frame = marker_rect(control, a.screen_w, a.screen_h)
-    assert a.state.pin == frame and a.watched == frame and a.watch.reference is None  # looked at afresh
+    assert a.state.pin == frame and a.watched == frame
+    # Looked at afresh, and compared with what the selection's screenshot shows inside the control's frame.
+    assert a.watch.reference.shape == (13, 57, 3) and not a.watch.unsettled
     test_app.pass_time(a, 2.0)
-    assert a.watch.reference is not None
+    assert not a.watch.unsettled
 
     def cut(rect):
         return (slice(2 * rect.y, 2 * (rect.y + rect.h)), slice(2 * rect.x, 2 * (rect.x + rect.w)))
@@ -902,6 +904,31 @@ def test_the_marker_on_a_control_is_watched_where_the_control_is(monkeypatch, qt
     test_app.pass_time(a, 1.5)
     assert a.state.pin is None and app_mod.CONTENT_GONE_TEXT in capsys.readouterr().out
     assert latest_selection()["kind"] == "element"  # the selection is what it was; only the marker went
+
+
+def test_a_control_s_marker_is_compared_with_the_selection_s_screenshot_however_late_it_goes_up(
+    monkeypatch, qt_app, model, capsys
+):
+    """With --snap nothing is marked while the screen is being read. When the page has changed by the time the
+    control is known, the marker that then goes up frames something else, and goes again."""
+    reader = Reader(in_box(), held=True)
+    a = make_app(monkeypatch, qt_app, model, snap=True, collect=reader, mode="skydive")
+    a.shown.frame = test_app.picture(a, 1)
+    select_region(a, monkeypatch)
+    follow_up(a)
+    assert a.state.pin is None and a.state.status == app_mod.READING_TEXT and a.shot is not None
+    test_app.pass_time(a, 1.0)  # the reading takes its time, and the screenshot is still there for it
+    assert a.shot is not None
+    a.shown.frame = test_app.picture(a, 2)
+    reader.let_go()
+    read_screen(a)
+    assert a.state.pin is not None and latest_selection()["kind"] == "element"
+    went_up = a.clock.t
+    test_app.pass_time(a, 1.4)
+    assert a.state.pin is not None
+    test_app.pass_time(a, 0.8)
+    assert a.state.pin is None and app_mod.CONTENT_GONE_TEXT in capsys.readouterr().out
+    assert a.clock.t - went_up < 2.5 and a.shot is None
 
 
 def test_in_skydive_mode_a_control_that_takes_over_does_not_move_the_pointer(monkeypatch, qt_app, model):

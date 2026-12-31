@@ -284,6 +284,16 @@ def marker_rect(rect: Rect, screen_w: int, screen_h: int, scale: float = 1.0) ->
     return box_around(rect.center, (w, h), screen_w, screen_h)
 
 
+def marker_inside(frame: Rect, screen_w: int, screen_h: int, scale: float = 1.0) -> Rect | None:
+    """The part of a marker's `frame` on which nothing of the marker is painted, or None when its line leaves none.
+
+    It is where the app looks to see whether what the marker frames is still there.
+    """
+    inset = marker.inset_px(screen_w, screen_h, scale)
+    inside = Rect(frame.x + inset, frame.y + inset, frame.w - 2 * inset, frame.h - 2 * inset)
+    return inside if inside.w >= 1 and inside.h >= 1 else None
+
+
 class HoldEstimator:
     """Which rectangle a hold of the key shows and which one a release captures.
 

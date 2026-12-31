@@ -75,7 +75,7 @@ def test_the_steps_keep_the_user_s_hands_off_the_keys_that_mean_something_to_sky
 
 def test_the_steps_name_the_key_that_is_in_use(capsys, monkeypatch):
     monkeypatch.setattr(skydive, "copy_to_clipboard", lambda text: False)
-    assert skydive.main(key="right_command") == 0
+    assert skydive.main(settings=config.Settings(hotkey="right_command")) == 0
     out = capsys.readouterr().out
     assert "hold right Command, release" in out and "Do not hold right Command while" in out
     assert "right Option" not in out
@@ -84,6 +84,44 @@ def test_the_steps_name_the_key_that_is_in_use(capsys, monkeypatch):
     config.config_path().write_text('hotkey = "f13"\n')
     assert cli.main(["skydive"]) == 0
     assert "hold F13, release" in capsys.readouterr().out
+
+
+def steps_with(capsys, monkeypatch, toml: str) -> str:
+    """What `gazebox skydive` prints when the config file holds `toml`, as one line of words."""
+    monkeypatch.setattr(skydive, "copy_to_clipboard", lambda text: False)
+    config.config_path().parent.mkdir(parents=True, exist_ok=True)
+    config.config_path().write_text(toml)
+    assert cli.main(["skydive"]) == 0
+    return " ".join(capsys.readouterr().out.split())
+
+
+def test_the_steps_go_by_the_config_file(capsys, monkeypatch):
+    """They say what `gazebox` will do on this Mac. Someone whose file says otherwise would start it as told,
+    see no marker, or one that goes sooner than the steps said, and take Skydive for the cause."""
+    usual = steps_with(capsys, monkeypatch, "")
+    assert "2. Start gazebox: gazebox It marks your selections for as long as Skydive is running." in usual
+    assert "or 60 s, and it goes when what it frames scrolls away or changes." in usual and "config file" not in usual
+
+    always = steps_with(capsys, monkeypatch, 'mode = "skydive"\n')
+    assert '2. Start gazebox: gazebox It marks every selection, as mode = "skydive" in your config file says' in always
+    assert "for as long as Skydive is running" not in always
+
+    never = steps_with(capsys, monkeypatch, 'mode = "plain"\n')
+    assert "2. Start gazebox: gazebox --mode auto" in never
+    assert 'Your config file says mode = "plain", and with that no selection is marked.' in never
+    assert "--mode auto marks them for as long as Skydive is running, --skydive whether or not it is." in never
+
+    shorter = steps_with(capsys, monkeypatch, "pin_seconds = 20\n")
+    assert "a tap of right Option, or 20 s, and it goes when" in shorter and "60 s" not in shorter
+
+    none = steps_with(capsys, monkeypatch, "pin_seconds = 0\n")
+    assert "Your config file says pin_seconds = 0, which means no marker at all, and Skydive needs one to see" in none
+    assert "Take that line out, or start gazebox with --pin 60." in none and "or 0 s" not in none
+
+    stays = steps_with(capsys, monkeypatch, "marker_follows_content = false\n")
+    assert "a tap of right Option, or 60 s. Then tell Skydive" in stays and "scrolls away" not in stays
+    for said in (usual, always, never, shorter, none, stays):
+        assert "esc" not in said.lower() and "Select first, then speak" in said
 
 
 def test_open_also_opens_skydive_through_the_link_the_app_knows(capsys, monkeypatch):

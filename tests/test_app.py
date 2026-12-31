@@ -724,6 +724,44 @@ def test_escape_still_cancels_a_hold(monkeypatch, qt_app, model):
     assert latest_selection()["rect"] == first  # nothing new was captured
 
 
+def around(a, rect) -> Rect:
+    """Where the marker goes for a target at `rect` ([x, y, w, h]): just outside it, as around a control."""
+    from gazebox.selection import marker_rect
+
+    return marker_rect(Rect(*rect), a.screen_w, a.screen_h, a.settings.marker_scale)
+
+
+@pytest.mark.parametrize("size", [(120, 40), (240, 64), (60, 20)], ids=lambda s: f"{s[0] // 2}x{s[1] // 2}")
+def test_the_marker_around_one_of_claude_s_targets_leaves_the_target_itself_clear(monkeypatch, qt_app, model, size):
+    """A target may be a button 60 px wide and 20 high. The marker's line is 6 px wide with as much white under
+    it: on the target's own edge it would paint over most of such a button. So it stands outside, as it does
+    around a control gazebox named itself."""
+    from gazebox import marker
+
+    cands = [Candidate("OK button", 40, 80, *size), Candidate("Cancel button", 400, 300, 120, 40)]
+    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=cands, mode="skydive")
+    a.shown.frame = picture(a, 1)
+    select_and_snap(a, monkeypatch)
+    target = Rect(*latest_selection()["rect"])
+    assert (target.w, target.h) == (size[0] // 2, size[1] // 2) and a.state.pin == around(a, target.as_list())
+    reach = marker.reach_px(a.screen_w, a.screen_h)
+    assert a.state.pin.w >= target.w + 2 * reach and a.state.pin.h >= target.h + 2 * reach
+    a.overlay.resize(a.screen_w, a.screen_h)
+    a.overlay.state = a.state
+    painted = render(a.overlay)
+    on_target = [(x, y) for x in range(target.x, target.x + target.w) for y in range(target.y, target.y + target.h)]
+    covered = [(x - target.x, y - target.y) for x, y in on_target if painted.pixelColor(x, y).alpha() != 0]
+    # With the candidates still up, too. All that is painted on the target is the white under the frame's
+    # rounded corners, a few px in each corner of the target.
+    assert all(min(x, target.w - 1 - x) < 4 and min(y, target.h - 1 - y) < 4 for x, y in covered) and len(covered) <= 40
+    edge = painted.pixelColor(a.state.pin.x + a.state.pin.w // 2, a.state.pin.y)
+    assert (edge.red(), edge.green(), edge.blue()) == config.MARKER_RGB  # and the frame is where the app says
+    # What is looked at later is the target, less a margin, however small the target is.
+    a.clock.t += a.settings.review_timeout_s + 0.1
+    pass_time(a, 1.0)
+    assert a.state.pin == around(a, target.as_list()) and a.watch is not None and a.watch.reference is not None
+
+
 def test_the_marker_follows_each_candidate_taken(monkeypatch, qt_app, model):
     cands = [Candidate("OK button", 20, 40, 60, 20), Candidate("Cancel button", 120, 40, 60, 20)]
     a = make_app(monkeypatch, qt_app, model, snap=True, candidates=cands, pin_s=20.0)
@@ -732,17 +770,17 @@ def test_the_marker_follows_each_candidate_taken(monkeypatch, qt_app, model):
     a.pending.result(timeout=5)
     a.step()
     first = latest_selection()["rect"]
-    assert a.state.pin.as_list() == first and first != region  # the target, not the whole region
+    assert first != region and a.state.pin == around(a, first)  # the target, not the whole region
     assert a.state.flash is None and a.state.status == "tap = next · Esc = whole region"
 
     tap(a)
     second = latest_selection()["rect"]
-    assert second != first and a.state.pin.as_list() == second
+    assert second != first and a.state.pin == around(a, second)
 
     a.clock.t += a.settings.review_timeout_s + 0.1
     a.step()  # the other candidates go, the marker stays where it is
     assert a.state.candidates == [] and a.state.status == ""
-    assert a.state.pin.as_list() == second
+    assert a.state.pin == around(a, second)
 
     a.clock.t += 20.0
     a.step()
@@ -759,14 +797,16 @@ def test_a_marker_that_runs_out_during_review_leaves_the_candidates_up(monkeypat
     assert latest_selection()["label"] == "OK button"
     tap(a)
     assert latest_selection()["label"] == "Cancel button"
-    assert a.state.pin.as_list() == latest_selection()["rect"]
+    assert a.state.pin == around(a, latest_selection()["rect"])
+    # The selection's screenshot was kept for it: this marker too is compared with what was selected.
+    assert a.shot is not None and a.watch.reference is not None
 
 
 def test_escape_during_review_moves_the_marker_back_to_the_region(monkeypatch, qt_app, model):
     cands = [Candidate("OK button", 20, 40, 60, 20)]
     a = make_app(monkeypatch, qt_app, model, snap=True, candidates=cands, pin_s=20.0)
     region = select_and_snap(a, monkeypatch)
-    assert a.state.pin.as_list() == latest_selection()["rect"] != region
+    assert latest_selection()["rect"] != region and a.state.pin == around(a, latest_selection()["rect"])
     a.keys.put(("esc", a.clock.t))
     a.step()
     assert latest_selection()["kind"] == "region"
@@ -780,11 +820,32 @@ def test_escape_during_review_moves_the_marker_back_to_the_region(monkeypatch, q
 
 
 def picture(a, seed):
-    """A screenshot with something else on it everywhere for each `seed`: blocks of colour, 2 px to the point."""
+    """A screenshot with something else on it everywhere for each `seed`: a mosaic of small tiles, 2 px to the point.
+
+    The tiles are 3 points a side. Larger ones would be the same pattern for
+    every seed, the same edges in other colours, which is what a marker stays for.
+    """
     rng = np.random.default_rng(seed)
-    cells = rng.integers(0, 256, (a.screen_h // 20 + 1, a.screen_w // 20 + 1, 3), dtype=np.uint8)
-    full = np.kron(cells, np.ones((40, 40, 1), dtype=np.uint8))
+    cells = rng.integers(0, 256, (a.screen_h // 3 + 1, a.screen_w // 3 + 1, 3), dtype=np.uint8)
+    full = np.kron(cells, np.ones((6, 6, 1), dtype=np.uint8))
     return np.ascontiguousarray(full[: a.screen_h * 2, : a.screen_w * 2])
+
+
+def screen_with_overlay(a, desktop):
+    """What a grab shows on a Mac: `desktop` (2 px to the point) with everything gazebox's overlay paints on top."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QColor, QImage, QRegion
+
+    a.overlay.resize(a.screen_w, a.screen_h)
+    image = QImage(a.overlay.size() * 2, QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(2)
+    image.fill(QColor(0, 0, 0, 0))
+    a.overlay.render(image, QPoint(), QRegion(), QtWidgets.QWidget.RenderFlag.DrawChildren)
+    h, w = image.height(), image.width()
+    painted = np.frombuffer(image.constBits(), dtype=np.uint8).reshape(h, image.bytesPerLine())[:, : w * 4]
+    painted = painted.reshape(h, w, 4).astype(np.float32)  # blue, green, red, alpha, the colours times the alpha
+    through = 1.0 - painted[:, :, 3:4] / 255.0
+    return np.clip(painted[:, :, 2::-1] + through * desktop, 0, 255).astype(np.uint8)
 
 
 def pass_time(a, seconds, each=0.05, change=None):
@@ -814,11 +875,12 @@ def test_the_marker_stays_while_what_it_frames_stays(monkeypatch, qt_app, model,
     assert a.state.pin.as_list() == rect and capsys.readouterr().out.count("The marker went") == 0
     # It was looked at about twice a second, and a look is a thumbnail of the inside of the frame.
     assert 50 <= len(looks) <= 62
+    assert all(later - earlier >= app_mod.LOOK_S - 1e-6 for earlier, later in zip(looks, looks[1:]))
     from gazebox import marker
 
     inside = rect[2] - 2 * marker.inset_px(a.screen_w, a.screen_h)  # what the marker's own line leaves free
     cells = round(inside / marker.CELL_PX)
-    assert a.watch.reference.shape == (cells, cells, 3) and cells < 100 and a.watched == a.state.pin
+    assert a.watch.reference.shape == (cells, cells, 3) and cells == inside // 2 and a.watched == a.state.pin
 
 
 def test_the_marker_goes_once_what_it_framed_has_been_replaced_and_the_new_picture_has_settled(
@@ -866,8 +928,12 @@ def test_a_video_under_the_marker_does_not_clear_it_and_the_end_of_the_video_doe
     def play(i):
         a.shown.frame = frames[i % len(frames)]
 
+    looks = []
+    monkeypatch.setattr(app_mod, "grab_primary", lambda: looks.append(a.clock.t) or a.shown.frame)
     pass_time(a, 20.0, each=0.1, change=play)
     assert a.state.pin.as_list() == rect
+    # While something else is there and it is not known whether it stays, it is looked at more often.
+    assert (app_mod.LOOK_S, app_mod.LOOK_AGAIN_S) == (0.5, 0.2) and 95 <= len(looks) <= 101
     pass_time(a, 1.5)  # it stops on a frame that is not what was marked
     assert a.state.pin is None
 
@@ -933,9 +999,9 @@ def test_the_first_look_waits_for_the_marker_to_be_painted_and_none_is_taken_wit
     monkeypatch.setattr(app_mod, "grab_primary", lambda: looks.append(a.clock.t) or a.shown.frame)
     went_up = a.clock.t
     pass_time(a, 0.2, each=0.02)
-    assert looks == [] and a.watch.reference is None
+    assert looks == [] and a.watch.reference is not None  # what it is compared with is the selection's own screenshot
     pass_time(a, 0.1, each=0.02)
-    assert len(looks) == 1 and looks[0] - went_up >= app_mod.FIRST_LOOK_S and a.watch.reference is not None
+    assert len(looks) == 1 and looks[0] - went_up >= app_mod.FIRST_LOOK_S
 
     pass_time(a, 2.0)
     seen = len(looks)
@@ -970,28 +1036,202 @@ def test_a_look_that_was_on_its_way_for_another_marker_is_not_taken_for_this_one
     a.shown.frame = picture(a, 2)
     assert select_region(a, monkeypatch) == first  # the same place again, with something else on the screen
     a.step()
-    assert a.looking is None and a.watch.reference is None  # a new marker, to be looked at afresh
-    future.set_result(look())
+    assert a.looking is None and not a.watch.unsettled  # a new marker, to be looked at afresh
+    a.shown.frame = picture(a, 1)
+    stale = look()  # the old look comes back now, showing what the marker before was on
+    a.shown.frame = picture(a, 2)
+    future.set_result(stale)
     pass_time(a, 0.5)
     late = a.sampler.asked[1:]
-    assert len(late) == 1 and a.watch.reference is None  # the old look is no part of it
+    assert len(late) == 1 and not a.watch.unsettled  # the old look is no part of it
     late[0][0].set_result(late[0][1]())
     pass_time(a, 5.0)
     assert a.state.pin.as_list() == first  # and so the marker stays on what it was put on
 
 
-def test_a_candidate_s_marker_is_watched_too_and_leaves_the_other_candidates_up(monkeypatch, qt_app, model):
+def test_a_candidate_s_marker_is_watched_once_the_other_candidates_have_left_the_screen(monkeypatch, qt_app, model):
+    """While Claude's candidates are up, their outlines are on the screen, and one may lie inside the marked
+    one. They are gazebox's own drawing and no change in what was selected, so nothing is looked at until
+    they have gone."""
     cands = [Candidate("OK button", 20, 40, 120, 60), Candidate("Cancel button", 220, 40, 120, 60)]
-    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=cands, pin_s=20.0, review_timeout_s=30.0)
+    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=cands, pin_s=20.0, review_timeout_s=4.0)
     a.shown.frame = picture(a, 1)
     select_and_snap(a, monkeypatch)
     marked = a.state.pin
     assert marked is not None and len(a.state.candidates) == 2
-    pass_time(a, 2.0)
-    assert a.watched == marked
-    a.shown.frame = picture(a, 2)
+    looks = []
+    monkeypatch.setattr(app_mod, "grab_primary", lambda: looks.append(a.clock.t) or a.shown.frame)
+    a.shown.frame = picture(a, 2)  # the page under them changes
+    pass_time(a, 3.0)
+    assert a.watched == marked and looks == [] and a.state.pin == marked and len(a.state.candidates) == 2
+    pass_time(a, 1.2)  # the review is over
+    assert a.state.candidates == [] and looks
+    pass_time(a, 1.0)
+    assert a.state.pin is None  # and what the marker frames is no longer what was selected
+
+
+@pytest.mark.parametrize("change_at", ["the release", "the marker", "claude's answer"])
+def test_a_marker_is_compared_with_what_was_there_when_the_selection_was_made(monkeypatch, qt_app, model, capsys, change_at):
+    """Not with what is there a moment later, when the marker has gone up: a page can change in that moment,
+    and Claude takes seconds to name a target."""
+    snap = change_at == "claude's answer"
+    cands = [Candidate("OK button", 20, 40, 120, 60)] if snap else None
+    a = make_app(monkeypatch, qt_app, model, snap=snap, candidates=cands, mode="skydive", review_timeout_s=0.5)
+    a.shown.frame = picture(a, 1)
+    if change_at == "the release":
+        look_and_hold(a, a.screen_w * 0.4, a.screen_h * 0.5)
+        release(a, monkeypatch)  # the screenshot is taken ...
+        a.shown.frame = picture(a, 2)  # ... and the page changes before the loop has turned once
+    else:
+        select_region(a, monkeypatch)
+        if snap:
+            a.shown.frame = picture(a, 2)  # while Claude is looking
+            a.pending.result(timeout=5)
+        a.step()
+        assert a.state.pin is not None
+        a.clock.t += 0.1
+        a.shown.frame = picture(a, 2)  # a tenth of a second after the marker went up
+    went_up = a.clock.t
+    while a.state.pin is not None and a.clock.t < went_up + 10.0:
+        pass_time(a, 0.05)
+    # Not in its first second and a half, and soon after.
+    assert a.state.pin is None and 1.5 - 1e-6 <= a.clock.t - went_up <= 2.6
+    assert app_mod.CONTENT_GONE_TEXT in capsys.readouterr().out
+
+
+def test_the_screenshot_is_kept_only_while_a_marker_may_still_need_it(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, pin_s=5.0)
+    a.shown.frame = picture(a, 1)
+    select_region(a, monkeypatch)
+    pass_time(a, 1.0)
+    assert a.shot is a.shown.frame and a.state.pin is not None
+    pass_time(a, 4.5)
+    assert a.state.pin is None and a.shot is None  # the marker's time was up
+    # With no marker to come, or one that is not compared with anything, it is not kept at all.
+    for how in (dict(pin_s=0.0), dict(pin_s=5.0, marker_follows_content=False)):
+        b = make_app(monkeypatch, qt_app, model, **how)
+        select_region(b, monkeypatch)
+        pass_time(b, 0.5)
+        assert b.shot is None, how
+
+
+def test_what_gazebox_itself_draws_during_a_review_is_not_a_change_under_the_marker(monkeypatch, qt_app, model, capsys):
+    """On a Mac a grab of the screen shows gazebox's overlay too. One of Claude's candidates may lie inside the
+    one that is marked: its outline is in the frame while the candidates are up and gone when they go. On an
+    empty part of a window that outline is all there is to see."""
+    cands = [Candidate("Toolbar", 60, 120, 400, 140), Candidate("Save button", 120, 150, 130, 70)]
+    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=cands, mode="skydive")
+    desktop = np.full((a.screen_h * 2, a.screen_w * 2, 3), 255, dtype=np.uint8)
+    monkeypatch.setattr(app_mod, "grab_primary", lambda: screen_with_overlay(a, desktop))
+    select_and_snap(a, monkeypatch, 0.5, 0.5)
+    marked = a.state.pin
+    assert marked is not None and len(a.state.candidates) == 2
+    pass_time(a, 1.9)
+    assert a.state.candidates and a.state.pin == marked  # the review is still on
+    pass_time(a, 5.0, each=0.1)
+    assert a.state.candidates == [] and a.state.pin == marked
+    assert "The marker went" not in capsys.readouterr().out
+    # The marker and its tag are in every one of those grabs as well, and are no change either.
+    assert a.watch is not None and not a.watch.unsettled
+
+
+@pytest.mark.parametrize("width", [120, 320])
+def test_a_marker_as_tall_as_the_screen_is_not_taken_down_by_its_own_tag(monkeypatch, qt_app, model, capsys, width):
+    """Such a frame has no room for its tag above or below, so the tag goes inside it, and a grab of the screen
+    shows it there. On an empty stretch of a window the tag is all there is to see in the frame, and the
+    selection's screenshot, which every look is compared with, has no tag in it."""
+    a = make_app(monkeypatch, qt_app, model, pin_s=60.0)
+    desktop = np.full((a.screen_h * 2, a.screen_w * 2, 3), 255, dtype=np.uint8)
+    monkeypatch.setattr(app_mod, "grab_primary", lambda: screen_with_overlay(a, desktop))
+    a.shot = desktop  # as a selection leaves it
+    tall = Rect(300, 0, width, a.screen_h)
+    a.state = a._State(pin=tall, pin_label="Sidebar", status="Sidebar copied · marked")
+    a.flash_until, a.pin_until = a.clock.t + app_mod.FLASH_S, a.clock.t + 60.0
+    a.overlay.resize(a.screen_w, a.screen_h)
+    tag = a.overlay.tag_rect(tall, "Sidebar")
+    assert tag.y > tall.y and tag.y + tag.h < tall.y + tall.h and tag.x >= tall.x  # the tag is inside the frame
+    pass_time(a, 5.0, each=0.1)
+    assert a.state.pin == tall and "The marker went" not in capsys.readouterr().out
+    assert a.watch is not None and not a.watch.unsettled and a.watch.reference.shape[0] < (a.screen_h - tag.h) // 2
+    # What is under the tag is not looked at; the rest of the frame is, and the marker goes when that changes.
+    desktop[tag.y * 2 + 200 :, tall.x * 2 : (tall.x + width) * 2] = picture(a, 2)[tag.y * 2 + 200 :, tall.x * 2 : (tall.x + width) * 2]
     pass_time(a, 1.5)
-    assert a.state.pin is None and len(a.state.candidates) == 2  # only the marker goes
+    assert a.state.pin is None
+
+
+def test_the_show_gaze_dot_inside_a_marker_is_not_a_change_under_it(monkeypatch, qt_app, model, capsys):
+    """--show-gaze draws a dot where the gaze is, which is on the thing just selected more often than not. In
+    the frame around a small control the dot is most of what there is to see."""
+    a = make_app(monkeypatch, qt_app, model, pin_s=60.0, show_gaze=True)
+    desktop = np.full((a.screen_h * 2, a.screen_w * 2, 3), 255, dtype=np.uint8)
+    looks = []
+    monkeypatch.setattr(app_mod, "grab_primary", lambda: looks.append(a.clock.t) or screen_with_overlay(a, desktop))
+    a.shot = desktop
+    small = Rect(400, 300, 48, 36)
+    a.state = a._State(pin=small, pin_label="OK")
+    a.pin_until = a.clock.t + 60.0
+
+    def gaze_at(x, y, seconds):
+        for _ in range(round(seconds * 30)):
+            a.tracker.q.put((a.clock.t, synthetic_features(x, y)))
+            a.clock.t += 1 / 30
+            a.step()
+
+    gaze_at(100, 100, 2.0)  # elsewhere: the frame is looked at as usual
+    assert looks and a.state.pin == small
+    seen = len(looks)
+    gaze_at(small.x + 20, small.y + 18, 4.0)  # in the frame, and still
+    assert a.state.gaze is not None and abs(a.state.gaze[0] - (small.x + 20)) < 30
+    assert a.state.pin == small and "The marker went" not in capsys.readouterr().out
+    assert len(looks) <= seen + 2  # not looked at while the dot is in the picture
+    gaze_at(100, 100, 2.0)
+    assert len(looks) > seen + 2 and a.state.pin == small
+
+
+def test_real_text_that_scrolls_by_whole_lines_under_the_marker_takes_it_down(monkeypatch, qt_app, model):
+    """A terminal prints a line and everything moves up by one: the lines of text are where lines were."""
+    import made_up_screens as screens
+
+    a = make_app(monkeypatch, qt_app, model, mode="skydive")
+    page = screens.page("terminal", lines=120)
+    a.shown.frame = screens.tiled(page, 0, a.screen_w, a.screen_h)
+    for lines in (1, 3, 10):
+        rect = select_region(a, monkeypatch)
+        pass_time(a, 3.0)
+        assert a.state.pin.as_list() == rect, lines
+        a.shown.frame = screens.tiled(page, 17 * lines, a.screen_w, a.screen_h)
+        pass_time(a, 0.5)
+        assert a.state.pin is not None, lines  # it may still be scrolling
+        pass_time(a, 0.8)
+        assert a.state.pin is None, lines
+        a.shown.frame = screens.tiled(page, 0, a.screen_w, a.screen_h)
+    # Another page of text on the same lines.
+    a.shown.frame = screens.tiled(screens.page("prose", 1, lines=60), 0, a.screen_w, a.screen_h)
+    select_region(a, monkeypatch)
+    pass_time(a, 3.0)
+    a.shown.frame = screens.tiled(screens.page("prose", 2, lines=60), 0, a.screen_w, a.screen_h)
+    pass_time(a, 1.3)
+    assert a.state.pin is None
+
+
+def test_a_row_that_skydive_selects_under_the_marker_leaves_the_marker_up(monkeypatch, qt_app, model):
+    """What a click does to a list: the row takes the accent colour. Then the user clicks elsewhere and it goes grey."""
+    import made_up_screens as screens
+
+    a = make_app(monkeypatch, qt_app, model, mode="skydive")
+    rows = a.screen_h // screens.FILE_PITCH + 1
+
+    def shown(**how):
+        return screens.tiled(screens.file_list(1, rows=rows, **how), 0, a.screen_w, a.screen_h)
+
+    a.shown.frame = shown()
+    rect = select_region(a, monkeypatch)
+    row = (rect[1] + rect[3] // 2) // screens.FILE_PITCH  # a row in the middle of the box
+    for how in (dict(selected=row), dict(selected=row, key=False), dict(selected=row + 2), {}):
+        pass_time(a, 3.0)
+        a.shown.frame = shown(**how)
+    pass_time(a, 5.0)
+    assert a.state.pin.as_list() == rect
 
 
 def test_quitting_ends_the_worker_that_looks_under_the_marker(monkeypatch, qt_app, model):
@@ -1266,18 +1506,22 @@ def test_the_status_text_never_lies_on_the_marker(qt_app, pin):
         assert not any(tag.contains(x, y) for x, y in changed)
 
 
-def test_a_candidate_label_never_covers_the_marker_tag(qt_app):
+@pytest.mark.parametrize("outside", [True, False], ids=["around the candidate", "on its edge"])
+def test_a_candidate_label_never_covers_the_marker_tag(qt_app, outside):
     from gazebox.overlay import Overlay, OverlayState
+    from gazebox.selection import marker_rect
 
     o = Overlay(qt_app.primaryScreen())
     o.resize(800, 600)
     region = Rect(100, 150, 600, 300)  # wide enough for its own outline to pass clear of either tag
-    candidates = [(Rect(40, 60, 120, 50), "Run button"), (Rect(220, 60, 120, 50), "Stop button")]
+    candidates = [(Rect(40, 70, 120, 50), "Run button"), (Rect(220, 70, 120, 50), "Stop button")]
     for active, long_label in ((0, False), (1, False), (1, True)):
         if long_label:
             candidates[1] = (candidates[1][0], "a very long label " * 8)
         rect = candidates[active][0]
         marked = Rect(region.x + rect.x, region.y + rect.y, rect.w, rect.h)
+        if outside:  # where the app puts the marker for a candidate
+            marked = marker_rect(marked, 800, 600)
 
         o.state = OverlayState(pin=marked)
         alone = render(o)
@@ -3052,7 +3296,7 @@ def test_a_marker_time_the_user_set_stays_whatever_the_switch_says(monkeypatch, 
     a = make_app(monkeypatch, qt_app, model, mode="skydive", pin_s=0.0, recenter="off")  # --skydive --pin 0
     a.set_skydive(False)
     a.set_skydive(True)
-    assert a.pin_s == 0.0 and "Skydive mode on: selections are not marked." in capsys.readouterr().out
+    assert a.pin_s == 0.0 and "Skydive mode on, but selections are not marked: the marker time is set to 0" in capsys.readouterr().out
     # --pin 0 says no marker, and that holds in every mode: the switch does not bring one back.
     a = make_app(monkeypatch, qt_app, model, pin_s=0.0, recenter="off")
     a.set_skydive(True)
@@ -3107,8 +3351,9 @@ def test_in_auto_mode_selections_are_marked_while_skydive_is_running(monkeypatch
     assert a.skydive and a.pin_s == 60.0 and a.settings.mode == "auto"
     said = capsys.readouterr().out
     assert said == (
-        "Skydive is running: each selection stays marked for up to 60 s. Select first, then tell Skydive what to "
-        "do with it. Run `gazebox skydive` once for the custom instructions to paste into Skydive.\n"
+        "Skydive is running: each selection stays marked for up to 60 s. To stop that: start gazebox with "
+        "--mode plain. Select first, then tell Skydive what to do with it. Run `gazebox skydive` once for the "
+        "custom instructions to paste into Skydive.\n"
     )
     rect = select_region(a, monkeypatch)
     assert a.state.pin.as_list() == rect and a.state.status == "Region copied · marked"
@@ -3160,10 +3405,89 @@ def test_started_while_skydive_runs_gazebox_says_so_in_its_start_up_text_and_onl
         'Each selection stays marked for up to 60 s, or until what it frames changes (magenta frame tagged '
         '"gazebox: this"). Tap the key to clear it.\n'
     ) in said
-    assert "Skydive is running, so selections are marked for it. Select first, then tell Skydive" in said
+    assert (
+        "Skydive is running, so selections are marked for it. To stop that: start gazebox with --mode plain.\n"
+        "Select first, then tell Skydive what to do with it. Run `gazebox skydive` once"
+    ) in said
     assert "Esc to clear" not in said
     wait_for_check(a)
     assert capsys.readouterr().out == ""
+    a.shutdown()
+
+
+def test_with_a_menu_the_lines_about_skydive_running_name_its_switch_as_the_way_to_stop(monkeypatch, qt_app, model, capsys, tray):
+    """Skydive is most likely running whenever it is installed, whether or not it is in use. Someone at
+    work with another agent has to be told how to be rid of a marker on every selection."""
+    stop = "To stop that: untick Skydive mode in the gazebox menu, or start gazebox with --mode plain."
+    a = make_app(monkeypatch, qt_app, model, recenter="off", menu_bar=True)
+    a.mac.skydive_running = True
+    start_app(a, monkeypatch)
+    assert f"Skydive is running, so selections are marked for it. {stop}\n" in capsys.readouterr().out
+    a.shutdown()
+
+    a = make_app(monkeypatch, qt_app, model, recenter="off", menu_bar=True, warp=True)
+    start_app(a, monkeypatch)
+    capsys.readouterr()
+    a.mac.skydive_running = True
+    wait_for_check(a)
+    said = capsys.readouterr().out
+    assert said.startswith(f"Skydive is running: each selection stays marked for up to 60 s. {stop} Select first")
+    assert said.endswith("The pointer is not moved while it runs.\n")
+    a.menu.actions["skydive"].trigger()  # and the switch does stop it
+    assert not a.skydive and a.settings.mode == "plain"
+    a.shutdown()
+
+    # A menu bar item that could not be made is not named.
+    monkeypatch.setattr(tray, "isSystemTrayAvailable", staticmethod(lambda: False))
+    a = make_app(monkeypatch, qt_app, model, recenter="off", menu_bar=True)
+    a.mac.skydive_running = True
+    start_app(a, monkeypatch)
+    said = capsys.readouterr().out
+    assert "To stop that: start gazebox with --mode plain.\n" in said and "untick" not in said
+    a.shutdown()
+
+
+@pytest.mark.parametrize("seconds", [0.0, 8.0])
+def test_a_marker_time_the_user_set_is_not_put_down_to_skydive(monkeypatch, qt_app, model, capsys, seconds):
+    """--pin holds in every mode. With --pin 0 nothing is marked although Skydive runs, and no line may say
+    that it is; with --pin 8 everything is marked whether or not it runs, and --mode plain would not stop it."""
+    marked = "selections are not marked" if seconds == 0 else "each selection stays marked for up to 8 s"
+    a = make_app(monkeypatch, qt_app, model, recenter="off", pin_s=seconds)
+    a.mac.skydive_running = True
+    start_app(a, monkeypatch)
+    said = capsys.readouterr().out
+    assert a.skydive and "so selections are marked for it" not in said and "To stop that" not in said
+    if seconds == 0:
+        line = "Skydive is running, but selections are not marked: the marker time is set to 0 (--pin, or pin_seconds in the config file).\n"
+        assert line in said and "tell Skydive what to do" not in said
+    else:
+        assert "Skydive is running. Select first, then tell Skydive what to do with it." in said
+    a.shutdown()
+
+    a = make_app(monkeypatch, qt_app, model, recenter="off", pin_s=seconds, warp=True)  # Skydive starts later
+    a.step()
+    capsys.readouterr()
+    a.mac.skydive_running = True
+    wait_for_check(a)
+    said = capsys.readouterr().out
+    assert said.startswith(f"Skydive is running{', but' if seconds == 0 else ':'} {marked}") and "To stop that" not in said
+    assert ("tell Skydive what to do" in said) is (seconds > 0)
+    assert said.endswith("The pointer is not moved while it runs.\n")  # which is what its running still changes
+
+    a = make_app(monkeypatch, qt_app, model, recenter="off", pin_s=seconds, mode="skydive")
+    start_app(a, monkeypatch)
+    said = capsys.readouterr().out
+    if seconds == 0:
+        assert "Skydive mode, but selections are not marked: the marker time is set to 0 (--pin, or pin_seconds" in said
+        assert "tell Skydive what to do" not in said
+    else:
+        assert "Skydive mode. Select first, then tell Skydive what to do with it." in said
+    a.set_skydive(False)
+    capsys.readouterr()
+    a.set_skydive(True)
+    said = capsys.readouterr().out
+    assert said.startswith(f"Skydive mode on{', but' if seconds == 0 else ':'} {marked}")
+    assert ("tell Skydive what to do" in said) is (seconds > 0) and "It stays on until gazebox quits." in said
     a.shutdown()
 
 

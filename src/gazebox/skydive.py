@@ -22,7 +22,7 @@ import platform
 import subprocess
 import sys
 
-from gazebox import macos
+from gazebox import config, macos
 from gazebox.config import MARKER_COLOR_NAME, MARKER_TAG, SKYDIVE_PIN_S, marker_tag
 
 # What Skydive is told about the marker. It is kept short (INSTRUCTION_WORDS
@@ -70,16 +70,18 @@ def open_skydive() -> bool:
         return False
 
 
-def main(raw: bool = False, open_app: bool = False, key: str = "alt_r") -> int:
+def main(raw: bool = False, open_app: bool = False, settings: config.Settings | None = None) -> int:
     """`gazebox skydive`: print (and copy) the custom instructions and the steps.
 
-    `key` is the hold key in use, for the steps. With `open_app`, Skydive is
-    opened as well; when that does not work, one line says so and that is all.
+    `settings` are the ones `gazebox` would run with, the config file's on
+    top of the defaults, so that the steps say what it will do here. With
+    `open_app`, Skydive is opened as well; when that does not work, one line
+    says so and that is all.
     """
     if raw:
         print(INSTRUCTIONS, end="")
     else:
-        print_steps(key)
+        print_steps(settings or config.Settings())
     if open_app and not open_skydive():
         problem = f"Skydive did not open through {OPEN_LINK}. Open it from the ChatGPT app."
         if raw:
@@ -89,22 +91,54 @@ def main(raw: bool = False, open_app: bool = False, key: str = "alt_r") -> int:
     return 0
 
 
-def print_steps(key: str) -> None:
+def start_step(settings: config.Settings) -> str:
+    """Step 2, how to start gazebox so that it marks selections for Skydive, given what the config file sets."""
+    if settings.mode == "plain":
+        text = (
+            "2. Start gazebox:\n"
+            "   gazebox --mode auto\n"
+            '   Your config file says mode = "plain", and with that no selection is marked. --mode auto marks\n'
+            "   them for as long as Skydive is running, --skydive whether or not it is."
+        )
+    elif settings.mode == "skydive":
+        text = (
+            "2. Start gazebox:\n"
+            "   gazebox\n"
+            '   It marks every selection, as mode = "skydive" in your config file says, whether or not Skydive\n'
+            "   is running."
+        )
+    else:
+        text = (
+            "2. Start gazebox:\n"
+            "   gazebox\n"
+            "   It marks your selections for as long as Skydive is running. `gazebox run --skydive` marks them\n"
+            "   whether or not it is."
+        )
+    if config.pin_seconds(settings, True) <= 0:
+        text += (
+            "\n   Your config file says pin_seconds = 0, which means no marker at all, and Skydive needs one to see.\n"
+            f"   Take that line out, or start gazebox with --pin {SKYDIVE_PIN_S:.0f}."
+        )
+    return text
+
+
+def print_steps(settings: config.Settings) -> None:
     from gazebox.hotkey import key_label
 
-    held = key_label(key)
+    held = key_label(settings.hotkey)
+    seconds = config.pin_seconds(settings, True)
+    if seconds <= 0:
+        seconds = SKYDIVE_PIN_S  # what the fix that step 2 names gives
+    follows = ", and it goes when what it frames scrolls away or changes" if settings.marker_follows_content else ""
     copied = copy_to_clipboard(INSTRUCTIONS)
     print("1. Paste this into Skydive's custom instructions" + (" (already copied to your clipboard):" if copied else ":"))
     print(f"   {WHERE}\n")
     for line in INSTRUCTIONS.splitlines():
         print(f"   | {line}")
     print(
-        "\n2. Start gazebox:\n"
-        "   gazebox\n"
-        "   It marks your selections for as long as Skydive is running. `gazebox run --skydive` marks them\n"
-        "   whether or not it is.\n\n"
+        f"\n{start_step(settings)}\n\n"
         f"3. Look at something, hold {held}, release. The marker stays until your next selection, a tap of\n"
-        f"   {held}, or {SKYDIVE_PIN_S:.0f} s, and it goes when what it frames scrolls away or changes.\n"
+        f"   {held}, or {seconds:.0f} s{follows}.\n"
         '   Then tell Skydive what to do: "click this", "what is this", "rename this to draft".\n\n'
         f'If Skydive does not go by the frame, name it: "click {SPOKEN_FALLBACK}".\n'
         "Select first, then speak: Skydive often starts before you have finished the sentence, and it takes mouse\n"
