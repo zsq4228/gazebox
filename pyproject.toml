@@ -27,12 +27,17 @@ dependencies = [
     "pynput>=1.8",
     # The standard library reads TOML from Python 3.11 on; 3.10 needs the same parser from PyPI.
     "tomli>=2; python_version < '3.11'",
+    # Reads the camera permission without opening the camera (permissions.py).
+    # Quartz, AppKit and ApplicationServices already come with pynput on macOS.
+    "pyobjc-framework-AVFoundation; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]
 snap = ["anthropic>=2.22"]
 mcp = ["mcp>=2.3"]
-all = ["anthropic>=2.22", "mcp>=2.3"]
+# Reads the text in a selection with Apple's Vision framework (context.py).
+ocr = ["pyobjc-framework-Vision; sys_platform == 'darwin'"]
+all = ["anthropic>=2.22", "mcp>=2.3", "pyobjc-framework-Vision; sys_platform == 'darwin'"]
 dev = ["pytest>=8", "anthropic>=2.22", "mcp>=2.3"]
 
 [project.scripts]
