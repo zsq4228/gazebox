@@ -191,6 +191,11 @@ gazebox 不向 Skydive 发送任何东西：Skydive 看到的是它自己拍到�
 
 macOS 相关的代码，CI 里是在真实的 macOS 15 和 macOS 26 上跑的：悬浮层是否出现在屏幕截图里，按键监听，读取控件和文字，还有用模拟摄像头从按下到留下标记完整选一次。CI 没有摄像头，答不了权限弹窗，也没有 Skydive。这几样由作者在 Mac 上手动测试，这个版本还没有测过。
 
+<p align="center">
+  <img src="docs/screenshots/ci-macos26-marker.png" width="480" alt="一个 macOS 窗口，里面有一个写着 Export report 的按钮。按钮外面是一圈粗的洋红色框，标签是“gazebox: this = Export report”。">
+</p>
+<p align="center"><sub>CI 在 macOS 26 上跑出来的真实截图。模拟摄像头看向按钮旁边 40 px 的位置，标记贴到了按钮上。</sub></p>
+
 - 只支持主显示器。一份校准只对应一种屏幕尺寸。
 - 全屏 App 独占一个空间（Space），悬浮层可能显示不到它上面。
 - <kbd>Esc</kbd> 也会传给你正在用的 App。gazebox 不拦截按键。

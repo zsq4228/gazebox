@@ -189,6 +189,11 @@ gazebox sends nothing to Skydive: Skydive sees its own view of your screen, with
 
 The macOS code runs in CI on real macOS 15 and macOS 26: the overlay in screen captures, key listening, reading controls and text, and a whole selection from key press to marker with a simulated camera. CI has no camera, cannot answer permission prompts and has no Skydive. The author tests those by hand on a Mac, and has not yet done so for this version.
 
+<p align="center">
+  <img src="docs/screenshots/ci-macos26-marker.png" width="480" alt="A macOS window with a button labelled Export report. A thick magenta frame surrounds the button, tagged 'gazebox: this = Export report'.">
+</p>
+<p align="center"><sub>A real screenshot from CI on macOS 26. A simulated camera looked 40 px beside the button, and the marker closed onto it.</sub></p>
+
 - Primary display only. A calibration belongs to one screen size.
 - The overlay may not show over a full-screen app in its own Space.
 - <kbd>Esc</kbd> also reaches the app you are using. gazebox does not intercept keys.

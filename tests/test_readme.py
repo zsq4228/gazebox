@@ -49,7 +49,7 @@ QUICK_START_BY_LINE = 30
 # The page has grown with what it has to say. These keep it from growing unnoticed: the English file's
 # words as `words_only` leaves them, and the lines of either file.
 MAX_WORDS = 2450
-MAX_LINES = 260
+MAX_LINES = 266
 # Years of the papers in the acknowledgements, and the day the claims about other products were checked.
 CITED = {"1999", "2005", "2012"}
 CHECKED_ON = "2026-12-31"
@@ -141,13 +141,17 @@ def test_both_files_show_the_same_figures_at_the_same_width():
         return [(i.get("src"), i.get("width")) for i in images(read(lang)) if not i["src"].startswith("http")]
 
     assert figures("en") == figures("zh")
-    assert [src for src, _ in figures("en")] == [
+    drawn = [(src, width) for src, width in figures("en") if src.startswith("docs/assets/")]
+    assert [src for src, _ in drawn] == [
         f"docs/assets/{name}" for name in ("logo.svg", "hero.svg", "marker.png", "box-scale.svg", "calibration.svg")
     ]
     # Each is shown at the width docs/assets/README.md says it is drawn for.
     described = dict(re.findall(r"(?m)^\| `([\w.-]+)` \| (\d+) px \|", (ASSETS / "README.md").read_text("utf-8")))
-    for src, width in figures("en"):
+    for src, width in drawn:
         assert described[Path(src).name] == width, src
+    # Besides the drawn figures there is one photograph of the real thing: a
+    # screenshot the macOS CI run took, kept apart from the generated files.
+    assert [src for src, _ in figures("en") if src not in dict(drawn)] == ["docs/screenshots/ci-macos26-marker.png"]
 
 
 def test_both_files_link_to_the_same_places_outside():
