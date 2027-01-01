@@ -21,6 +21,31 @@ def grab_primary() -> np.ndarray:
     return np.ascontiguousarray(bgra[:, :, 2::-1])
 
 
+def grab_part(rect: Rect) -> np.ndarray:
+    """What the primary display shows in `rect` now, as an RGB array: the pixels `crop` cuts from `grab_primary()`.
+
+    `rect` is in logical pixels from the display's top left corner. Only
+    that part is asked for, so what a grab costs goes with the size of the
+    part and not with the size of the screen: copying the pixels and
+    putting them in order is most of that cost, and a look under a marker
+    needs a few hundredths of them. What hangs over the edge of the display
+    is left out, as `crop` leaves it out. ValueError when nothing of `rect`
+    is on the display.
+    """
+    import mss
+
+    with mss.MSS() as sct:
+        display = sct.monitors[1]
+        x0, y0 = max(0, int(rect.x)), max(0, int(rect.y))
+        x1 = min(int(display["width"]), int(rect.x + rect.w))
+        y1 = min(int(display["height"]), int(rect.y + rect.h))
+        if x1 <= x0 or y1 <= y0:
+            raise ValueError("that part of the screen is not on the display")
+        area = {"left": display["left"] + x0, "top": display["top"] + y0, "width": x1 - x0, "height": y1 - y0}
+        bgra = np.asarray(sct.grab(area))
+    return np.ascontiguousarray(bgra[:, :, 2::-1])
+
+
 def crop(frame: np.ndarray, rect: Rect, scale: float) -> np.ndarray:
     """Cut a logical-pixel rect out of a physical-pixel frame (Retina scale is usually 2)."""
     h, w = frame.shape[:2]

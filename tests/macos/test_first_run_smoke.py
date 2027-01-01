@@ -107,6 +107,20 @@ def test_the_display_size_read_without_qt_is_the_one_qt_reports():
     assert result["pump_run_loop"] is True, explain(result)
 
 
+def test_a_part_of_the_screen_grabbed_by_itself_shows_what_a_grab_of_it_all_shows_there():
+    """The app looks under a marker by grabbing that part of the screen alone, and compares the look with the
+    selection's screenshot, which is a grab of the whole screen. Were the two not the same picture of the
+    same place, every marker would go a moment after it went up."""
+    part = run_scenario("display")["part"]
+    assert "failed" not in part, explain(part)
+    # The same place at the same size, and nothing in it that the comparison takes for something else.
+    assert part["thumbnails"][0] == part["thumbnails"][1], explain(part)
+    assert part["replaced"] is False, explain(part)
+    assert part["windows"]["other"] <= part["windows"]["all"] // 50, explain(part)
+    print("a grab of the whole screen:", part["whole_shape"], "in", part["whole_ms"], "ms")
+    print("a grab of the part alone:", part["part_shape"], "in", part["part_ms"], "ms; cut from the whole:", part["cut_shape"])
+
+
 def test_the_live_key_test_hears_a_key_with_either_listener():
     result = run_scenario("key_test")
     if result["input_monitoring"] != "granted":

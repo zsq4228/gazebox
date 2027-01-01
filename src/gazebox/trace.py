@@ -60,8 +60,9 @@ KEEP_S = 3.0
 # ... and, for a hold longer than that, how much from before the key went
 # down: enough to show the eyes arriving.
 LEAD_IN_S = 0.5
-# A hold is cut off after max_hold_s (15 s), so these are never reached in
-# use. They keep a recorder that is never told about a release from growing.
+# A hold is cut off after max_hold_s (15 s) unless that limit is taken off,
+# so these are not reached in ordinary use. They keep a recorder that is
+# never told about a release from growing.
 MAX_SAMPLES = 4096
 MAX_FRAMES = 4096
 SAMPLE_COLUMNS = ("t", "x", "y", "seen", "face_x", "face_y", "yaw", "pitch")

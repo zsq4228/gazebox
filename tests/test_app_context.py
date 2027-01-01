@@ -327,13 +327,41 @@ def test_what_was_read_goes_into_the_record_and_into_latest_json(monkeypatch, qt
 
 
 def test_parts_that_could_not_be_read_are_named_with_their_reasons(monkeypatch, qt_app, model):
-    left_out = {"elements": "Accessibility is off. It is optional: turn it on in System Settings to get element names."}
+    left_out = {"elements": context._NO_PERMISSION}
     a = make_app(monkeypatch, qt_app, model, collect=Reader(found(skipped=left_out, timing_ms={})))
     select_region(a, monkeypatch)
     read_screen(a)
     record = latest_selection()
     assert record["enrichment"] == {"status": "done", "left_out": left_out}
     assert "enrichment_ms" not in record and record["window_title"] == "Invoice - March"
+
+
+def test_an_agent_is_told_which_part_is_missing_and_nothing_to_run_or_switch_on(monkeypatch, qt_app, model, mac):
+    """With Accessibility off, which is how every Mac starts, and text recognition not installed, which is how
+    a clone from before it existed stands after a `git pull`. What the real collect says of that goes through
+    the app into the record, and from the record, as it is, to the agent that asks for the selection."""
+    import asyncio
+    import sys
+
+    from gazebox import mcp_server
+
+    _, ax = helper_mac(mac, vision=False)
+    ax.errors[HELPER_PID] = -25211  # the app's answer when Accessibility is off for gazebox
+    real = context.collect(BELOW_BUTTON, test_context.CROP, b"\x89PNG", error_px=120)
+    assert set(real["skipped"]) == {"ocr", "elements"}
+
+    reader = Reader(found(element=None, candidates=[], text_lines=[], skipped=real["skipped"]))
+    a = make_app(monkeypatch, qt_app, model, collect=reader)
+    select_region(a, monkeypatch)
+    read_screen(a)
+    result = asyncio.run(mcp_server.build_server().call_tool("get_gaze_selection", {"include_image": False}))
+    told = json.loads(result.content[0].text)["enrichment"]
+    assert told == {
+        "status": "done",
+        "left_out": {"ocr": "Text recognition is not installed.", "elements": "Accessibility is off."},
+    }
+    # The advice is for the person at the terminal, and start-up prints it there (see the tests below).
+    assert sys.executable not in json.dumps(told) and "pip" not in json.dumps(told)
 
 
 def test_anywhere_but_a_mac_the_picture_is_kept_and_nothing_is_read(monkeypatch, qt_app, model):
@@ -432,6 +460,49 @@ def test_nothing_is_warmed_up_where_nothing_will_be_read(monkeypatch, qt_app, mo
         assert f"Only the crop of each selection is kept, in {config.selections_dir()} (context is off)." in out
 
 
+def test_with_context_off_start_up_says_what_earlier_selections_still_hold_and_how_to_be_rid_of_it(
+    monkeypatch, qt_app, model, capsys
+):
+    """"Only the crop of each selection is kept" is true of what is selected from now on. Pictures of the whole
+    screen and text from earlier runs are still in the folder, and an agent that asks still gets them."""
+    a = make_app(monkeypatch, qt_app, model, collect=Reader(found()), recenter="off")
+    for fx in (0.3, 0.5, 0.7):
+        select_region(a, monkeypatch, fx=fx)
+        read_screen(a)
+        a.clock.t += 2.0
+    a.shutdown()
+    assert len(context_images()) == 3 and all(record["text_lines"] for record in store.recent_selections(10))
+    capsys.readouterr()
+
+    b = make_app(monkeypatch, qt_app, model, collect=Reader(found()), recenter="off", context=False)
+    start_app(b, monkeypatch)
+    out = capsys.readouterr().out
+    assert f"Only the crop of each selection is kept, in {config.selections_dir()} (context is off).\n" in out
+    assert (
+        "3 earlier selections there still have a picture of the whole screen or what was read at the spot with them. "
+        "They go as new selections take their place (the last 50 are kept). To be rid of them now, delete "
+        f"{config.selections_dir()} and {config.latest_path()}.\n"
+    ) in out
+    # One selection made with context off adds nothing of the kind, and takes nothing away.
+    select_region(b, monkeypatch)
+    b.shutdown()
+    assert app_mod.holding_more_than_the_crop() == 3
+    # One such selection is one, in words too.
+    for record in store.recent_selections(10)[2:]:
+        (config.selections_dir() / f"{record['id']}.json").unlink()
+    assert "1 earlier selection there still has a picture" in app_mod.stored_notice(b.settings, reads=True)
+
+
+def test_with_context_off_and_nothing_more_than_crops_on_disk_start_up_says_no_more(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, recenter="off", context=False)
+    select_region(a, monkeypatch)
+    a.shutdown()
+    b = make_app(monkeypatch, qt_app, model, recenter="off", context=False)
+    start_app(b, monkeypatch)
+    out = capsys.readouterr().out
+    assert "Only the crop of each selection is kept" in out and "earlier selection" not in out
+
+
 def test_start_up_says_what_to_do_about_what_cannot_be_read(monkeypatch, qt_app, model, capsys):
     a = make_app(monkeypatch, qt_app, model, collect=Reader(found()), recenter="off", snap_elements=False)
     monkeypatch.setattr(app_mod, "controls_blocked", lambda: "Accessibility is off for Terminal, so ...\n")
@@ -482,6 +553,20 @@ def test_controls_blocked_reads_the_permission_and_names_the_page(monkeypatch):
 
     monkeypatch.setattr(permissions, "accessibility", broken)
     assert app_mod.controls_blocked() == ""  # a question about a permission never stops the app
+
+
+def test_controls_blocked_says_so_when_the_framework_the_lookup_asks_through_is_not_there(monkeypatch):
+    """The permission then reads as unknown. The record of a selection only says that the framework could not
+    be loaded; what to do about it is said here, at start."""
+    from gazebox import permissions
+
+    monkeypatch.setattr(permissions, "accessibility", lambda: permissions.UNKNOWN)
+    monkeypatch.setattr(app_mod.context, "lookup_available", lambda: False)
+    line = app_mod.controls_blocked()
+    assert line.startswith("The macOS accessibility framework could not be loaded, so gazebox cannot name the control")
+    assert line.endswith("Reinstall gazebox to get it back.\n")
+    monkeypatch.setattr(app_mod.context, "lookup_available", lambda: True)
+    assert app_mod.controls_blocked() == ""  # unknown for another reason: nothing gazebox can say about it
 
 
 # ---- a clear control becomes the selection ---------------------------------------------
@@ -1463,6 +1548,123 @@ def test_with_snap_escape_while_claude_looks_settles_the_region(monkeypatch, qt_
     a.clock.t += 1.0
     a.step()
     assert latest_selection() == record and a.state.candidates == []  # the answer that came late changes nothing
+
+
+def one_after_the_other(*readers):
+    """Stands in for context.collect over several selections: the first reading is the first reader's, and so on."""
+    waiting = list(readers)
+
+    def collect(point, rect, png, early=None, **options):
+        return waiting.pop(0)(point, rect, png, early=early, **options)
+
+    return collect
+
+
+@pytest.mark.parametrize("how", ["escape first", "a new hold"])
+def test_with_snap_a_call_left_over_from_the_selection_before_does_not_keep_the_next_one_pending(
+    monkeypatch, qt_app, model, how
+):
+    """Claude is asked about a first selection, and before it answers a second one lands on a clear control,
+    which needs no Claude. The second is final when its own reading ends, whatever the first call still does."""
+    collect = one_after_the_other(Reader(found()), Reader(in_box()))
+    a = make_app(monkeypatch, qt_app, model, snap=True, collect=collect, pin_s=20.0)
+    calls, let_claude_answer = asked(monkeypatch, CANDIDATES)
+    select_region(a, monkeypatch)
+    read_screen(a)
+    assert len(calls) == 1 and a.state.status == app_mod.LOOKING_TEXT
+    left_over = a.pending
+    if how == "escape first":
+        a.keys.put(("esc", a.clock.t))
+        a.step()
+    a.clock.t += 0.5
+
+    select_region(a, monkeypatch, fx=0.6)
+    read_screen(a)
+    record = latest_selection()
+    assert len(calls) == 1 and not left_over.done()  # Claude was not asked again, and has not answered
+    assert record["kind"] == "element" and record["text_lines"] == ["Export report", "Quarterly invoice total"]
+    assert record["enrichment"] == {"status": "done"} and on_disk(record) == record
+    assert a.capture is None  # nothing of it is kept waiting, the screenshot least of all
+    # An agent that asks is not told to come back later.
+    from gazebox import mcp_server
+
+    assert mcp_server.PENDING_NOTE not in mcp_server.describe(record)["note"]
+
+    let_claude_answer()
+    concurrent.futures.wait([left_over], timeout=10)
+    a.clock.t += 1.0
+    a.step()
+    assert latest_selection() == record and a.pending is None and a.state.candidates == []
+
+
+def test_with_snap_escape_cancels_nothing_for_a_call_that_no_selection_is_waiting_for(monkeypatch, qt_app, model):
+    """Esc cancels while Claude is looking. With a call left over from the selection before, Claude is not
+    looking at this one, and Esc must not cut its reading short."""
+    second = Reader(in_box(), held=True, early=True)
+    collect = one_after_the_other(Reader(found()), second)
+    a = make_app(monkeypatch, qt_app, model, snap=True, collect=collect)
+    _, let_claude_answer = asked(monkeypatch, CANDIDATES)
+    select_region(a, monkeypatch)
+    read_screen(a)
+    assert a.pending is not None
+    a.clock.t += 0.5
+    try:
+        select_region(a, monkeypatch, fx=0.6)
+        lookup_arrives(a)
+        assert latest_selection()["kind"] == "element"
+        a.clock.t += 2.0
+        a.step()  # the flash is over: nothing of gazebox's is on screen
+        a.keys.put(("esc", a.clock.t))
+        a.step()
+        second.let_go()
+        text_arrives(a)
+        record = latest_selection()
+        assert record["enrichment"] == {"status": "done"}
+        assert record["text_lines"] == ["Export report", "Quarterly invoice total"]
+    finally:
+        second.let_go()
+        let_claude_answer()
+
+
+def test_with_snap_claude_s_answer_leaves_a_clipboard_alone_that_is_no_longer_gazebox_s(monkeypatch, qt_app, model):
+    """Claude takes seconds. Someone who has copied something of their own in that time is at work elsewhere:
+    the target becomes the selection, and their clipboard stays theirs, through the taps and the Esc as well."""
+    a = make_app(monkeypatch, qt_app, model, snap=True, collect=Reader(found()), pin_s=20.0, warp=True)
+    _, let_claude_answer = asked(monkeypatch, CANDIDATES)
+    region = select_region(a, monkeypatch)
+    read_screen(a)
+    assert a.state.status == app_mod.LOOKING_TEXT
+    clipboard = copy_text("the user's own words, copied while Claude was looking")
+    let_claude_answer()
+    answer_arrives(a)
+    target = latest_selection()
+    assert target["kind"] == "target" and target["label"] == "Run button"  # the selection is the target all the same
+    assert clipboard.text() == "the user's own words, copied while Claude was looking"
+    assert a.state.status == "your clipboard was left alone · tap = next · Esc = whole region"
+    assert a.state.pin is not None and len(a.moved) == 1  # marked, and pointed at: the pointer had not moved yet
+    tap(a)
+    assert latest_selection()["label"] == "Stop button"
+    assert clipboard.text() == "the user's own words, copied while Claude was looking"
+    a.keys.put(("esc", a.clock.t))
+    a.step()
+    assert latest_selection()["kind"] == "region" and latest_selection()["rect"] == region
+    assert clipboard.text() == "the user's own words, copied while Claude was looking"
+    assert a.state.status.startswith("Whole region; your clipboard was left alone")
+
+
+def test_with_snap_a_clipboard_that_is_still_gazebox_s_follows_each_candidate_and_the_region(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, snap=True, collect=Reader(found()), pin_s=20.0)
+    _, let_claude_answer = asked(monkeypatch, CANDIDATES)
+    select_region(a, monkeypatch)
+    read_screen(a)
+    let_claude_answer()
+    answer_arrives(a)
+    assert clipboard_size() == (80, 40) and a.state.status == app_mod.REVIEW_TEXT
+    tap(a)
+    assert clipboard_size() == (60, 30) and a.state.status == app_mod.REVIEW_TEXT
+    a.keys.put(("esc", a.clock.t))
+    a.step()
+    assert clipboard_size() == (2 * a.box_wh[0], 2 * a.box_wh[1]) and a.state.status == "Region copied · marked"
 
 
 # ---- the overlay draws the name ----------------------------------------------------------

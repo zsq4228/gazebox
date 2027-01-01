@@ -327,6 +327,26 @@ def test_launcher_finds_gazebox_through_the_recorded_python(tmp_path, gazebox_ho
     assert "No gaze selection yet" in result.content[0].text
 
 
+def test_the_data_folder_and_the_recorded_python_are_made_for_the_user_alone(gazebox_home):
+    """The folder holds pictures of the user's screen, and the launcher runs whatever the file names."""
+    import stat
+
+    before = os.umask(0o022)  # what macOS starts a shell with
+    try:
+        config.record_python()
+    finally:
+        os.umask(before)
+    assert stat.S_IMODE(gazebox_home.stat().st_mode) == 0o700
+    assert stat.S_IMODE(config.python_path_file().stat().st_mode) == 0o600
+    assert config.python_path_file().read_text().strip() == sys.executable
+    # A folder that was there already is as the user has it, and stays so.
+    gazebox_home.chmod(0o750)
+    config.python_path_file().unlink()
+    config.record_python()
+    assert stat.S_IMODE(gazebox_home.stat().st_mode) == 0o750
+    assert stat.S_IMODE(config.python_path_file().stat().st_mode) == 0o600
+
+
 def test_launcher_says_what_to_do_when_gazebox_is_missing(tmp_path):
     # The launcher looks in these two folders last, whatever HOME and PATH it is given. With a gazebox in
     # one of them it is not missing, and the launcher would start that one's server and wait on it.

@@ -114,6 +114,51 @@ def test_api_errors_become_snap_errors():
         find_candidates(image(), "claude-opus-5-5", client=unauthorized)
 
 
+def test_the_client_gives_claude_half_a_minute_and_one_more_try(monkeypatch):
+    """The SDK's own defaults are ten minutes and two more tries. "Claude is looking…" would stay up that long
+    over a connection that has stalled, with the selection's record saying that more is on its way."""
+    import anthropic
+
+    made = []
+
+    class Client:
+        def __init__(self, **options):
+            made.append(options)
+            self.beta = self.messages = self
+
+        def create(self, **kwargs):
+            return httpx_response_of(message(json.dumps({"candidates": []})))
+
+    def httpx_response_of(body):
+        return anthropic.types.beta.BetaMessage.model_validate(body)
+
+    monkeypatch.setattr(anthropic, "Anthropic", Client)
+    assert find_candidates(image(), "claude-opus-5-5") == []
+    (options,) = made
+    assert options["max_retries"] == snap.RETRIES == 1
+    timeout = options["timeout"]
+    assert timeout.read == snap.ANSWER_WITHIN_S == 30.0 and timeout.connect == 5.0
+    # The real client takes those options as they are.
+    monkeypatch.undo()
+    real = anthropic.Anthropic(api_key="test-key", **options)
+    assert real.timeout.read == 30.0 and real.max_retries == 1
+
+
+def test_an_answer_that_does_not_come_in_time_says_so():
+    def stalled(request: httpx.Request):
+        raise httpx.ReadTimeout("no answer", request=request)
+
+    with pytest.raises(snap.SnapError) as e:
+        find_candidates(image(), "claude-opus-5-5", client=fake_client(stalled))
+    assert str(e.value) == "Claude did not answer within 30 s. Select again to ask once more."
+
+    def unreachable(request: httpx.Request):
+        raise httpx.ConnectError("no route", request=request)
+
+    with pytest.raises(snap.SnapError, match="could not reach the Claude API"):
+        find_candidates(image(), "claude-opus-5-5", client=fake_client(unreachable))
+
+
 class NoCredentials:
     """Stands in for a client with no key and no login: the SDK refuses before it sends anything."""
 

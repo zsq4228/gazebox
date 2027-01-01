@@ -10,7 +10,7 @@ gazebox runs on macOS 13 or later on Apple silicon. It no longer needs the Acces
 
 ### Added
 
-- `gazebox` with no command takes a new Mac from nothing to running. It goes through the Camera permission, the face model, the calibration, Input Monitoring, a test of the key and Screen Recording, names the app macOS gives each permission to and, for Input Monitoring and Screen Recording, opens the right page of System Settings. `s` and Enter skips a step, `q` and Enter quits, and the next `gazebox` carries on from there. `gazebox setup` does the same, and also says what is in place and tries the key.
+- `gazebox` with no command takes a new Mac from nothing to running. It goes through the Camera permission, the face model, the calibration, Input Monitoring, a test of the key and Screen Recording, names the app macOS gives each permission to and, for Input Monitoring and Screen Recording, opens the right page of System Settings. `s` and Enter skips a step, `q` and Enter quits, and the next `gazebox` carries on from there. `gazebox setup` does the same, and also says what is in place and tries the key. Where there is no terminal to answer in, as when an agent runs it, `gazebox` says what is missing and asks macOS for nothing.
 - Skydive mode needs no flag. While the Skydive app is running, each selection stays marked, and gazebox notices by itself when Skydive starts or quits. `--mode auto`, `skydive` or `plain` sets it, as does `mode` in the config file or Skydive mode in the menu.
 - Each selection says what it is. Besides the crop it keeps a scaled-down picture of the whole screen, the app and window, the URL or file, the control under your gaze when one is clearly ahead, and the text in the box. All of it is read on your Mac. Control names, the URL and the file need the Accessibility permission, which is optional. `--no-context` keeps the crop alone.
 - When it is clear which control you looked at, the selection becomes that control. The marker closes onto it and its tag names it, as in `gazebox: this = Export report`. `--no-snap-elements` keeps the box.
@@ -36,14 +36,15 @@ gazebox runs on macOS 13 or later on Apple silicon. It no longer needs the Acces
 - The box is no longer square. Its width and height each come from the error that calibration measured on that axis, so that the box holds what you look at about 95% of the time. It is usually taller than wide. Each side stays between 160 px and 0.6 of the screen's height. Before, it was a square of three times the error.
 - The box waits for your gaze to settle and then jumps there, and a release captures the box you saw. It stays still under a still gaze, also when the signal is jittery. Before, it trailed behind your gaze. `--box-follow drag` brings that back.
 - Calibration fits all 17 dots and tests every one of them with a model fitted on the others. Before, 13 were fitted and 4 tested. Frames in which the eyes were plainly elsewhere are dropped, and a dot that got too few frames is shown once more.
-- With `--snap`, the first candidate is taken at once. A tap takes the next one and Esc goes back to the whole region. Before, you waited 2 seconds to accept. Claude is only asked when gazebox could not name a control itself.
+- With `--snap`, the first candidate is taken at once. A tap takes the next one and Esc goes back to the whole region. Before, you waited 2 seconds to accept. Claude is only asked when gazebox could not name a control itself. It gets 30 seconds to answer, and a request that was cancelled no longer holds up the next one, or gazebox when it quits. When you have copied something else while Claude was looking, your clipboard is left alone.
 - The marker has a thicker line and a larger tag, and both grow on a larger screen. For Skydive it stays up to 60 seconds, not 20. It also goes when what it frames scrolls away or changes.
 - Esc no longer clears the marker. A tap of the key does. Esc still cancels a hold, goes back to the whole region while candidates are on screen, and skips the dot.
 - `--warp` never moves the pointer while selections are marked for Skydive. It works without the Accessibility permission.
-- A hold longer than 15 seconds is dropped, and so is a hold during which another key is pressed, so that typing with right Option is not taken for a selection. `--no-chord-cancel` turns the second off.
+- A hold longer than 15 seconds is dropped, and so is a hold during which another key is pressed, so that typing with right Option is not taken for a selection. The overlay says which of the two it was. `--no-chord-cancel` turns the second off, and `--max-hold` moves the limit or, with 0, takes it away. In the config file these are `chord_cancel` and `max_hold_seconds`.
 - `gazebox doctor` only reads. It no longer downloads the face model; `gazebox` does, with a progress line and a check of the file.
 - `gazebox skydive` prints a new text for Skydive's Custom instructions. Paste it again; the old one still works.
 - A second `gazebox` says that one is already running and exits.
+- The data folder is made for your user alone when gazebox creates it. One that is there already keeps its permissions.
 
 ### Fixed
 

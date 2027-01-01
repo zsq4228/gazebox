@@ -31,6 +31,10 @@ FLAGS = {
     "effort": "--effort",
     "warp": "--warp / --no-warp",
     "recenter": "--recenter",
+    "double_tap_seconds": "--double-tap",
+    "posture_threshold": "--posture-threshold",
+    "chord_cancel": "--chord-cancel / --no-chord-cancel",
+    "max_hold_seconds": "--max-hold",
     "box_follow": "--box-follow",
     "box_coverage": "--box-coverage",
     "trace": "--trace / --no-trace",
@@ -99,10 +103,19 @@ def build_parser(defaults: config.Settings, in_file: dict) -> argparse.ArgumentP
         "behind, and you get the spot your gaze settled on, a little ahead of that box",
     )
     run.add_argument(
-        "--no-chord-cancel",
-        action="store_true",
-        help="keep a hold going when another key is pressed (normally it is dropped, "
-        "so that typing with the key is not taken for a selection)",
+        "--chord-cancel",
+        action=switch,
+        default=defaults.chord_cancel,
+        help="drop a hold when another key is pressed during it, so that typing with the key is not taken for a "
+        "selection. --no-chord-cancel keeps such a hold going",
+    )
+    run.add_argument(
+        "--max-hold",
+        type=float,
+        default=defaults.max_hold_s,
+        metavar="SECONDS",
+        help="a hold longer than this is dropped, in case macOS lost the key coming up "
+        f"(default {defaults.max_hold_s:g}); 0 is no limit",
     )
     run.add_argument(
         "--recenter",
@@ -277,6 +290,8 @@ def run_settings(parser: argparse.ArgumentParser, args: argparse.Namespace, defa
         parser.error("--box-coverage must be between 0 and 1, for example 0.95")
     if not 0.0 < args.box_max_frac <= 1.0:
         parser.error("--box-max-frac must be above 0 and at most 1, for example 0.6")
+    if not config.max_hold_ok(args.max_hold):
+        parser.error(f"--max-hold must be 0, for no limit, or {config.MIN_MAX_HOLD_S:g} second and more, for example 30")
     if not config.marker_scale_ok(args.marker_scale):
         low, high = config.MARKER_SCALES
         parser.error(f"--marker-scale must be from {low:g} to {high:g}, for example 1.5")
@@ -295,7 +310,8 @@ def run_settings(parser: argparse.ArgumentParser, args: argparse.Namespace, defa
         recenter=args.recenter,
         double_tap_s=max(0.0, args.double_tap),
         posture_threshold=max(0.0, args.posture_threshold),
-        chord_cancel=not args.no_chord_cancel,
+        chord_cancel=args.chord_cancel,
+        max_hold_s=float(args.max_hold),
         show_gaze=args.show_gaze,
         warp=args.warp,
         # Left out, the marker time stays open: it goes by whether selections are marked for Skydive.

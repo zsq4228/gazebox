@@ -46,14 +46,22 @@ STEPS = ("platform", "camera", "face_model", "calibration", "input_monitoring", 
 REQUIRED_PERMISSIONS = ("camera", "input_monitoring", "screen_recording")
 PERMISSION_TITLES = {name: pane[1] for name, pane in permissions.PANES.items()}
 PERMISSION_TITLES["screen_recording"] = "Screen Recording"  # the page's own title is longer; see settings_path()
-# One or two lines each: what the permission is for.
+# One or two lines each: what the permission is for. Screen Recording's goes by the settings: see
+# permission_purpose().
 PERMISSION_PURPOSE = {
     "camera": "gazebox follows your gaze with the camera. The pictures are worked on in memory on this Mac "
     "and are never stored or sent anywhere.",
     "input_monitoring": "gazebox notices the hold key with it while another app is in front. It looks for that "
     "key and Esc, and keeps no record of any key.",
-    "screen_recording": "gazebox captures the region you select with it. Without it a capture shows only the "
-    "desktop picture.",
+}
+# What the walk-through calls each step that can be missing, where it lists them.
+STEP_NAMES = {
+    "camera": "the Camera permission",
+    "face_model": "the face model",
+    "calibration": "a calibration",
+    "input_monitoring": "the Input Monitoring permission",
+    "key_test": "a test of the hold key",
+    "screen_recording": "the Screen Recording permission",
 }
 SKIPPED = {
     "camera": "Skipped. Without the camera there is no gaze to follow.",
@@ -68,6 +76,26 @@ ASK = "(s skips this step, q quits)"
 STOPPED = "Stopped. Run `gazebox` again and it carries on from here."
 # What request_permission() says came of a request, besides GRANTED and None.
 ASKED = "asked"
+
+
+def permission_purpose(name: str, settings: config.Settings) -> str:
+    """What a permission is for, in the lines the walk-through says before the user decides on it.
+
+    For Screen Recording that is all gazebox does with it under these
+    settings. With context on, as it is unless switched off, a picture of
+    the whole screen is kept with every selection, and this is the moment
+    to say so: the start-up text that says it comes after the permission.
+    """
+    if name != "screen_recording":
+        return PERMISSION_PURPOSE[name]
+    captured = "the region you select with it"
+    if settings.context:
+        captured += " and, unless you start it with --no-context, a picture of the whole screen at that moment"
+    return (
+        f"gazebox captures {captured}. What it captures is kept in {config.selections_dir()}. While a selection "
+        "is marked it also looks at the part of the screen inside the marker, and keeps nothing of that. "
+        "Without it a capture shows only the desktop picture."
+    )
 
 
 # ---- the pid file -----------------------------------------------------------------
@@ -769,7 +797,7 @@ def screen_recording_now() -> str:
     """
     try:
         cmd = [sys.executable, "-m", "gazebox", "doctor", "--json", "--skip-camera"]
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=config.child_cwd())
         return str(json.loads(done.stdout)["screen_recording"])
     except Exception:
         return permissions.screen_recording()
@@ -788,7 +816,7 @@ def calibrate_in_child(camera_index: int) -> int:
     cmd = [sys.executable, "-m", "gazebox", "calibrate", "--camera", str(camera_index)]
     try:
         sys.stdout.flush()  # what was said so far goes out before what the child prints
-        return subprocess.run(cmd).returncode
+        return subprocess.run(cmd, cwd=config.child_cwd()).returncode
     except OSError as e:
         print(f"The calibration could not be started ({e}).")
         return 1
@@ -832,16 +860,20 @@ class System:
         return screen_recording_now()
 
 
+def terminal_there() -> bool:
+    """Whether there is a terminal to answer in. There is none when an agent runs gazebox from its own shell."""
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
 def ask_terminal(prompt: str) -> str:
     """One answer typed in the terminal: "" (Enter: go on), "s" (skip the step) or "q" (quit).
 
     With no terminal to type in there is nobody to wait for, and that is "q".
     """
-    try:
-        interactive = sys.stdin is not None and sys.stdin.isatty()
-    except (AttributeError, ValueError):
-        interactive = False
-    if not interactive:
+    if not terminal_there():
         print(f"{prompt}\nThere is no terminal to answer in. Run `gazebox` in a terminal window.")
         return "q"
     try:
@@ -873,6 +905,9 @@ class Walk:
         self.settings = settings
         self.system = system or System(settings)
         self.say, self.ask = say, ask
+        # Whether anybody is there to answer. Asked before the first step that does something to
+        # the machine. Questions that go to the terminal need one; other ways of asking answer.
+        self.answered = terminal_there if ask is ask_terminal else (lambda: True)
         # `gazebox setup`: say what is in place as well, and try the key even
         # when its permission was on already.
         self.thorough = thorough
@@ -930,6 +965,16 @@ class Walk:
                     self.say("Everything is in place. Starting gazebox.")
                 return True
             step, action = todo
+            if step != "platform" and not self.answered():
+                # Every step from here asks macOS for something, opens a window or a page, or
+                # downloads, and then waits for an answer. With nobody to give one, none of it is
+                # done: a request would use up the one prompt macOS shows for this app.
+                needed = ", ".join(STEP_NAMES[name] for name in unmet(report) if name in STEP_NAMES)
+                self.say(
+                    f"gazebox still needs {needed}, and there is no terminal here to answer in. "
+                    "Run `gazebox` in a terminal window."
+                )
+                return False
             self.did_something = True
             answer = getattr(self, f"_{step}")(report, action)
             if answer == "q":
@@ -966,7 +1011,7 @@ class Walk:
         if name not in self.introduced:
             self.introduced.add(name)
             self.say(
-                f"\n{title}: {PERMISSION_PURPOSE[name]}\n"
+                f"\n{title}: {permission_purpose(name, self.settings)}\n"
                 f"macOS gives it to {host}, the app gazebox was started from."
             )
         if name == "screen_recording":

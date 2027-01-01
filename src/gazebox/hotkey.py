@@ -66,7 +66,7 @@ class HoldTapMachine:
         self.review_timeout = review_timeout
         # A hold this long is dropped. Key-ups do get lost (pynput reports the
         # release of right Option as a press while left Option is down), and the
-        # box must not follow the eyes for ever.
+        # box must not follow the eyes for ever. 0 means no limit.
         self.max_hold = max_hold
         # Two taps whose key-downs are no further apart than this are a double
         # tap. 0 means there are no double taps.
@@ -148,7 +148,7 @@ class HoldTapMachine:
 
     def tick(self, t: float) -> list[Action]:
         if self.state is State.HOLDING:
-            if t - self.press_t >= self.max_hold:
+            if self.max_hold > 0 and t - self.press_t >= self.max_hold:
                 return self._drop()
             if not self._started and t - self.press_t >= self.min_hold:
                 self._started = True

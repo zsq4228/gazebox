@@ -16,7 +16,7 @@ import pytest
 from conftest import SCREEN, synthetic_features
 from gaze_scenarios import KEY_DOWN, KEY_FIRST, LEAVE_300, SCENARIOS, STEP_S
 from gazebox import app as app_mod
-from gazebox import config, trace
+from gazebox import capture, config, trace
 from gazebox.model import GazeModel
 from gazebox.selection import Rect, latest_selection
 from gazebox.snap import Candidate
@@ -165,6 +165,13 @@ def make_app(
     frame[:, :, 1] = 120
     shown = types.SimpleNamespace(frame=frame)
     monkeypatch.setattr(app_mod, "grab_primary", lambda: shown.frame)
+
+    def grab_part(rect):
+        """The same screen as a grab of all of it shows, whatever stands in for that grab when the look is taken."""
+        whole = app_mod.grab_primary()
+        return capture.crop(whole, rect, whole.shape[1] / screen_w)
+
+    monkeypatch.setattr(app_mod, "grab_part", grab_part)
     if candidates is not None:
         import gazebox.snap
 
@@ -299,6 +306,40 @@ def test_the_screenshot_is_of_the_primary_display_as_rgb(monkeypatch):
     frame = capture.grab_primary()
     assert frame.shape == (4, 6, 3) and frame.flags["C_CONTIGUOUS"]
     assert tuple(frame[0, 0]) == (30, 20, 10)  # red, green, blue of the primary display
+
+
+def test_a_part_of_the_primary_display_is_grabbed_by_itself_as_rgb(monkeypatch):
+    """A look under a marker needs what the marker frames and no more. Asking mss for that part alone spares
+    the copy and the reordering of every other pixel on the screen, twice a second and more."""
+    asked = []
+
+    class Grabber:
+        # All displays side by side, then the primary one, which here does not start at the origin.
+        monitors = [{}, {"left": 100, "top": 50, "width": 1440, "height": 900}]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def grab(self, area):
+            asked.append(dict(area))
+            shot = np.zeros((area["height"], area["width"], 4), dtype=np.uint8)
+            shot[...] = (10, 20, 30, 255)  # mss hands over BGRA
+            return shot
+
+    monkeypatch.setitem(sys.modules, "mss", types.SimpleNamespace(MSS=Grabber))
+    part = capture.grab_part(Rect(300, 200, 330, 120))
+    assert asked == [{"left": 400, "top": 250, "width": 330, "height": 120}]
+    assert part.shape == (120, 330, 3) and part.flags["C_CONTIGUOUS"] and tuple(part[0, 0]) == (30, 20, 10)
+    # What hangs over the edge of the display is left out, as it is when a part is cut from a grab of it all.
+    del asked[:]
+    assert capture.grab_part(Rect(1400, 880, 100, 100)).shape == (20, 40, 3)
+    assert asked == [{"left": 1500, "top": 930, "width": 40, "height": 20}]
+    with pytest.raises(ValueError):
+        capture.grab_part(Rect(1440, 0, 50, 50))  # nothing of it is on the display
+    assert len(asked) == 1
 
 
 def test_gaze_history_is_unfiltered(monkeypatch, qt_app, model):
@@ -528,6 +569,75 @@ def test_a_lost_key_up_does_not_leave_the_box_following_the_eyes(monkeypatch, qt
     a.step()
     assert a.state.box is None and not a.machine.selecting
     assert shots == [] and latest_selection() is None
+
+
+def test_a_hold_that_another_key_dropped_says_so_where_the_box_was(monkeypatch, qt_app, model, capsys):
+    """The box is up, a letter is typed, and the box is gone. Without a word nobody can tell that from a
+    selection that failed."""
+    a = make_app(monkeypatch, qt_app, model, hotkey="right_option")
+    look_and_hold(a, 400.0, 400.0)
+    capsys.readouterr()
+    a.keys.put(("other", a.clock.t))
+    a.step()
+    assert a.state.box is None and a.state.status == "Another key was pressed, so nothing was selected"
+    out = capsys.readouterr().out
+    # The terminal has the reason and the switch, on the command line and in the config file.
+    assert "typing with [right_option] is not taken for a selection" in out
+    assert "--no-chord-cancel" in out and "chord_cancel = false" in out
+    assert "chord_cancel" in {key.name for key in config.CONFIG_KEYS}
+    # It stays as long as a notice, and the key coming up changes nothing.
+    a.keys.put(("up", a.clock.t + 0.2))
+    a.clock.t += app_mod.NOTICE_S - 0.1
+    a.step()
+    assert a.state.status == "Another key was pressed, so nothing was selected" and latest_selection() is None
+    a.clock.t += 0.2
+    a.step()
+    assert a.state.status == ""
+
+    # The next time the overlay says it again; the terminal has said it.
+    a.clock.t += 3.0
+    look_and_hold(a, 400.0, 400.0)
+    a.keys.put(("other", a.clock.t))
+    a.step()
+    assert a.state.status == "Another key was pressed, so nothing was selected"
+    assert capsys.readouterr().out == ""
+
+
+def test_a_chord_before_the_box_is_up_is_typing_and_gets_no_notice(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model)
+    a.machine.min_hold = 0.18
+    capsys.readouterr()
+    a.keys.put(("down", a.clock.t))
+    a.keys.put(("other", a.clock.t + 0.04))
+    a.keys.put(("up", a.clock.t + 0.09))
+    a.clock.t += 0.1
+    a.step()
+    assert a.state.status == "" and capsys.readouterr().out == ""
+
+
+def test_a_hold_that_went_on_too_long_says_so_and_names_the_limit(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model)
+    look_and_hold(a, 400.0, 400.0)
+    capsys.readouterr()
+    a.clock.t += a.settings.max_hold_s
+    a.step()
+    assert a.state.box is None
+    assert a.state.status == "Held for over 15 s, so nothing was selected. Let go and hold again."
+    out = capsys.readouterr().out
+    assert "A hold longer than 15 s is dropped" in out and "--max-hold" in out and "max_hold_seconds" in out
+    assert "max_hold_seconds" in {key.name for key in config.CONFIG_KEYS}
+
+
+def test_with_no_limit_a_long_hold_is_a_selection_like_any_other(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, max_hold_s=0.0)
+    look_and_hold(a, 400.0, 400.0)
+    a.clock.t += 60.0
+    for i in range(31):  # the eyes are still there a minute on
+        a.tracker.q.put((a.clock.t - 1.0 + i / 30, synthetic_features(400.0, 400.0)))
+    a.step()
+    assert a.state.box is not None and a.machine.selecting
+    release(a, monkeypatch)
+    assert latest_selection()["kind"] == "region"
 
 
 def test_no_gaze_gets_a_hint_after_a_moment_and_no_capture(monkeypatch, qt_app, model, capsys):
@@ -965,6 +1075,28 @@ def test_the_marker_goes_once_what_it_framed_has_been_replaced_and_the_new_pictu
     a.shown.frame = picture(a, 3)
     pass_time(a, 1.5)
     assert a.state.pin is None and capsys.readouterr().out == ""
+
+
+def test_a_look_under_a_marker_grabs_what_the_marker_frames_and_not_the_whole_screen(monkeypatch, qt_app, model):
+    from gazebox.selection import marker_inside
+
+    a = make_app(monkeypatch, qt_app, model, mode="skydive")
+    rect = mark(a, monkeypatch)
+    parts = []
+    whole = a.shown.frame
+
+    def grab_part(part):
+        parts.append(part)
+        return capture.crop(whole, part, 2.0)
+
+    monkeypatch.setattr(app_mod, "grab_part", grab_part)
+    monkeypatch.setattr(app_mod, "grab_primary", lambda: pytest.fail("a look grabbed the whole screen"))
+    pass_time(a, 5.0, each=0.1)
+    assert a.state.pin.as_list() == rect  # what was grabbed is what the selection's screenshot shows there
+    # Every look asked for the inside of the frame, where nothing of the marker is painted, and for no more.
+    inside = marker_inside(a.state.pin, a.screen_w, a.screen_h, a.settings.marker_scale)
+    assert len(parts) >= 8 and all(part == inside for part in parts)
+    assert inside.w < rect[2] and inside.h < rect[3]
 
 
 def test_the_marker_never_goes_in_its_first_second_and_a_half(monkeypatch, qt_app, model):
@@ -2879,6 +3011,69 @@ def test_ctrl_c_in_the_terminal_ends_the_event_loop(monkeypatch, qt_app, model, 
     assert "Ctrl+C to quit." in capsys.readouterr().out
 
 
+def test_quitting_gives_ctrl_c_back_to_whoever_had_it(monkeypatch, qt_app, model):
+    """While the app runs, Ctrl+C asks Qt to quit. Once it has quit that would do nothing, and whatever is
+    still finishing could not be interrupted at all."""
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    before = signal.getsignal(signal.SIGINT)
+    try:
+        a.start()
+        a.timer.stop()
+        assert signal.getsignal(signal.SIGINT) is not before
+        a.shutdown()
+        assert signal.getsignal(signal.SIGINT) is before
+    finally:
+        signal.signal(signal.SIGINT, before)
+    # An app that was never started has taken nothing, and gives nothing back.
+    b = make_app(monkeypatch, qt_app, model, recenter="off")
+    took = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        b.shutdown()
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGINT, took)
+
+
+def test_a_call_to_claude_holds_up_neither_the_next_call_nor_the_end_of_the_process(monkeypatch, qt_app, model):
+    """A request that is out cannot be stopped. On a pool of one thread the next selection's request would
+    wait behind one that was cancelled, with "Claude is looking…" up all the while, and Python waits for a
+    pool's threads before it exits. Each call has a daemon thread of its own."""
+    import threading
+
+    import gazebox.snap
+
+    first_may_answer, threads, started = threading.Event(), [], []
+
+    def find(rgb, model_name, effort):
+        threads.append(threading.current_thread())
+        started.append(len(started) + 1)
+        if started[-1] == 1:
+            assert first_may_answer.wait(10), "nobody let the first call go"
+        return []
+
+    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=[])
+    monkeypatch.setattr(gazebox.snap, "find_candidates", find)
+    try:
+        select_region(a, monkeypatch)
+        first = a.pending
+        a.keys.put(("esc", a.clock.t))  # cancelled; the request is still out
+        a.step()
+        a.clock.t += 1.0
+        select_region(a, monkeypatch, fx=0.6)
+        second = a.pending
+        assert second is not first
+        assert second.result(timeout=5) == [] and not first.done()  # answered while the first is still out
+        assert len(threads) == 2 and all(thread.daemon for thread in threads)
+        a.step()
+        assert a.state.status.startswith("No clear target; region kept")
+    finally:
+        first_may_answer.set()
+    assert first.result(timeout=5) == []
+    a.shutdown()
+    with pytest.raises(RuntimeError):
+        a.executor.submit(find, None, "", "")  # nothing is started once gazebox is quitting
+
+
 def test_the_app_listens_with_the_listener_the_settings_name(monkeypatch, qt_app, model):
     assert make_app(monkeypatch, qt_app, model).listener.backend == "pynput"
     a = make_app(monkeypatch, qt_app, model, hotkey="f13", hotkey_backend="quartz")
@@ -2906,6 +3101,92 @@ def test_a_key_that_is_not_heard_is_said_once_in_the_terminal_and_shown_on_the_o
     assert a.state.status.startswith("gazebox cannot see the hold key")
     wait(a, 1.0)
     assert a.state.status == "" and capsys.readouterr().out == ""
+
+
+DOT_LINE = "Look at the dot in the middle of the screen and tap [alt_r]"
+
+
+@pytest.mark.parametrize("mode", ["plain", "skydive"])
+def test_start_up_says_that_each_selection_is_copied(monkeypatch, qt_app, model, capsys, mode):
+    """Whatever the clipboard held is replaced by every selection, in Skydive mode as in any other, and the
+    text that lists what is kept of a selection is where someone would look for that."""
+    a = make_app(monkeypatch, qt_app, model, recenter="off", mode=mode)
+    start_app(a, monkeypatch)
+    out = capsys.readouterr().out
+    assert "Hold [alt_r] while looking at something, release to select. Each selection is copied to the clipboard.\n" in out
+    copied = QtWidgets.QApplication.clipboard()
+    copied.setText("Invoice 4471")
+    select_region(a, monkeypatch)
+    assert copied.text() == "" and clipboard_size() == (2 * a.box_wh[0], 2 * a.box_wh[1])
+
+
+def test_start_up_promises_the_dot_only_when_it_puts_one_up(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model)
+    start_app(a, monkeypatch)
+    assert DOT_LINE in capsys.readouterr().out and a.state.dot == dot_of(a)
+    # With the key not heard there is no dot, and no line that says there is one.
+    a = make_app(monkeypatch, qt_app, model)
+    a.listener.problem = NO_INPUT_MONITORING
+    start_app(a, monkeypatch)
+    assert DOT_LINE not in capsys.readouterr().out and a.state.dot is None
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    assert DOT_LINE not in capsys.readouterr().out and a.state.dot is None
+
+
+def test_once_the_key_is_heard_with_a_tap_the_notice_goes_and_the_dot_that_start_up_held_back_comes(
+    monkeypatch, qt_app, model, capsys
+):
+    """Input Monitoring can read as off while the key comes through all the same, by way of Accessibility.
+    Start-up then holds the dot back, since a tap could not be counted on, and the first tap shows that it can."""
+    a = make_app(monkeypatch, qt_app, model)
+    a.listener.problem = NO_INPUT_MONITORING
+    start_app(a, monkeypatch)
+    capsys.readouterr()
+    assert a.state.status.startswith("gazebox cannot see the hold key")
+    wait(a, 1.0)
+    tap(a)
+    # The notice is taken back at once, and does not sit out its eight seconds over a key that works.
+    assert a.listener.problem is None and a.status_text.startswith("Ready")
+    assert not a.state.status.startswith("gazebox cannot see the hold key")
+    assert a.state.dot == dot_of(a) and a.state.dot_text == app_mod.RECENTER_INVITE and a.recentering is None
+    out = capsys.readouterr().out
+    assert "[alt_r] is heard." in out and DOT_LINE in out
+    # The dot is the one from start-up: it waits for a tap, measures on that tap, and is offered once.
+    tap(a)
+    assert a.recentering is not None and a.state.dot_text == app_mod.RECENTER_PROMPT
+    a.keys.put(("esc", a.clock.t))
+    a.step()
+    wait(a, 1.0)
+    tap(a)
+    assert a.state.dot is None and capsys.readouterr().out == ""
+
+
+def test_a_key_first_heard_with_a_hold_makes_a_selection_and_the_dot_is_left_to_a_double_tap(
+    monkeypatch, qt_app, model, capsys
+):
+    a = make_app(monkeypatch, qt_app, model)
+    a.listener.problem = NO_INPUT_MONITORING
+    start_app(a, monkeypatch)
+    capsys.readouterr()
+    look_and_hold(a, 500, 400)
+    assert a.state.box is not None and not a.state.status.startswith("gazebox cannot see")
+    release(a, monkeypatch)
+    assert latest_selection()["kind"] == "region" and a.state.dot is None
+    wait(a, 3.0)
+    tap(a)
+    assert a.state.dot is None  # somebody at work is not shown a dot they did not ask for
+    assert DOT_LINE not in capsys.readouterr().out
+
+
+def test_with_the_dot_switched_off_a_key_that_turns_out_to_be_heard_brings_none(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    a.listener.problem = NO_INPUT_MONITORING
+    start_app(a, monkeypatch)
+    wait(a, 1.0)
+    capsys.readouterr()
+    tap(a)
+    assert a.state.dot is None and a.state.status == "" and capsys.readouterr().out == ""
 
 
 def test_secure_keyboard_entry_is_said_at_start_and_nothing_is_held_back_for_it(monkeypatch, qt_app, model, capsys):
@@ -3364,6 +3645,46 @@ def test_a_hold_while_paused_says_so_and_captures_nothing(monkeypatch, qt_app, m
     assert capsys.readouterr().out == app_mod.PAUSED_TEXT + "\n"
 
 
+@pytest.mark.parametrize("state", ["paused", "calibrating", "camera error"])
+def test_a_double_tap_with_no_camera_says_why_and_puts_no_dot_up(monkeypatch, qt_app, model, capsys, state):
+    """The dot would sit there for its eight seconds with the camera off, and then blame a face that is not
+    in view. A hold in the same state names the real reason, and so does this."""
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    if state == "paused":
+        a.toggle_pause()
+        reason = app_mod.PAUSED_TEXT
+    elif state == "calibrating":
+        monkeypatch.setattr(app_mod.subprocess, "Popen", lambda cmd, **options: Child(cmd, **options))
+        a.recalibrate()
+        reason = app_mod.CALIBRATING_TEXT
+    else:
+        a.tracker.error = "Camera access is off for Terminal.\nTurn it on in System Settings."
+        a.step()
+        reason = "Camera access is off for Terminal."
+    capsys.readouterr()
+    double_tap(a)
+    assert a.state.dot is None and a.recentering is None and a.state.status == reason
+    assert capsys.readouterr().out == reason + "\n"
+    wait(a, 9.0)  # longer than a dot waits for a face
+    assert "No face in view" not in capsys.readouterr().out and a.state.dot is None
+
+
+def test_recentre_from_the_menu_with_a_camera_that_does_not_work_says_so_and_puts_no_dot_up(
+    monkeypatch, qt_app, model, capsys
+):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(a, monkeypatch)
+    a.tracker.error = "Camera access is off for Terminal.\nTurn it on in System Settings."
+    a.step()
+    wait(a, 1.0)
+    capsys.readouterr()
+    a.recentre()
+    assert a.state.dot is None and not a.invite_until
+    assert a.state.status == "Camera access is off for Terminal."
+    assert capsys.readouterr().out == "Camera access is off for Terminal.\nTurn it on in System Settings.\n"
+
+
 def test_pause_takes_down_whatever_is_on_screen(monkeypatch, qt_app, model):
     a = make_app(monkeypatch, qt_app, model, pin_s=20.0, recenter="off")
     start_app(a, monkeypatch)
@@ -3459,8 +3780,8 @@ def test_recentre_says_why_it_cannot_when_paused_or_when_the_key_is_not_heard(mo
 class Child:
     """Stands in for the `gazebox calibrate` process."""
 
-    def __init__(self, cmd):
-        self.cmd, self.returncode, self.terminated = cmd, None, False
+    def __init__(self, cmd, **options):
+        self.cmd, self.options, self.returncode, self.terminated = cmd, options, None, False
 
     def poll(self):
         return self.returncode
@@ -3472,7 +3793,9 @@ class Child:
 @pytest.fixture
 def children(monkeypatch):
     started = []
-    monkeypatch.setattr(app_mod.subprocess, "Popen", lambda cmd: started.append(Child(cmd)) or started[-1])
+    monkeypatch.setattr(
+        app_mod.subprocess, "Popen", lambda cmd, **options: started.append(Child(cmd, **options)) or started[-1]
+    )
     return started
 
 
@@ -3488,6 +3811,8 @@ def test_recalibrate_runs_gazebox_calibrate_with_tracking_paused_and_takes_up_th
     a.recalibrate()
     [child] = children
     assert child.cmd == [sys.executable, "-m", "gazebox", "calibrate", "--camera", "1"]
+    # Started in gazebox's own folder, and not in whatever project the terminal happens to be in.
+    assert child.options == {"cwd": config.child_cwd()}
     assert a.tracker.calls == ["start", "stop"]  # the calibration needs the camera
     assert a.paused and a.status_text == "Calibrating"
     assert capsys.readouterr().out == "Recalibrating: tracking is paused until the calibration window closes.\n"
@@ -3553,7 +3878,7 @@ def test_a_new_calibration_that_cannot_be_read_leaves_the_one_from_before(monkey
 
 
 def test_a_calibration_that_cannot_be_started_resumes_at_once(monkeypatch, qt_app, model, capsys):
-    def refuse(cmd):
+    def refuse(cmd, **options):
         raise OSError("cannot fork")
 
     monkeypatch.setattr(app_mod.subprocess, "Popen", refuse)
@@ -4062,6 +4387,38 @@ def test_in_plain_mode_warp_is_as_it_was(monkeypatch, qt_app, model, capsys):
     rect = select_region(a, monkeypatch)
     assert a.moved == [Rect(*rect).center] and a.state.status == "Region copied · pointer moved · marked"
     a.shutdown()
+
+
+def test_the_switch_in_the_menu_says_what_becomes_of_the_pointer_under_warp(monkeypatch, qt_app, model, capsys):
+    """Start-up promised that the pointer never moves while Skydive runs. Unticking Skydive mode takes that
+    back, with Skydive still running, so the line that says it is off says that too."""
+    a = make_app(monkeypatch, qt_app, model, warp=True)
+    a.mac.skydive_running = True
+    start_app(a, monkeypatch)
+    assert "never while Skydive is running" in capsys.readouterr().out
+    select_region(a, monkeypatch)
+    assert a.moved == []
+
+    a.set_skydive(False)
+    out = capsys.readouterr().out
+    assert "Skydive mode off: selections are not marked." in out
+    assert "The pointer moves to each selection from now on (--warp), also while Skydive is running." in out
+    a.clock.t += 2.0
+    select_region(a, monkeypatch, fx=0.6)
+    assert len(a.moved) == 1
+
+    a.set_skydive(True)
+    out = capsys.readouterr().out
+    assert "Skydive mode on" in out and "The pointer is not moved while it is on, even with --warp." in out
+    a.clock.t += 2.0
+    select_region(a, monkeypatch)
+    assert len(a.moved) == 1
+
+    # Without --warp there is no pointer to speak of.
+    b = make_app(monkeypatch, qt_app, model)
+    b.set_skydive(True)
+    b.set_skydive(False)
+    assert "pointer" not in capsys.readouterr().out
 
 
 def test_open_config_opens_the_file_the_way_gazebox_config_edit_does(monkeypatch, qt_app, model, capsys):

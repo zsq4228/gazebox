@@ -23,6 +23,13 @@ FALLBACK_MODELS = {
     "claude-fable-5-1",
 }
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+# How long Claude gets to answer, and how often the request is sent again when it fails in a
+# way that may pass. The SDK's own figures are ten minutes and twice: with those a connection
+# that stalls leaves "Claude is looking…" up, and the selection's record unfinished, for that long.
+# An answer takes a few seconds.
+ANSWER_WITHIN_S = 30.0
+CONNECT_WITHIN_S = 5.0
+RETRIES = 1
 
 SCHEMA = {
     "type": "object",
@@ -157,7 +164,9 @@ def find_candidates(
             f"the anthropic package is not installed. To get it: {config.install_command('anthropic')}"
         ) from e
 
-    client = client or anthropic.Anthropic()
+    client = client or anthropic.Anthropic(
+        timeout=anthropic.Timeout(ANSWER_WITHIN_S, connect=CONNECT_WITHIN_S), max_retries=RETRIES
+    )
     kwargs, factor = build_request(rgb, model, effort, hint)
     try:
         response = client.beta.messages.create(**kwargs)
@@ -172,6 +181,8 @@ def find_candidates(
         raise SnapError("Claude API rate limit hit, try again shortly") from e
     except anthropic.APIStatusError as e:
         raise SnapError(f"Claude API error {e.status_code}: {e.message}") from e
+    except anthropic.APITimeoutError as e:  # a kind of connection error, so it is caught first
+        raise SnapError(f"Claude did not answer within {ANSWER_WITHIN_S:.0f} s. Select again to ask once more.") from e
     except anthropic.APIConnectionError as e:
         raise SnapError("could not reach the Claude API") from e
 

@@ -538,6 +538,10 @@ def test_element_path_of_an_element_met_as_an_ancestor():
         ("http://localhost:8080/app/#/route?x=1", "http://localhost:8080/app/"),
         ("https://user:secret@example.com/private", "https://example.com/private"),
         ("https://[::1]:8443/x?y", "https://[::1]:8443/x"),
+        # A session id written into the path is as much a token as one in the query.
+        ("https://shop.example.com/cart;jsessionid=1A2B3C4D5E?x=1", "https://shop.example.com/cart"),
+        ("https://example.com/a;v=1/b;k=2;j=3", "https://example.com/a/b"),
+        ("https://en.example.org/wiki/Foo;bar", "https://en.example.org/wiki/Foo;bar"),  # a name, and not a parameter
         ("file:///Users/me/My%20Notes/invoice.txt", "file:///Users/me/My%20Notes/invoice.txt"),
         ("  https://example.com/a b  ", "https://example.com/a b"),
         ("about:blank", None),
@@ -1294,6 +1298,44 @@ def test_values_are_read_for_text_and_fields_only(mac):
     assert ax.count("AXValue", app.button) == 0 and ax.count("AXValue", app.window) == 0
 
 
+@pytest.mark.parametrize(
+    "value, kept",
+    [
+        ("accounts.example.com/reset?token=4f9c1e77aa21&email=me%40example.com", "accounts.example.com/reset"),
+        ("https://accounts.example.com/reset?token=4f9c1e77aa21", "https://accounts.example.com/reset"),
+        ("https://example.com/app/#/route?x=1", "https://example.com/app/"),
+        ("example.com/cart;jsessionid=1A2B?x=1", "example.com/cart"),
+        ("localhost:8080/admin?key=abc", "localhost:8080/admin"),
+        ("https://example.com/docs/page", "https://example.com/docs/page"),
+        # Anything that is not one address stays word for word.
+        ("refund amount 30.00", "refund amount 30.00"),
+        ("Is example.com/x?y=1 the page?", "Is example.com/x?y=1 the page?"),
+        ("What?", "What?"),
+        ("x.y?z:w", "x.y?z:w"),
+        ("total=a.b?c", "total=a.b?c"),
+        ("#1", "#1"),
+        ("", ""),
+        (1, 1),
+        (None, None),
+    ],
+)
+def test_a_value_that_is_a_web_address_loses_its_query_and_nothing_else_is_touched(value, kept):
+    assert context.address_without_query(value) == kept
+
+
+def test_the_address_field_of_a_browser_is_stored_without_the_query_the_url_is_stored_without(mac):
+    """The page's address is kept without its query, where session tokens and search terms live. A browser's
+    address field is a text field like any other, and its value is that same address with the query on it."""
+    full = "accounts.example.com/reset?token=4f9c1e77aa21&email=me%40example.com"
+    field = Element("AXTextField", [20, 52, 900, 30], title="Address and search bar", value=full)
+    bare = Element("AXTextField", [20, 100, 900, 30], value=full)  # no title: the value is its name
+    mac("ApplicationServices", FakeAX(Element("AXApplication", children=[field, bare], pid=APP_A)))
+    read = context.element_chain(APP_A, 30, 60)[0]
+    assert read["value"] == "accounts.example.com/reset"
+    named = context.element_chain(APP_A, 30, 110)[0]
+    assert named["value"] == "accounts.example.com/reset" and "token" not in context.describe(named)
+
+
 def test_a_long_value_is_cut(mac):
     text = Element("AXStaticText", [0, 0, 400, 300], value="x" * 5000)
     mac("ApplicationServices", FakeAX(Element("AXApplication", children=[text], pid=APP_A)))
@@ -1702,13 +1744,29 @@ def test_collect_without_an_image_does_no_text_recognition(mac):
     assert vision.requests == []
 
 
-def test_collect_without_vision_says_how_to_get_it(mac):
+def test_collect_without_vision_says_that_the_text_was_not_read_and_not_how_to_get_it(mac):
     helper_mac(mac, vision=False)
     record = context.collect(BELOW_BUTTON, CROP, b"\x89PNG", error_px=120)
     assert record["text_lines"] == []
-    assert record["skipped"] == {"ocr": f"Text recognition is not installed. Run: {context.ocr_install_command()}"}
+    assert record["skipped"] == {"ocr": "Text recognition is not installed."}
     assert record["skipped"]["ocr"] == context._NO_OCR
     assert record["element"]["label"] == "Export report (button)"
+
+
+def test_a_reason_says_what_is_missing_and_leaves_what_to_do_about_it_to_the_terminal():
+    """A record goes, reasons and all, to whatever agent asks for the selection. A command to run there, with
+    the path of this Python in it, or a switch to flip in System Settings, is advice for the person at the
+    terminal: an agent with a shell may act on it. Start-up prints that advice (app.controls_blocked,
+    app.text_blocked)."""
+    reasons = [
+        value for name, value in vars(context).items() if name.startswith("_NO_") or name in ("_OUT_OF_TIME", "_LOOKUP_FAILED")
+    ]
+    assert {context._NO_OCR, context._NO_PERMISSION, context._NO_FRAMEWORK} <= set(reasons) and len(reasons) >= 6
+    command = context.ocr_install_command()
+    for reason in reasons:
+        assert isinstance(reason, str) and reason.endswith(".")
+        for advice in (command, sys.executable, "pip", "Run", "run ", "System Settings", "Reinstall", "turn it on"):
+            assert advice not in reason, reason
 
 
 def test_the_command_for_text_recognition_names_this_python_and_the_package(monkeypatch):
@@ -1755,8 +1813,7 @@ def test_collect_without_accessibility_still_names_the_window_and_reads_the_text
     assert record["app"]["name"] == "Python" and record["window_title"] == "Probe Window - invoice.txt"
     assert record["element"] is None and record["candidates"] == []
     assert record["text_lines"][0] == "Export report"
-    assert record["skipped"] == {"elements": context._NO_PERMISSION}
-    assert "System Settings" in context._NO_PERMISSION
+    assert record["skipped"] == {"elements": context._NO_PERMISSION} == {"elements": "Accessibility is off."}
 
 
 def trusting(ax, trusted):

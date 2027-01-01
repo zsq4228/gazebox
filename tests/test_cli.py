@@ -39,6 +39,38 @@ def test_hold_safety_defaults_and_the_switch_for_chords(monkeypatch):
     assert not run_settings(monkeypatch, ["run", "--no-chord-cancel"]).chord_cancel
 
 
+def test_the_limit_on_a_hold_can_be_moved_or_taken_away(monkeypatch, capsys):
+    assert run_settings(monkeypatch, ["run", "--max-hold", "40"]).max_hold_s == 40.0
+    assert run_settings(monkeypatch, ["run", "--max-hold", "0"]).max_hold_s == 0.0  # no limit
+    # A limit shorter than a hold takes to begin would drop every hold.
+    for bad in ("0.1", "-1"):
+        with pytest.raises(SystemExit):
+            cli.main(["run", "--max-hold", bad])
+        assert "--max-hold must be 0, for no limit, or 1 second and more" in capsys.readouterr().err
+
+
+def test_what_a_hold_does_can_be_set_in_the_config_file_and_a_flag_still_overrides_it(monkeypatch):
+    """Someone who types accents with right Option wants the chord rule off on every run, not on the ones
+    where the flag is remembered."""
+    write_config("chord_cancel = false\nmax_hold_seconds = 0\ndouble_tap_seconds = 0\nposture_threshold = 0\n")
+    s = run_settings(monkeypatch, ["run"])
+    assert (s.chord_cancel, s.max_hold_s, s.double_tap_s, s.posture_threshold) == (False, 0.0, 0.0, 0.0)
+    s = run_settings(
+        monkeypatch, ["run", "--chord-cancel", "--max-hold", "20", "--double-tap", "0.5", "--posture-threshold", "2"]
+    )
+    assert (s.chord_cancel, s.max_hold_s, s.double_tap_s, s.posture_threshold) == (True, 20.0, 0.5, 2.0)
+    for line, said in (
+        ('chord_cancel = "no"', "chord_cancel must be true or false"),
+        ("max_hold_seconds = 0.5", "max_hold_seconds must be 0, for no limit, or a number of seconds, 1 or more"),
+        ("double_tap_seconds = -1", "double_tap_seconds must be a number of seconds, 0 or more"),
+        ("posture_threshold = true", "posture_threshold must be a number, 0 or more"),
+    ):
+        write_config(line + "\n")
+        with pytest.raises(config.ConfigError) as refused:
+            config.read_config()
+        assert said in str(refused.value)
+
+
 def test_the_start_up_dot_is_on_unless_switched_off(monkeypatch):
     assert run_settings(monkeypatch, ["run"]).recenter == "start"
     assert run_settings(monkeypatch, ["run", "--no-recenter"]).recenter == "off"
@@ -415,8 +447,8 @@ def test_config_prints_the_path_and_each_value_with_where_it_came_from(capsys):
     rows = {line.split()[0]: line.split() for line in out.splitlines() if line.startswith("  ")}
     assert list(rows) == [key.name for key in config.CONFIG_KEYS] == [
         "hotkey", "hotkey_backend", "camera", "mode", "pin_seconds", "marker_scale", "marker_follows_content",
-        "snap", "model", "effort", "warp", "recenter", "box_follow", "box_coverage", "trace", "menu_bar", "context",
-        "snap_elements",
+        "snap", "model", "effort", "warp", "recenter", "double_tap_seconds", "posture_threshold", "chord_cancel",
+        "max_hold_seconds", "box_follow", "box_coverage", "trace", "menu_bar", "context", "snap_elements",
     ]  # fmt: skip
     assert rows["hotkey"][:4] == ["hotkey", "=", '"alt_r"', "default"] and rows["hotkey"][-1] == "--key"
     assert rows["mode"][:4] == ["mode", "=", '"auto"', "default"] and rows["mode"][-1] == "--mode"

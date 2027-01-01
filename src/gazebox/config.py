@@ -101,19 +101,55 @@ def key_test_path() -> Path:
     return home() / "key-test-due"
 
 
+def make_home() -> Path:
+    """The data directory, made if it is not there yet.
+
+    It is made for the user alone: it holds pictures of the screen, and the
+    plugin's launcher runs the Python that a file in it names. A directory
+    that is there already keeps the mode it has.
+    """
+    folder = home()
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return folder
+
+
+def child_cwd() -> str | None:
+    """The folder to start a child `python -m gazebox` in: the data directory. None leaves it where this process is.
+
+    `python -m` puts the folder it is started in first on the module path.
+    A child started in someone's project would import that project's
+    queue.py or platform.py in place of the standard library's, and run it
+    with the permissions of the terminal. The data directory holds no Python.
+
+    The child stays where this process is when that folder is how gazebox
+    is found at all: it is the folder the gazebox package lies in, or
+    PYTHONPATH names a folder relative to it. Nor is the child moved when
+    the data directory cannot be made.
+    """
+    try:
+        here = Path.cwd().resolve()
+        if Path(__file__).resolve().parents[1] == here:
+            return None
+        listed = os.environ.get("PYTHONPATH", "").split(os.pathsep)
+        if any(entry and not os.path.isabs(entry) for entry in listed):
+            return None
+        return str(make_home())
+    except OSError:
+        return None
+
+
 def record_python() -> None:
     """Remember this interpreter so the Codex plugin's launcher can find gazebox.
 
     Apps started from the Dock don't see your shell's PATH or virtualenv, so the
     plugin can't just run `gazebox`. It reads this file instead.
     """
-    import sys
-
     try:
+        make_home()
         path = python_path_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists() or path.read_text().strip() != sys.executable:
             path.write_text(sys.executable + "\n")
+            path.chmod(0o600)  # the launcher runs what this names, so nobody else writes it
     except OSError:
         pass
 
@@ -136,7 +172,7 @@ class Settings:
     # A press shorter than this is a tap, not a selection.
     min_hold_s: float = 0.18
     # A hold longer than this is dropped. If a key-up gets lost, the box must not
-    # follow the eyes for ever.
+    # follow the eyes for ever. 0 means no limit (--max-hold 0).
     max_hold_s: float = 15.0
     # Another key pressed during a hold drops the hold: right Option plus a letter
     # types an accented character, and that is typing, not a selection.
@@ -346,6 +382,26 @@ def _seconds(value):
     raise ValueError("a number of seconds, 0 or more")
 
 
+def _amount(value):
+    if _is_number(value) and value >= 0:
+        return float(value)
+    raise ValueError("a number, 0 or more")
+
+
+# A hold begins after Settings.min_hold_s, so a limit below this would drop every hold as it began.
+MIN_MAX_HOLD_S = 1.0
+
+
+def max_hold_ok(value) -> bool:
+    return _is_number(value) and (value == 0 or value >= MIN_MAX_HOLD_S)
+
+
+def _max_hold(value):
+    if max_hold_ok(value):
+        return float(value)
+    raise ValueError(f"0, for no limit, or a number of seconds, {MIN_MAX_HOLD_S:g} or more")
+
+
 def _share(value):
     if _is_number(value) and 0.0 < value < 1.0:
         return float(value)
@@ -452,6 +508,35 @@ CONFIG_KEYS = (
         '"start" shows a dot when gazebox starts: look at it and tap the key, and\n'
         'gazebox lines itself up with how you sit today. "off" skips the dot; a\n'
         "double tap of the key still re-centres.",
+    ),
+    ConfigKey(
+        "double_tap_seconds",
+        "double_tap_s",
+        _seconds,
+        "Two taps of the key this close together, with nothing on screen, bring\n"
+        "the re-centre dot back. 0 turns the double tap off.",
+    ),
+    ConfigKey(
+        "posture_threshold",
+        "posture_threshold",
+        _amount,
+        "How far your head may settle from where it was at calibration before the\n"
+        "box widens and the next hold says so. 1 is roughly 3 cm sideways or a\n"
+        "turn of 3 degrees. 0 turns the check off.",
+    ),
+    ConfigKey(
+        "chord_cancel",
+        "chord_cancel",
+        _flag,
+        "Drop a hold when another key is pressed during it: right Option plus a\n"
+        "letter is typing, not a selection. false keeps such a hold.",
+    ),
+    ConfigKey(
+        "max_hold_seconds",
+        "max_hold_s",
+        _max_hold,
+        "A hold longer than this many seconds is dropped, in case macOS lost the\n"
+        "key coming up and the box would follow your eyes for ever. 0 means no limit.",
     ),
     ConfigKey(
         "box_follow",

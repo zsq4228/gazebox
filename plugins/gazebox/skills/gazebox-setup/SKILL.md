@@ -19,8 +19,8 @@ is typed in, the calibration fills the screen, and gazebox keeps running.
 ## Steps
 
 1. See what is there: `gazebox doctor --json`. If the command is not found but
-   `~/.gazebox/python` exists, run
-   `"$(head -n 1 ~/.gazebox/python)" -m gazebox doctor --json`. Its permissions
+   `~/.gazebox/python` exists, run it from that folder, not from the project:
+   `(cd ~/.gazebox && "$(head -n 1 python)" -m gazebox doctor --json)`. Its permissions
    and `ready` are for `host_app`, the app it ran in: use them only if that is
    the user's terminal app. If `ready` is true, go to step 5. If `running_pid`
    is null, gazebox is not running: have the user type `gazebox` first.

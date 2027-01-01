@@ -90,9 +90,13 @@ DEFAULT_SIGMA_PX = 120.0
 _AX_CANNOT_COMPLETE = -25204  # the app did not answer in time
 _AX_API_DISABLED = -25211  # this process has no Accessibility permission
 
-# Reasons a record gives for a part it does not have (_NO_OCR is further down, with the command it quotes).
-_NO_PERMISSION = "Accessibility is off. It is optional: turn it on in System Settings to get element names."
-_NO_FRAMEWORK = "The macOS accessibility framework could not be loaded. Reinstall gazebox to get it back."
+# Reasons a record gives for a part it does not have. A record goes as it is to whatever agent asks for
+# the selection, so a reason says what is missing and stops there. What to do about it is for the person
+# at the terminal, and start-up prints it there (app.controls_blocked, app.text_blocked): a command to
+# run, with the path of this Python in it, is not something to hand an agent that has a shell.
+_NO_PERMISSION = "Accessibility is off."
+_NO_FRAMEWORK = "The macOS accessibility framework could not be loaded."
+_NO_OCR = "Text recognition is not installed."
 # Reasons for a lookup that saw less than it set out to. With any of them no single element is named.
 _NO_ANSWER = "The app did not answer in time, so no single element is named. If it was busy, select again."
 _OUT_OF_TIME = "There was no time to look all around the gaze, so no single element is named."
@@ -432,10 +436,23 @@ def element_path(element, chains, limit: int = PATH_ITEMS) -> list[str]:
 # ---- URL and document -----------------------------------------------------
 
 
+# A parameter written into a step of a web address's path, as in /cart;jsessionid=1A2B. A step
+# with a semicolon and no "=" after it is a name (/wiki/Foo;bar) and is left alone.
+_PATH_PARAMETER = re.compile(r";[^/;=]+=[^/;]*")
+# What a value starts with when it is a web address: http:// or https:// and a host, or a bare
+# host as an address field shows it, which is a name with a dot in it that ends in letters,
+# localhost, or four numbers, then a port if any, and then a slash, a query or the end.
+_ADDRESS_START = re.compile(
+    r"(?:https?://[^/?#]+|(?:localhost|(?:[a-z0-9-]+\.)+[a-z]{2,}|(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?)(?=[/?#;]|$)",
+    re.IGNORECASE,
+)
+
+
 def clean_url(url) -> str | None:
     """A web or file URL without its query, fragment and login; None for anything else.
 
-    The query and fragment are where session tokens and search terms live.
+    The query and fragment are where session tokens and search terms live,
+    and a web address can carry the same in its path (`;jsessionid=...`).
     """
     if not isinstance(url, str):
         return None
@@ -449,8 +466,30 @@ def clean_url(url) -> str | None:
         return None
     if ":" in host:
         host = f"[{host}]"  # an IPv6 address
-    cleaned = f"{parts.scheme}://{host}{port}{parts.path}"
+    # Not in a file's path: there a semicolon and an equals sign are part of a name.
+    path = parts.path if parts.scheme == "file" else _PATH_PARAMETER.sub("", parts.path)
+    cleaned = f"{parts.scheme}://{host}{port}{path}"
     return cleaned if len(cleaned) <= 500 else None
+
+
+def address_without_query(value):
+    """An element's value without its query and fragment when the value is one web address; otherwise as it is.
+
+    A browser's address field is a text field like any other, and its value
+    is the page's address with the query still on it: what `clean_url` takes
+    off the page's `url`. A value counts as an address when it is one word
+    that starts as an address does (`_ADDRESS_START`). Anything else, a
+    sentence with an address in it included, is what a person typed or
+    reads there and stays word for word.
+    """
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not text or any(ch.isspace() for ch in text) or not _ADDRESS_START.match(text):
+        return value
+    end = min((at for at in (text.find("?"), text.find("#")) if at >= 0), default=len(text))
+    cleaned = _PATH_PARAMETER.sub("", text[:end])
+    return value if cleaned == text else cleaned
 
 
 def chain_url(chain) -> str | None:
@@ -804,7 +843,7 @@ class _Lookup:
         if not self._answered(err):
             return None
         if isinstance(value, str):
-            return _text(value)
+            return address_without_query(_text(value))
         if isinstance(value, int):
             return int(value)  # a checkbox's 0 or 1
         if isinstance(value, float):
@@ -974,6 +1013,17 @@ def candidates_near(pid: int, point, radius: float, deadline_s: float = DEADLINE
     return unique_elements(found["chains"])
 
 
+def lookup_available() -> bool:
+    """Whether the framework a lookup asks other apps through is there to load."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        import ApplicationServices  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
 # ---- macOS: text recognition ----------------------------------------------
 
 
@@ -1007,9 +1057,6 @@ def ocr_install_command() -> str:
     from gazebox import config
 
     return config.install_command(OCR_PACKAGE, _has_pip())
-
-
-_NO_OCR = f"Text recognition is not installed. Run: {ocr_install_command()}"
 
 
 def _vision_lines(png: bytes, languages: list[str], min_text_height: float | None = None) -> list[dict]:

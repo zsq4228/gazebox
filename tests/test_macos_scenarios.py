@@ -129,6 +129,43 @@ def test_the_display_scenario_runs_to_the_end(tmp_path):
     result = run("display", tmp_path)
     assert result["quartz"] is None and result["pump_run_loop"] is False  # no Core Graphics here
     assert len(result["qt"]) == 2 and min(result["qt"]) > 0
+    assert "failed" in result["part"]  # and no screen to grab
+
+
+def test_a_part_grabbed_by_itself_is_set_beside_the_same_part_of_a_whole_grab(scenarios, monkeypatch):
+    """The scenario's own sums, on a made-up screen: the smoke test that reads them passes when the two grabs
+    show the same thing, and fails when the part that was grabbed by itself is of another place."""
+    import numpy as np
+
+    from gazebox import capture
+
+    monkeypatch.syspath_prepend(str(ROOT / "tests" / "macos"))
+    import test_first_run_smoke as smoke
+
+    width, height = 1024, 768
+    cells = np.random.default_rng(3).integers(0, 256, (height // 3 + 1, width // 3 + 1, 3), dtype=np.uint8)
+    screen = np.kron(cells, np.ones((3, 3, 1), dtype=np.uint8))[:height, :width]
+    monkeypatch.setattr(capture, "grab_primary", lambda: screen)
+    monkeypatch.setattr(capture, "grab_part", lambda rect: capture.crop(screen, rect, 1.0))
+    same = scenarios.part_beside_whole(width, height)
+    assert same["rect"] == [347, 219, 330, 330] and same["whole_shape"] == [768, 1024, 3]
+    assert same["part_shape"] == same["cut_shape"] == [330, 330, 3] and same["thumbnails"][0] == same["thumbnails"][1]
+    assert same["replaced"] is False and same["windows"]["other"] == 0 and same["windows"]["showing"] > 0
+    monkeypatch.setattr(smoke, "run_scenario", lambda name: {"part": same})
+    smoke.test_a_part_of_the_screen_grabbed_by_itself_shows_what_a_grab_of_it_all_shows_there()
+
+    # A part taken from somewhere else: the smoke test says so.
+    monkeypatch.setattr(capture, "grab_part", lambda rect: capture.crop(screen[::-1, ::-1], rect, 1.0))
+    elsewhere = scenarios.part_beside_whole(width, height)
+    assert elsewhere["replaced"] is True
+    monkeypatch.setattr(smoke, "run_scenario", lambda name: {"part": elsewhere})
+    with pytest.raises(AssertionError):
+        smoke.test_a_part_of_the_screen_grabbed_by_itself_shows_what_a_grab_of_it_all_shows_there()
+    # And a grab that fails is reported, not raised.
+    monkeypatch.setattr(capture, "grab_part", lambda rect: (_ for _ in ()).throw(OSError("no screen")))
+    failed = scenarios.part_beside_whole(width, height)
+    assert "no screen" in failed["failed"] and failed["of_the_whole"] is False
+    json.dumps(failed)
 
 
 def test_the_key_test_scenario_runs_to_the_end(tmp_path):

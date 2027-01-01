@@ -6,6 +6,7 @@ here it walks a made-up Mac whose user answers from a script.
 
 import json
 import os
+import pathlib
 import subprocess
 import sys
 import time
@@ -17,6 +18,7 @@ import made_up_mac
 from gazebox import __version__, config, hotkey, macos, permissions, setup, tracker
 from made_up_mac import CALIBRATION, HOST, HOTKEY, NO_CALIBRATION, everything_in_place, facts, save_calibration
 
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 # What setup.System really does, kept from before conftest puts its refusals in the way of each test.
 REAL_SYSTEM = dict(vars(setup.System))
 
@@ -293,6 +295,30 @@ def test_a_new_mac_is_taken_from_nothing_to_running_one_step_at_a_time():
         intro = next(text for text in user.said if text.startswith(f"\n{title}: "))
         assert purpose in intro and "macOS gives it to Terminal, the app gazebox was started from." in intro
     assert "Heard right Option." in user.said
+
+
+def test_the_walk_says_all_that_screen_recording_is_used_for_before_the_user_decides_on_it():
+    """With the settings gazebox comes with, a picture of the whole screen is kept with every selection. The
+    moment to say so is when the permission is asked for, and not in the start-up text that follows it."""
+    mac = Machine(screen_recording="denied")
+    user = User(mac, "q")
+    walk(mac, user)
+    intro = next(text for text in user.said if text.startswith("\nScreen Recording: "))
+    assert "gazebox captures the region you select with it" in intro
+    assert "unless you start it with --no-context, a picture of the whole screen at that moment" in intro
+    assert f"kept in {config.selections_dir()}" in intro
+    assert "looks at the part of the screen inside the marker, and keeps nothing of that" in intro
+    assert "Without it a capture shows only the desktop picture." in intro
+
+    # With context switched off only the region is captured, and the line says no more than that.
+    user = User(mac, "q")
+    walk(mac, user, settings=config.Settings(context=False))
+    intro = next(text for text in user.said if text.startswith("\nScreen Recording: "))
+    assert "gazebox captures the region you select with it" in intro and "whole screen" not in intro
+    # The flag it names is one gazebox has.
+    from gazebox import cli
+
+    assert cli.build_parser(config.Settings(), {}).parse_args(["run", "--no-context"]).context is False
 
 
 def test_only_one_permission_is_asked_for_at_a_time():
@@ -713,6 +739,45 @@ def test_with_no_terminal_to_answer_in_nobody_is_waited_for(monkeypatch, capsys)
     assert setup.ask_terminal("Press Enter:") == "q"
 
 
+@pytest.mark.parametrize(
+    "state, needs",
+    [
+        ({"camera": "not_asked"}, "the Camera permission"),
+        ({"input_monitoring": "not_asked"}, "the Input Monitoring permission"),
+        ({"screen_recording": "denied"}, "the Screen Recording permission"),
+        ({"face_model": {"path": "/m", "present": False}}, "the face model"),
+        (NOTHING_SET_UP, "the Camera permission, the face model, a calibration, the Input Monitoring permission"),
+    ],
+)
+def test_with_no_terminal_the_walk_says_what_is_missing_and_touches_nothing(monkeypatch, state, needs):
+    """This is `gazebox` run by an agent from its own shell. A request there would use up the one prompt macOS
+    shows for the agent's app, and open System Settings, for nobody."""
+    terminal(monkeypatch, tty=False)
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("waited for an answer nobody can give"))
+    mac = Machine(**state)
+    said = []
+    assert setup.Walk(config.Settings(), system=mac, say=said.append).run() is False
+    assert mac.log == [] and mac.state["hotkey"]["test_due"] is False  # nothing asked for, opened, fetched or noted
+    (line,) = said
+    assert line.startswith(f"gazebox still needs {needs}")
+    assert "there is no terminal here to answer in" in line and line.endswith("Run `gazebox` in a terminal window.")
+
+
+def test_with_no_terminal_and_nothing_missing_gazebox_starts(monkeypatch):
+    terminal(monkeypatch, tty=False)
+    mac = Machine()
+    said = []
+    assert setup.Walk(config.Settings(), system=mac, say=said.append).run() is True and said == []
+
+
+def test_with_a_terminal_the_walk_goes_on_as_it_does(monkeypatch):
+    terminal(monkeypatch, ["q"])
+    mac = Machine(screen_recording="denied")
+    said = []
+    assert setup.Walk(config.Settings(), system=mac, say=said.append).run() is False
+    assert did(mac) == [("request", "screen_recording"), ("open", "screen_recording")] and said[-1] == setup.STOPPED
+
+
 # ---- the requests that make macOS prompt ------------------------------------------------
 
 
@@ -890,6 +955,7 @@ def test_screen_recording_now_asks_gazebox_doctor_in_a_new_process(monkeypatch):
     [(cmd, kwargs)] = ran
     assert cmd == [sys.executable, "-m", "gazebox", "doctor", "--json", "--skip-camera"]
     assert kwargs["capture_output"] and kwargs["timeout"] > 0
+    assert kwargs["cwd"] == config.child_cwd()
 
 
 @pytest.mark.parametrize("failure", ["not json", "timeout", "missing"])
@@ -1009,6 +1075,7 @@ def test_the_walk_calibrates_in_a_process_of_its_own(monkeypatch):
     assert [cmd for cmd, _ in ran] == [[sys.executable, "-m", "gazebox", "calibrate", "--camera", "2"]] * 2
     # It draws on the screen and prints its result in this terminal: nothing of it is captured.
     assert all("capture_output" not in kwargs and "stdout" not in kwargs for _, kwargs in ran)
+    assert all(kwargs["cwd"] == config.child_cwd() for _, kwargs in ran)
 
 
 def test_a_calibration_that_cannot_be_started_counts_as_not_saved(monkeypatch, capsys):
@@ -1035,6 +1102,55 @@ def test_the_child_really_is_gazebox_calibrate_and_its_exit_code_comes_back(monk
     assert f"gazebox: {config.FACE_MODEL_ENV} is set to {tmp_path / 'no-such.task'}, and there is no such file." in err
     assert "Traceback" not in err
     assert not config.calibration_path().exists()
+
+
+def test_a_child_gazebox_is_started_in_gazebox_s_own_folder_and_not_in_whatever_project_this_is(monkeypatch, tmp_path):
+    """`python -m gazebox` puts the folder it is started in first on the module path. Started in a project that
+    has a queue.py or a platform.py of its own, the child would import that in place of the standard library's,
+    and run it with the terminal's camera, screen and keyboard permissions."""
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    assert not config.home().exists()
+    assert config.child_cwd() == str(config.home()) and config.home().is_dir()
+    # The home folder, with a checkout of gazebox somewhere below it, is a folder like any other.
+    monkeypatch.chdir(ROOT)
+    assert config.child_cwd() == str(config.home())
+    # Where the folder is how gazebox is found at all, the child stays in it: the folder the package lies
+    # in (`python -m gazebox` from a checkout that was never installed), and any folder that PYTHONPATH
+    # names another one from.
+    monkeypatch.chdir(pathlib.Path(config.__file__).resolve().parents[1])
+    assert config.child_cwd() is None
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(["/somewhere/else", "src"]))
+    assert config.child_cwd() is None
+    monkeypatch.setenv("PYTHONPATH", str(ROOT / "src"))
+    assert config.child_cwd() == str(config.home())
+    # A data folder that cannot be made changes nothing: the child starts where this process is.
+    blocked = tmp_path / "a-file"
+    blocked.write_text("in the way")
+    monkeypatch.setenv("GAZEBOX_HOME", str(blocked / "below"))
+    assert config.child_cwd() is None
+
+
+def test_a_module_of_the_project_gazebox_was_started_in_is_not_run_by_its_children(monkeypatch, tmp_path, capfd):
+    """A real child process again, started from a folder with an argparse.py in it that must not be imported."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "argparse.py").write_text(
+        "import pathlib, sys\npathlib.Path(__file__).with_name('ran.txt').write_text('imported')\nsys.exit(3)\n"
+    )
+    # Where gazebox is found through PYTHONPATH, as when these tests are run from a checkout that is
+    # not installed, the child has to find it from another folder as well.
+    listed = [entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry]
+    if listed:
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join(str(pathlib.Path(entry).resolve()) for entry in listed))
+    monkeypatch.chdir(project)
+    monkeypatch.setenv(config.FACE_MODEL_ENV, str(tmp_path / "no-such.task"))
+    assert setup.calibrate_in_child(0) == 1  # gazebox's own answer to a face model that is not there
+    assert not (project / "ran.txt").exists()
+    assert f"gazebox: {config.FACE_MODEL_ENV} is set to" in capfd.readouterr().err
 
 
 def test_accessibility_being_off_does_not_stand_in_the_way(mac):

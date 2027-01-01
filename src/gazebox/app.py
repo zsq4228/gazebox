@@ -21,6 +21,7 @@ import queue
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -28,9 +29,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from gazebox import config, context, context_image, macos, marker, trace
+from gazebox import config, context, context_image, macos, marker, store, trace
 from gazebox.calibration import RecenterSession, recenter_look
-from gazebox.capture import crop, encode_png, grab_primary
+from gazebox.capture import crop, encode_png, grab_part, grab_primary
 from gazebox.features import FEATURE_NAMES, HEAD_FEATURES
 from gazebox.filters import OneEuroFilter
 from gazebox.hotkey import Action, HoldTapMachine, HotkeyListener
@@ -58,6 +59,8 @@ CAPTURE_DELAY_MS = 120  # let the overlay disappear before the screenshot
 # Sooner, and the hint would blink at the start of every hold.
 NO_GAZE_HINT_S = 0.5
 REVIEW_TEXT = "tap = next · Esc = whole region"
+# The same, when the target was not copied because the clipboard holds something the user has copied since.
+REVIEW_KEPT_TEXT = "your clipboard was left alone · " + REVIEW_TEXT
 # How long after a capture the screen around it is written to disk and read.
 # The crop is saved and the marker is up by then (the overlay paints on the
 # next turn of the event loop), and writing that picture keeps the Qt thread
@@ -101,6 +104,9 @@ NO_GAZE_HOLD = "No gaze yet: is your face in view?"
 NO_GAZE_RELEASE = "No gaze data: check camera and lighting"
 PAUSED_TEXT = "Paused: choose Resume tracking in the gazebox menu"
 CALIBRATING_TEXT = "Calibration is running: gazebox carries on when its window closes"
+# What the overlay says when gazebox gave up a hold that had its box up, and the user did not.
+DROPPED_FOR_KEY = "Another key was pressed, so nothing was selected"
+DROPPED_FOR_LENGTH = "Held for over {s:.0f} s, so nothing was selected. Let go and hold again."
 # A problem with the camera or the key stays on the overlay this long: it has
 # to be noticed by someone who is not looking for it.
 PROBLEM_S = 8.0
@@ -193,7 +199,18 @@ def stored_notice(settings: config.Settings, reads: bool, blocked: str = "") -> 
     """
     where = config.selections_dir()
     if not settings.context:
-        return f"Only the crop of each selection is kept, in {where} (context is off).\n"
+        text = f"Only the crop of each selection is kept, in {where} (context is off).\n"
+        # That is true of what is selected from now on. What earlier runs kept is still there, and
+        # an agent that asks for an earlier selection still gets it.
+        earlier = holding_more_than_the_crop()
+        if earlier:
+            they = "1 earlier selection there still has" if earlier == 1 else f"{earlier} earlier selections there still have"
+            text += (
+                f"{they} a picture of the whole screen or what was read at the spot with them. They go as new "
+                f"selections take their place (the last {KEEP_SELECTIONS} are kept). To be rid of them now, delete "
+                f"{where} and {config.latest_path()}.\n"
+            )
+        return text
     kept = "the crop, a picture of the whole screen at that moment"
     if reads:
         kept += (
@@ -211,17 +228,40 @@ def stored_notice(settings: config.Settings, reads: bool, blocked: str = "") -> 
     return text + blocked
 
 
+def holding_more_than_the_crop() -> int:
+    """How many of the saved selections have a picture of the whole screen, or words read off it, with them."""
+    try:
+        records = store.recent_selections(KEEP_SELECTIONS)
+    except Exception:
+        return 0
+    return sum(
+        1 for record in records if record.get("context_image") or any(record.get(key) for key in CONTEXT_FIELDS)
+    )
+
+
 def controls_blocked() -> str:
-    """A line for start-up when Accessibility is off, which leaves controls unnamed; empty when it is on."""
+    """A line for start-up when controls will go unnamed, and what to do about it; empty when they can be named.
+
+    That is with Accessibility off, and with the framework a lookup asks
+    through missing. A selection's record says which of the two it was and
+    no more: the record goes to agents, and this line to the user.
+    """
     try:
         from gazebox import permissions
 
-        if permissions.accessibility() != permissions.DENIED:
-            return ""
-        return (
-            f"Accessibility is off for {permissions.host_name()}, so gazebox cannot name the control you look at. "
-            f"To get that, turn it on in {permissions.settings_path('accessibility')} and start gazebox again.\n"
-        )
+        status = permissions.accessibility()
+        if status == permissions.DENIED:
+            return (
+                f"Accessibility is off for {permissions.host_name()}, so gazebox cannot name the control you look "
+                f"at. To get that, turn it on in {permissions.settings_path('accessibility')} and start gazebox "
+                "again.\n"
+            )
+        if status == permissions.UNKNOWN and not context.lookup_available():
+            return (
+                "The macOS accessibility framework could not be loaded, so gazebox cannot name the control you "
+                "look at. Reinstall gazebox to get it back.\n"
+            )
+        return ""
     except Exception:
         return ""
 
@@ -308,18 +348,54 @@ class Capture:
     lookup: dict | None = None
 
 
+class OwnThreads:
+    """Stands where a thread pool would, and gives every call a daemon thread of its own.
+
+    A request to Claude cannot be stopped once it is out. On a pool of one
+    thread, a request that was cancelled would keep the next selection's
+    waiting behind it, and Python waits for a pool's threads before it
+    exits. A daemon thread holds up neither. The requests end by
+    themselves: snap.py gives each a time limit.
+    """
+
+    def __init__(self, name: str):
+        self.name = name
+        self._closed = False
+
+    def submit(self, fn, *args, **kwargs) -> Future:
+        if self._closed:
+            raise RuntimeError("cannot start a call after shutdown")
+        future: Future = Future()
+
+        def run() -> None:
+            try:
+                future.set_result(fn(*args, **kwargs))
+            except BaseException as e:
+                future.set_exception(e)
+
+        threading.Thread(target=run, name=self.name, daemon=True).start()
+        return future
+
+    def shutdown(self, *args, **kwargs) -> None:
+        self._closed = True
+
+
 def picture_of(frame: np.ndarray, rect: Rect, screen_w: int) -> np.ndarray:
     """A small picture of what `frame`, a grab of the whole screen, shows in `rect`, for marker.ContentWatch."""
     return marker.thumbnail(crop(frame, rect, frame.shape[1] / screen_w), rect.w, rect.h)
 
 
-def look_inside(watch: marker.ContentWatch, t: float, rect: Rect, screen_w: int) -> bool:
+def look_inside(watch: marker.ContentWatch, t: float, rect: Rect) -> bool:
     """Look at what is on screen in `rect` now, at time `t`, and ask `watch` whether the marker should go.
+
+    Only `rect` is grabbed. A look is taken twice a second and more for as
+    long as a marker is up, and a grab of the whole screen each time would
+    cost many times what the part that is compared does.
 
     It runs on a thread of its own, the comparing included: for a large
     frame that takes as long as a frame of the overlay does.
     """
-    return watch.feed(t, picture_of(grab_primary(), rect, screen_w))
+    return watch.feed(t, marker.thumbnail(grab_part(rect), rect.w, rect.h))
 
 
 def headline(text: str) -> str:
@@ -393,7 +469,10 @@ class GazeboxApp:
         # What the look before measured, while the dot asks for another one
         # because that was too large a change to take from a single look.
         self.unconfirmed: tuple[float, float] | None = None
-        self.executor = ThreadPoolExecutor(max_workers=1)
+        # Claude's answers (snap.find_candidates), each on a thread of its own.
+        self.executor = OwnThreads("gazebox-claude")
+        # What handled Ctrl+C before start() took it over; None while this app has not taken it.
+        self._sigint_before = None
         # Reading what is under a selection (context.collect) has a worker of its own: it waits for
         # macOS, and must hold up neither the Qt thread nor Claude's answer.
         self.reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gazebox-context")
@@ -402,6 +481,7 @@ class GazeboxApp:
         self.latest_id: str | None = None  # the selection latest.json points at
         self.warming = None  # the thread loading the text recognition model, from start()
         self._reading_failed = False
+        self._said_dropped: set[str] = set()  # the reasons for dropping a hold that the terminal has had
         self._snap_failure = ""  # why Claude gave no answer, as last printed
         # A capture whose record could not be written, and when to try again.
         self.unsaved: Capture | None = None
@@ -425,6 +505,9 @@ class GazeboxApp:
         self.menu = None  # the menu bar item, once start() has made one
         # Why the hold key is not heard, as last reported; None while it is.
         self._hotkey_problem: str | None = None
+        # The dot of start-up was held back because the key was not heard, and is still to come
+        # should a tap show that it is heard after all.
+        self._dot_owed = False
         # Why a capture does not show what is on the screen (Screen Recording
         # is off), as start() found it; None when it does. macOS fixes its
         # answer when a process starts, so it is asked once.
@@ -514,7 +597,7 @@ class GazeboxApp:
         self.listener.start()
         self.overlay.show()
         self.timer.start(16)
-        signal.signal(signal.SIGINT, lambda *_: self.qt_app.quit())
+        self._sigint_before = signal.signal(signal.SIGINT, lambda *_: self.qt_app.quit())
         if self.settings.mode == "auto":
             self.skydive_on = self._skydive_running()
             self.skydive_check_due = self.clock() + SKYDIVE_CHECK_S
@@ -528,16 +611,14 @@ class GazeboxApp:
             self._refresh_menu()  # its first line says what is in the way
         err = f"{self.model.error_px:.0f} px" if self.model.error_px else "unknown"
         key = self.settings.hotkey
+        # The dot waits for a tap of the key, so it is no use while the key is not heard, and a
+        # line about it is printed only when it is put up.
+        dot = self.settings.recenter == "start" and not self.listener.problem
         print(
             f"gazebox running. Calibration error {err}, box {self.box_wh[0]} x {self.box_wh[1]} px.\n"
             + cap_notice(self.box_cap, self.coverage, self.settings.box_coverage)
-            + (
-                f"Look at the dot in the middle of the screen and tap [{key}]: gazebox lines itself up "
-                "with how you are sitting today. Esc skips it.\n"
-                if self.settings.recenter == "start"
-                else ""
-            )
-            + f"Hold [{key}] while looking at something, release to select.\n"
+            + (self._dot_line() + "\n" if dot else "")
+            + f"Hold [{key}] while looking at something, release to select. Each selection is copied to the clipboard.\n"
             + (
                 f"Double-tap [{key}] to re-centre when the box sits off what you look at.\n"
                 if self.settings.double_tap_s > 0
@@ -575,15 +656,32 @@ class GazeboxApp:
         self._check_listener()
         if self.listener.warning and not self._hotkey_problem:
             print(self.listener.warning)
-        # The dot waits for a tap of the key, so it is no use while the key is not heard.
-        if self.settings.recenter == "start" and not self._hotkey_problem:
+        if dot and not self._hotkey_problem:
             self._invite_recenter(self.clock(), RECENTER_INVITE)
+        elif self.settings.recenter == "start":
+            self._dot_owed = True  # until the key is heard: see handle(), on a tap
         self.front, self.front_until = front, self.clock() + FRONT_WATCH_S
+
+    def _dot_line(self) -> str:
+        """What the terminal says when the dot of start-up is put up."""
+        key = self.settings.hotkey
+        return (
+            f"Look at the dot in the middle of the screen and tap [{key}]: gazebox lines itself up "
+            "with how you are sitting today. Esc skips it."
+        )
 
     def shutdown(self) -> None:
         self.timer.stop()
         self.listener.stop()
         self.tracker.stop()
+        if self._sigint_before is not None:
+            # Ctrl+C asked Qt to quit, which from here on would do nothing: whatever is still
+            # finishing could not be interrupted at all. It goes back to whoever had it.
+            try:
+                signal.signal(signal.SIGINT, self._sigint_before)
+            except (ValueError, TypeError):
+                pass
+            self._sigint_before = None
         self._abandon_capture(QUIT)  # no record is left saying that more is on its way
         if self.unsaved is not None:
             self._write(self.unsaved)  # the last chance for one that could not be written before
@@ -663,6 +761,10 @@ class GazeboxApp:
         key = self.settings.hotkey
         if self.paused or self.calibrating is not None:
             print("Re-centre needs the camera: resume tracking first.")
+        elif self.tracker.error:
+            # No camera, so no face for the dot to wait for.
+            print(self.tracker.error)
+            self._flash(None, headline(self.tracker.error), seconds=PROBLEM_S, say=False)
         elif self._hotkey_problem:
             # The tap the dot would wait for cannot come.
             print(self._hotkey_problem)
@@ -685,7 +787,7 @@ class GazeboxApp:
         self._pause()  # the calibration needs the camera
         cmd = [sys.executable, "-m", "gazebox", "calibrate", "--camera", str(self.settings.camera_index)]
         try:
-            self.calibrating = subprocess.Popen(cmd)
+            self.calibrating = subprocess.Popen(cmd, cwd=config.child_cwd())
         except OSError as e:
             print(f"The calibration could not be started ({e}).")
             self._resume()
@@ -729,7 +831,7 @@ class GazeboxApp:
     def _mid_selection(self) -> bool:
         """Whether a selection is being made or worked on: the key is down, its record is not final, or Claude's
         candidates are up."""
-        return self.machine.holding or self.capture is not None or self.pending is not None or bool(self.candidates)
+        return self.machine.holding or self.capture is not None or self._claude_looking() or bool(self.candidates)
 
     def _poll_calibration_file(self, now: float) -> None:
         """Take up a calibration that was saved while gazebox runs, by `gazebox calibrate` in another terminal.
@@ -782,14 +884,22 @@ class GazeboxApp:
                 marked = f": {self._marked_text()}. {SKYDIVE_HINT}"
             else:
                 marked = f", but {self._not_marked_text()}."
+            pointer = " The pointer is not moved while it is on, even with --warp." if self.settings.warp else ""
             print(
-                f"Skydive mode on{marked}\n"
+                f"Skydive mode on{marked}{pointer}\n"
                 'It stays on until gazebox quits. To start in it every time, set mode = "skydive" in the config file.'
             )
         else:
+            # Off, this is plain mode, where --warp moves the pointer whatever Skydive does. Start-up
+            # may have said that it never moves while Skydive runs, so this says that it now does.
+            pointer = (
+                " The pointer moves to each selection from now on (--warp), also while Skydive is running."
+                if self.settings.warp
+                else ""
+            )
             print(
                 f"Skydive mode off: {self._marked_text()}. "
-                "It stays off until gazebox quits, whether or not Skydive is running."
+                f"It stays off until gazebox quits, whether or not Skydive is running.{pointer}"
             )
 
     def open_config(self) -> None:
@@ -913,7 +1023,7 @@ class GazeboxApp:
         problem = self.listener.problem
         if problem == self._hotkey_problem:
             return
-        self._hotkey_problem = problem
+        before, self._hotkey_problem = self._hotkey_problem, problem
         if problem:
             print(problem)
             if self.machine.holding:
@@ -922,7 +1032,44 @@ class GazeboxApp:
                 self._clear_screen()
             self._stop_recenter()  # the dot waits for a tap that cannot come
             self._flash(None, headline(problem), seconds=PROBLEM_S, say=False)
+        elif before and self.state.status == headline(before):
+            # Taken back, so its notice does not sit out its time over a key that works.
+            self.flash_until = 0.0
+            self.state = self._State(pin=self.state.pin, pin_label=self.state.pin_label)
+            self._dirty = True
         self._refresh_menu()
+
+    def _hold_dropped(self, chord: bool) -> None:
+        """Say why a hold that had its box up was given up: for another key (`chord`), or for its length.
+
+        The user did neither on purpose, and a box that just goes looks
+        like a selection that failed. The overlay says it every time, for
+        as long as a notice. The terminal gets the reason behind the rule
+        and the setting that changes it, once a run for each of the two.
+        """
+        key = self.settings.hotkey
+        if chord:
+            short = DROPPED_FOR_KEY
+            more = (
+                f"A hold is dropped when another key is pressed during it, so that typing with [{key}] is not "
+                "taken for a selection. To keep such a hold: --no-chord-cancel, or chord_cancel = false in the "
+                "config file."
+            )
+        else:
+            limit = self.settings.max_hold_s
+            short = DROPPED_FOR_LENGTH.format(s=limit)
+            more = (
+                f"A hold longer than {limit:.0f} s is dropped, in case macOS lost the key coming up. To move the "
+                "limit: --max-hold SECONDS, or max_hold_seconds in the config file (0 is no limit)."
+            )
+        if short not in self._said_dropped:
+            self._said_dropped.add(short)
+            print(more)
+        self._flash(None, short, seconds=NOTICE_S, say=False)
+
+    def _no_camera(self) -> bool:
+        """Whether there is no camera to look through: paused, a calibration has it, or it does not work."""
+        return self.paused or self.calibrating is not None or bool(self.tracker.error)
 
     def _no_gaze_text(self, held: bool) -> str:
         """What a hold says when there is no gaze to go by: the reason, when gazebox knows it."""
@@ -1009,6 +1156,7 @@ class GazeboxApp:
                 kind, t = self.keys.get_nowait()
             except queue.Empty:
                 break
+            chord = False
             if kind == "down":
                 if self._hotkey_problem:
                     # The key is heard after all, so the notice is taken back.
@@ -1019,6 +1167,7 @@ class GazeboxApp:
                 actions = self.machine.key_up(t)
             elif kind == "other":
                 actions = self.machine.other_key(t) if self.settings.chord_cancel else []
+                chord = Action.CANCEL in actions  # the hold had its box up, and this key took it down
             else:
                 self._stop_recenter()  # Esc skips the dot
                 actions = self.machine.escape(t)
@@ -1026,12 +1175,16 @@ class GazeboxApp:
                 # is idle then). It does not clear a marker: Esc is how Skydive
                 # is stopped, and nobody should have to press it for gazebox
                 # while Skydive is at work. A tap of the hold key clears one.
-                if not actions and (self.pending is not None or self.state.region is not None):
+                if not actions and (self._claude_looking() or self.state.region is not None):
                     actions = [Action.CANCEL]
             for a in actions:
                 self.handle(a, t)
+            if chord:
+                self._hold_dropped(chord=True)
         for a in self.machine.tick(now):
             self.handle(a, now)
+            if a is Action.CANCEL:  # the one cancel the clock gives: the hold has reached its limit
+                self._hold_dropped(chord=False)
 
         self._poll_recenter(now)
 
@@ -1076,6 +1229,7 @@ class GazeboxApp:
             self.pin_until = 0.0
             # A selection comes first: the dot goes, and the offset stays as it was.
             self.recentering, self.invite_until, self.unconfirmed = None, 0.0, None
+            self._dot_owed = False  # somebody at work is not shown a dot they did not ask for
             # Once the user has moved, the hold gets a wider box (see
             # HoldEstimator.press) and says what to do about it.
             moved = self.posture.moved
@@ -1137,11 +1291,23 @@ class GazeboxApp:
                 # This tap had a marker to clear, so it is not half of a double tap.
                 self.machine.forget_tap()
             self._unpin()
+            if self._dot_owed:
+                # The first tap since start-up held the dot back for a key that was not heard.
+                # It is heard, so here is the dot, with the line that start-up left out.
+                self._dot_owed = False
+                if not self._no_camera():
+                    print(f"[{self.settings.hotkey}] is heard. {self._dot_line()}")
+                    self._invite_recenter(self.clock(), RECENTER_INVITE)
         elif action is Action.RECENTER:
             # Only with nothing on screen: no marker, no candidates, no region
             # that Claude is looking at, and no dot that is up already.
             if self.recentering is None and self.state.pin is None and self.state.region is None:
-                self._start_recenter(t)
+                if self._no_camera():
+                    # The dot would wait its time out and then blame a face that is not in
+                    # view, so the reason is said now, as a hold says it.
+                    self._flash(None, self._no_gaze_text(held=False), seconds=NOTICE_S)
+                else:
+                    self._start_recenter(t)
 
     # ---- a marker goes when what it frames has been replaced ----------------
 
@@ -1201,7 +1367,7 @@ class GazeboxApp:
         if self._gaze_dot_in(inside):
             return  # gazebox's own drawing again: looked at once the dot has left
         try:
-            self.looking = self.sampler.submit(look_inside, self.watch, now, inside, self.screen_w)
+            self.looking = self.sampler.submit(look_inside, self.watch, now, inside)
         except Exception:  # the worker is gone: gazebox is quitting
             self.watch = None
             return
@@ -1408,6 +1574,15 @@ class GazeboxApp:
         else:
             self._ask_claude()
 
+    def _claude_looking(self) -> bool:
+        """Whether Claude has been asked about the latest selection and has not answered yet.
+
+        A request made for a selection before this one may still be out.
+        Its answer is dropped when it comes (`_poll_snap`), so nothing waits
+        for it and nothing is cancelled for it.
+        """
+        return self.pending is not None and self.pending_gen == self.generation
+
     def _ask_claude(self) -> None:
         """Hand the region to Claude, on the worker thread, to pick the likely targets in it."""
         from gazebox.snap import find_candidates
@@ -1588,7 +1763,7 @@ class GazeboxApp:
     def _settle(self) -> None:
         """Make the latest capture's record final, once nothing more is on its way for it."""
         capture = self.capture
-        if capture is None or capture.outcome is None or capture.claude_waits or self.pending is not None:
+        if capture is None or capture.outcome is None or capture.claude_waits or self._claude_looking():
             return
         self.capture = None
         if capture.record.get("enrichment") != capture.outcome:
@@ -1844,7 +2019,14 @@ class GazeboxApp:
         else:
             # Tapping round to a candidate again: it is saved already.
             self._make_latest(record)
-        self._to_clipboard(sub)
+        # Claude takes seconds to answer. As with a control that is named late (`_show_element`),
+        # the clipboard is written only while it still holds what gazebox put there: someone who
+        # has copied something else since keeps it. The pointer goes to the target either way:
+        # before the first target it has not moved for this selection at all, and after that
+        # a tap asks for the next one.
+        copied = self._still_copied()
+        if copied:
+            self._to_clipboard(sub)
         self._point_at(target)
         pinned = self.pin_s > 0
         # As around a control, the marker stands outside the target, so that its line covers nothing of it.
@@ -1856,7 +2038,7 @@ class GazeboxApp:
                 for x in self.candidates
             ],
             active=index,
-            status=REVIEW_TEXT,
+            status=REVIEW_TEXT if copied else REVIEW_KEPT_TEXT,
             pin=frame if pinned else None,
             flash=None if pinned else target,
         )
@@ -1869,10 +2051,11 @@ class GazeboxApp:
         self.candidates = []
         if self.region_record is not None:
             self._make_latest(self.region_record)
-        if self.region_rgb is not None:
+        copied = self.region_rgb is not None and self._still_copied()  # as in _commit
+        if copied:
             self._to_clipboard(self.region_rgb)
         self._point_at(self.region)
-        self._flash_outcome(self.region, "Region copied")
+        self._flash_outcome(self.region, "Region copied" if copied else "Whole region; your clipboard was left alone")
 
     # ---- helpers ---------------------------------------------------------
 

@@ -528,8 +528,44 @@ def post_right_option(hold: float = 0.3) -> None:
         time.sleep(hold)
 
 
+def part_beside_whole(width: int, height: int) -> dict:
+    """A part of the screen grabbed by itself, beside the same part cut from a grab of all of it.
+
+    The app looks under a marker the first way, and compares what it sees
+    with the selection's screenshot, which is made the second way. So the
+    two have to show the same thing, and the first has to be the cheaper.
+    `width` and `height` are the screen's, in points.
+    """
+    from gazebox import capture, marker
+    from gazebox.selection import Rect
+
+    rect = Rect(width // 2 - 165, height // 2 - 165, 330, 330)  # the inside of a marker on an ordinary box
+    whole = timed(capture.grab_primary)
+    part = timed(lambda: capture.grab_part(rect))
+    if "failed" in whole or "failed" in part:
+        return {"failed": whole.get("failed") or part.get("failed"), "of_the_whole": "failed" in whole}
+    frame, alone = whole["result"], part["result"]
+    cut = capture.crop(frame, rect, frame.shape[1] / width)
+    before, now = marker.thumbnail(cut, rect.w, rect.h), marker.thumbnail(alone, rect.w, rect.h)
+    other, anything, windows = marker.compare(before, now) if before.shape == now.shape else (None, None, None)
+    return {
+        "rect": rect.as_list(),
+        "whole_shape": list(frame.shape),
+        "cut_shape": list(cut.shape),
+        "part_shape": list(alone.shape),
+        "thumbnails": [list(before.shape), list(now.shape)],
+        "windows": {"other": other, "showing": anything, "all": windows},
+        "replaced": bool(marker.replaced(before, now)) if before.shape == now.shape else None,
+        "whole_ms": whole["ms"],
+        "part_ms": part["ms"],
+    }
+
+
 def display(out_dir: Path) -> dict:
-    """The size gazebox reads for the main display without Qt, beside the size Qt gives its primary screen."""
+    """The size gazebox reads for the main display without Qt, beside the size Qt gives its primary screen.
+
+    And, with the screen's size known, a part of the screen grabbed by itself beside a grab of all of it.
+    """
     from PySide6.QtWidgets import QApplication
 
     from gazebox import macos
@@ -540,6 +576,7 @@ def display(out_dir: Path) -> dict:
     app = QApplication([])
     geo = app.primaryScreen().geometry()
     out["qt"] = [geo.width(), geo.height()]
+    out["part"] = guarded(lambda: part_beside_whole(geo.width(), geo.height()))
     return out
 
 
@@ -941,8 +978,12 @@ def app_selection(out_dir: Path) -> dict:
         geo = app.primaryScreen().geometry()
         screen = (geo.width(), geo.height())
         if not on_a_mac:
+            from gazebox.capture import crop
+
             app_mod.HotkeyListener = NoKeyboard
             app_mod.grab_primary = lambda: made_up_screen(*screen)
+            # A look under a marker grabs that part of the screen by itself.
+            app_mod.grab_part = lambda rect: crop(made_up_screen(*screen), rect, 2.0)
         out["screen"] = list(screen)
         out["hide_dock_icon"] = macos.hide_dock_icon()  # as run_app does for a menu bar app
 

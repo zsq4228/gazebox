@@ -89,6 +89,14 @@ def test_a_key_up_that_never_arrives_does_not_leave_the_box_up_for_ever():
     assert m.key_up(41.0) == [Action.SELECT_END]
 
 
+def test_a_limit_of_zero_is_no_limit():
+    m = HoldTapMachine(min_hold=0.2, review_timeout=2.0, max_hold=0.0)
+    m.key_down(0.0)
+    assert m.tick(0.25) == [Action.SELECT_START]
+    assert m.tick(3600.0) == [] and m.selecting
+    assert m.key_up(3600.1) == [Action.SELECT_END]
+
+
 def test_a_key_up_that_arrives_after_the_hold_was_dropped_does_nothing():
     m = machine()
     m.key_down(0.0)
