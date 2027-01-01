@@ -787,7 +787,7 @@ class GazeboxApp:
         self._pause()  # the calibration needs the camera
         cmd = [sys.executable, "-m", "gazebox", "calibrate", "--camera", str(self.settings.camera_index)]
         try:
-            self.calibrating = subprocess.Popen(cmd, cwd=config.child_cwd())
+            self.calibrating = subprocess.Popen(cmd, cwd=config.child_cwd(), env=config.child_env())
         except OSError as e:
             print(f"The calibration could not be started ({e}).")
             self._resume()

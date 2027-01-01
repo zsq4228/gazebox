@@ -3812,7 +3812,7 @@ def test_recalibrate_runs_gazebox_calibrate_with_tracking_paused_and_takes_up_th
     [child] = children
     assert child.cmd == [sys.executable, "-m", "gazebox", "calibrate", "--camera", "1"]
     # Started in gazebox's own folder, and not in whatever project the terminal happens to be in.
-    assert child.options == {"cwd": config.child_cwd()}
+    assert child.options == {"cwd": config.child_cwd(), "env": config.child_env()}
     assert a.tracker.calls == ["start", "stop"]  # the calibration needs the camera
     assert a.paused and a.status_text == "Calibrating"
     assert capsys.readouterr().out == "Recalibrating: tracking is paused until the calibration window closes.\n"

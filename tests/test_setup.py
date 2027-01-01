@@ -955,7 +955,7 @@ def test_screen_recording_now_asks_gazebox_doctor_in_a_new_process(monkeypatch):
     [(cmd, kwargs)] = ran
     assert cmd == [sys.executable, "-m", "gazebox", "doctor", "--json", "--skip-camera"]
     assert kwargs["capture_output"] and kwargs["timeout"] > 0
-    assert kwargs["cwd"] == config.child_cwd()
+    assert kwargs["cwd"] == config.child_cwd() and kwargs["env"] == config.child_env()
 
 
 @pytest.mark.parametrize("failure", ["not json", "timeout", "missing"])
@@ -1075,7 +1075,7 @@ def test_the_walk_calibrates_in_a_process_of_its_own(monkeypatch):
     assert [cmd for cmd, _ in ran] == [[sys.executable, "-m", "gazebox", "calibrate", "--camera", "2"]] * 2
     # It draws on the screen and prints its result in this terminal: nothing of it is captured.
     assert all("capture_output" not in kwargs and "stdout" not in kwargs for _, kwargs in ran)
-    assert all(kwargs["cwd"] == config.child_cwd() for _, kwargs in ran)
+    assert all(kwargs["cwd"] == config.child_cwd() and kwargs["env"] == config.child_env() for _, kwargs in ran)
 
 
 def test_a_calibration_that_cannot_be_started_counts_as_not_saved(monkeypatch, capsys):
@@ -1141,16 +1141,84 @@ def test_a_module_of_the_project_gazebox_was_started_in_is_not_run_by_its_childr
     (project / "argparse.py").write_text(
         "import pathlib, sys\npathlib.Path(__file__).with_name('ran.txt').write_text('imported')\nsys.exit(3)\n"
     )
-    # Where gazebox is found through PYTHONPATH, as when these tests are run from a checkout that is
-    # not installed, the child has to find it from another folder as well.
-    listed = [entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry]
-    if listed:
-        monkeypatch.setenv("PYTHONPATH", os.pathsep.join(str(pathlib.Path(entry).resolve()) for entry in listed))
+    found_from_any_folder(monkeypatch)
     monkeypatch.chdir(project)
     monkeypatch.setenv(config.FACE_MODEL_ENV, str(tmp_path / "no-such.task"))
     assert setup.calibrate_in_child(0) == 1  # gazebox's own answer to a face model that is not there
     assert not (project / "ran.txt").exists()
     assert f"gazebox: {config.FACE_MODEL_ENV} is set to" in capfd.readouterr().err
+
+
+def found_from_any_folder(monkeypatch) -> None:
+    """Where gazebox is found through PYTHONPATH, as when these tests are run from a checkout that is not
+    installed, a child has to find it from another folder as well."""
+    listed = [entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry]
+    if listed:
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join(str(pathlib.Path(entry).resolve()) for entry in listed))
+
+
+def test_a_child_is_told_in_full_where_the_data_folder_and_the_face_model_are(monkeypatch, tmp_path):
+    """Both may be named from the folder gazebox was started in, as in `GAZEBOX_FACE_MODEL=face_landmarker.task
+    gazebox` after a download into that folder. A child starts in another folder, and would look from there."""
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    here = pathlib.Path.cwd()
+    monkeypatch.setenv(config.FACE_MODEL_ENV, "face_landmarker.task")
+    monkeypatch.setenv("GAZEBOX_HOME", "gbx")
+    env = config.child_env()
+    assert env[config.FACE_MODEL_ENV] == str(here / "face_landmarker.task") and env["GAZEBOX_HOME"] == str(here / "gbx")
+    # Everything else is this process's environment, and that is left as it was typed.
+    ours = (config.FACE_MODEL_ENV, "GAZEBOX_HOME")
+    assert {k: v for k, v in env.items() if k not in ours} == {k: v for k, v in os.environ.items() if k not in ours}
+    assert os.environ[config.FACE_MODEL_ENV] == "face_landmarker.task" and os.environ["GAZEBOX_HOME"] == "gbx"
+    # A model under ~ is where this process finds it: in the user's home folder.
+    monkeypatch.setenv(config.FACE_MODEL_ENV, "~/models/face_landmarker.task")
+    assert config.child_env()[config.FACE_MODEL_ENV] == str(pathlib.Path.home() / "models" / "face_landmarker.task")
+    # Paths that are whole stay as they are, and a variable that is not set is not made up.
+    monkeypatch.setenv(config.FACE_MODEL_ENV, str(tmp_path / "mine.task"))
+    monkeypatch.setenv("GAZEBOX_HOME", str(tmp_path / "home"))
+    assert config.child_env() == dict(os.environ)
+    # So does a ~name that nobody has, which cannot be written out: the child says of it what this process would.
+    monkeypatch.setenv(config.FACE_MODEL_ENV, "~nobody-of-that-name/face_landmarker.task")
+    assert config.child_env() == dict(os.environ)
+    monkeypatch.delenv(config.FACE_MODEL_ENV)
+    monkeypatch.delenv("GAZEBOX_HOME")
+    assert config.child_env() == dict(os.environ)
+
+
+def test_a_real_child_finds_a_face_model_and_a_data_folder_named_from_the_starting_folder(monkeypatch, tmp_path):
+    """`gazebox doctor --json` in a real child process, as the walk-through runs it, says what it found where."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "face_landmarker.task").write_bytes(b"stands in for the model")
+    found_from_any_folder(monkeypatch)
+    monkeypatch.chdir(project)
+    here = pathlib.Path.cwd()
+    monkeypatch.setenv(config.FACE_MODEL_ENV, "face_landmarker.task")
+    monkeypatch.setenv("GAZEBOX_HOME", "gbx")
+    assert config.child_cwd() == "gbx"  # the child does start in another folder than this one
+    ran, really_run = [], subprocess.run
+    monkeypatch.setattr(setup.subprocess, "run", lambda cmd, **kwargs: ran.append(really_run(cmd, **kwargs)) or ran[-1])
+    setup.screen_recording_now()
+    [done] = ran
+    report = json.loads(done.stdout)
+    assert report["face_model"] == {"path": str(here / "face_landmarker.task"), "present": True, "from_env": True}
+    assert report["data_dir"] == str(here / "gbx") and not (project / "gbx" / "gbx").exists()
+
+
+def test_a_real_calibration_looks_for_the_face_model_from_the_starting_folder(monkeypatch, tmp_path, capfd):
+    """The calibration child, stopped before it reaches a camera by a model that is not there: it says where it
+    looked, and that is the folder gazebox was started in and not the one the child runs in."""
+    project = tmp_path / "project"
+    project.mkdir()
+    found_from_any_folder(monkeypatch)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv(config.FACE_MODEL_ENV, "no-such.task")
+    assert config.child_cwd() == str(config.home())
+    assert setup.calibrate_in_child(0) == 1
+    looked = pathlib.Path.cwd() / "no-such.task"
+    assert f"gazebox: {config.FACE_MODEL_ENV} is set to {looked}, and there is no such file." in capfd.readouterr().err
 
 
 def test_accessibility_being_off_does_not_stand_in_the_way(mac):

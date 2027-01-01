@@ -138,6 +138,28 @@ def child_cwd() -> str | None:
         return None
 
 
+def child_env() -> dict[str, str]:
+    """The environment for a child started in child_cwd(): this process's, with gazebox's own paths in full.
+
+    GAZEBOX_HOME and GAZEBOX_FACE_MODEL may name a place from the folder
+    gazebox was started in, as in `GAZEBOX_FACE_MODEL=face_landmarker.task
+    gazebox` after a download into that folder. A child that starts in
+    another folder would look from there, and find neither the model nor
+    the calibration it is to replace. Each is written out the way this
+    process reads it: home() for the one, tracker.ensure_face_model, which
+    takes a leading ~ for the user's home, for the other.
+    """
+    env = dict(os.environ)
+    try:
+        if "GAZEBOX_HOME" in env:
+            env["GAZEBOX_HOME"] = str(home().absolute())
+        if env.get(FACE_MODEL_ENV):
+            env[FACE_MODEL_ENV] = str(Path(env[FACE_MODEL_ENV]).expanduser().absolute())
+    except (OSError, RuntimeError):
+        pass  # no folder to count from, or a ~name nobody has: the child gets what was typed
+    return env
+
+
 def record_python() -> None:
     """Remember this interpreter so the Codex plugin's launcher can find gazebox.
 

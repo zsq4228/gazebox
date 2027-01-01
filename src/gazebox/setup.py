@@ -797,7 +797,9 @@ def screen_recording_now() -> str:
     """
     try:
         cmd = [sys.executable, "-m", "gazebox", "doctor", "--json", "--skip-camera"]
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=config.child_cwd())
+        done = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=60, cwd=config.child_cwd(), env=config.child_env()
+        )
         return str(json.loads(done.stdout)["screen_recording"])
     except Exception:
         return permissions.screen_recording()
@@ -816,7 +818,7 @@ def calibrate_in_child(camera_index: int) -> int:
     cmd = [sys.executable, "-m", "gazebox", "calibrate", "--camera", str(camera_index)]
     try:
         sys.stdout.flush()  # what was said so far goes out before what the child prints
-        return subprocess.run(cmd, cwd=config.child_cwd()).returncode
+        return subprocess.run(cmd, cwd=config.child_cwd(), env=config.child_env()).returncode
     except OSError as e:
         print(f"The calibration could not be started ({e}).")
         return 1
