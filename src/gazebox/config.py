@@ -6,6 +6,8 @@ import difflib
 import json
 import math
 import os
+import shlex
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -264,6 +266,28 @@ HOTKEY_BACKENDS = ("pynput", "quartz", "auto")
 EFFORTS = ("low", "medium", "high")
 RECENTER_MODES = ("start", "off")
 BOX_FOLLOW_MODES = ("steady", "drag")
+
+
+def install_command(package: str, has_pip: bool | None = None) -> str:
+    """The line to paste into a terminal to install `package` into the Python gazebox is running in.
+
+    It names that Python: the `pip` a shell finds may belong to another
+    one. And it names the package, not an extra of gazebox, which pip only
+    knows where gazebox was installed after the extra existed. An
+    environment made by uv has no pip, and `has_pip` says whether this one
+    has (left out: it is looked for).
+    """
+    python = shlex.quote(sys.executable or "python3")
+    if has_pip is None:
+        try:
+            import importlib.util
+
+            has_pip = importlib.util.find_spec("pip") is not None
+        except Exception:
+            has_pip = True
+    if has_pip:
+        return f"{python} -m pip install {package}"
+    return f"uv pip install --python {python} {package}"
 
 
 class ConfigError(ValueError):
@@ -531,7 +555,7 @@ def read_config(path: Path | None = None) -> dict:
         # was brought up to date without its dependencies.
         raise ConfigError(
             f"cannot read {path}: on this Python that needs the tomli package.\n"
-            "Install it where gazebox is installed (pip install tomli) and run gazebox again."
+            f"Install it: {install_command('tomli')}\nThen run gazebox again."
         ) from None
     try:
         raw = toml.loads(text)

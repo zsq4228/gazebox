@@ -52,7 +52,6 @@ import importlib.util
 import math
 import os
 import re
-import shlex
 import sys
 import threading
 import time
@@ -1005,10 +1004,9 @@ def ocr_install_command() -> str:
     a clone before the extra existed does not, and pip then installs nothing.
     And the `pip` a shell finds may belong to another Python.
     """
-    python = shlex.quote(sys.executable or "python3")
-    if _has_pip():
-        return f"{python} -m pip install {OCR_PACKAGE}"
-    return f"uv pip install --python {python} {OCR_PACKAGE}"
+    from gazebox import config
+
+    return config.install_command(OCR_PACKAGE, _has_pip())
 
 
 _NO_OCR = f"Text recognition is not installed. Run: {ocr_install_command()}"

@@ -267,6 +267,17 @@ def test_summary_is_json_with_a_key_per_permission(mac, monkeypatch):
     assert set(perms.PANES) <= set(data)
 
 
+def test_a_camera_permission_that_cannot_be_read_for_want_of_its_package_is_told_apart(mac, monkeypatch):
+    # The fixture's Mac has no frameworks at all, so the one that reads the camera permission is missing.
+    assert perms.camera() == "unknown" and perms.camera_package_missing() is True
+    assert perms.summary()["camera_package_missing"] is True
+    mac("AVFoundation")  # installed, whatever it then answers
+    assert perms.camera_package_missing() is False and perms.summary()["camera_package_missing"] is False
+    monkeypatch.setattr(sys, "platform", "linux")  # no such package to miss
+    monkeypatch.setitem(sys.modules, "AVFoundation", None)
+    assert perms.camera_package_missing() is False
+
+
 def test_summary_names_the_macos_version(mac, monkeypatch):
     import platform
 

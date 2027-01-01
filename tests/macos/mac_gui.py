@@ -35,6 +35,18 @@ ENABLED = sys.platform == "darwin" and os.environ.get("GAZEBOX_MAC_GUI") == "1"
 requires_mac_gui = pytest.mark.skipif(not ENABLED, reason="macOS GUI smoke test: needs a Mac and GAZEBOX_MAC_GUI=1")
 
 
+def cannot_run_here(reason: str) -> None:
+    """Leave a smoke test that this Mac does not let run, by skipping it. In CI that is a failure.
+
+    The runners are set up so that every smoke test can run, and this is the
+    only run the macOS code gets: a test that was skipped there would pass
+    for one that was run.
+    """
+    if os.environ.get("CI"):
+        pytest.fail(f"{reason}. In CI every smoke test has to run.")
+    pytest.skip(reason)
+
+
 @functools.lru_cache(maxsize=None)
 def smoke_out() -> Path:
     """Where screenshots and scenario reports are kept (one directory per test run)."""

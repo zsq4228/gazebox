@@ -16,6 +16,7 @@ no longer what the selection's screenshot showed there (marker.py).
 from __future__ import annotations
 
 import json
+import os
 import queue
 import signal
 import subprocess
@@ -130,6 +131,28 @@ CONTENT_GONE_TEXT = (
     "The marker went because what it framed had changed. "
     "--no-marker-follows-content keeps a marker until its time is up."
 )
+# For this long after it has started gazebox looks whether Qt has brought it
+# to the front, and gives the front back (GazeboxApp._poll_front). While it is
+# still in front after asking, it asks again this often.
+FRONT_WATCH_S = 5.0
+FRONT_ASK_S = 0.25
+# How often gazebox looks whether the calibration file has been replaced. Its
+# own messages tell the user to run `gazebox calibrate`, and the terminal
+# gazebox runs in is taken, so that is done in another one.
+CALIBRATION_LOOK_S = 1.0
+
+
+def calibration_stamp() -> tuple[int, int, int] | None:
+    """What tells one saved calibration file from the next: when it was written, its size, and which file it is.
+
+    None when there is no file. A calibration is saved to a new file that
+    takes the old one's place, so every save gives another answer.
+    """
+    try:
+        found = os.stat(config.calibration_path())
+    except OSError:
+        return None
+    return (found.st_mtime_ns, found.st_size, found.st_ino)
 
 
 def can_enrich() -> bool:
@@ -213,6 +236,47 @@ def text_blocked() -> str:
     return (
         "Text recognition is not installed, so the text in a selection is not read. "
         f"To get it: {context.ocr_install_command()}\n"
+    )
+
+
+def capture_blocked() -> str | None:
+    """What to say when Screen Recording is off; None when it is on, cannot be read, or this is not macOS.
+
+    macOS then hands over a picture all the same, of the desktop picture
+    with no window on it, so nothing fails and only the user can be told.
+    The first line says what is wrong and the rest what to do.
+
+    macOS fixes its answer when a process starts. A gazebox that was
+    running while the permission was switched on still reads it as off, and
+    the remedy is the same for it: the switch is on, and has yet to take effect.
+    """
+    try:
+        from gazebox import permissions
+
+        if permissions.screen_recording() != permissions.DENIED:
+            return None
+        host = permissions.host_name()
+        return (
+            f"Screen Recording is off for {host}, so a capture shows only the desktop picture.\n"
+            f"Turn it on in {permissions.settings_path('screen_recording')}. Then, or if it is on there already, "
+            f"quit {host}, open it again and start gazebox."
+        )
+    except Exception:
+        return None
+
+
+def snap_blocked() -> str:
+    """A line for start-up when --snap cannot work for want of the anthropic package; empty when it is there."""
+    try:
+        import importlib.util
+
+        if importlib.util.find_spec("anthropic") is not None:
+            return ""
+    except Exception:
+        return ""
+    return (
+        "AI snap needs the anthropic package, which is not installed here. "
+        f"To get it: {config.install_command('anthropic')}\n"
     )
 
 
@@ -338,6 +402,7 @@ class GazeboxApp:
         self.latest_id: str | None = None  # the selection latest.json points at
         self.warming = None  # the thread loading the text recognition model, from start()
         self._reading_failed = False
+        self._snap_failure = ""  # why Claude gave no answer, as last printed
         # A capture whose record could not be written, and when to try again.
         self.unsaved: Capture | None = None
         self.unsaved_due = 0.0
@@ -346,9 +411,24 @@ class GazeboxApp:
         self.paused = False
         # `gazebox calibrate` running as a child process, started from the menu.
         self.calibrating: subprocess.Popen | None = None
+        # The app that was in front before Qt started, for as long as it may
+        # have to be given the front back (_poll_front), and what macOS said
+        # to the last request for that; None when none was made.
+        self.front = None
+        self.front_until = 0.0
+        self.front_ask_due = 0.0
+        self.handed_back: bool | None = None
+        # The calibration file as it was when gazebox last took a calibration
+        # from it, or found that it could not, and when to look at it next.
+        self.calibration_seen = calibration_stamp()
+        self.calibration_look_due = 0.0
         self.menu = None  # the menu bar item, once start() has made one
         # Why the hold key is not heard, as last reported; None while it is.
         self._hotkey_problem: str | None = None
+        # Why a capture does not show what is on the screen (Screen Recording
+        # is off), as start() found it; None when it does. macOS fixes its
+        # answer when a process starts, so it is asked once.
+        self._capture_problem: str | None = None
         # Whether selections are being marked for Skydive now. In auto mode it
         # follows the Skydive app, looked for at start and then every few seconds.
         self.skydive_on = settings.mode == "skydive"
@@ -424,7 +504,12 @@ class GazeboxApp:
 
     # ---- lifecycle -------------------------------------------------------
 
-    def start(self) -> None:
+    def start(self, front=None) -> None:
+        """Start tracking, listening and drawing, and say in the terminal what gazebox does.
+
+        `front` is the app that was in front before Qt started, as
+        macos.frontmost_app() gave it. It gets the front back when Qt takes it.
+        """
         self.tracker.start()
         self.listener.start()
         self.overlay.show()
@@ -438,6 +523,9 @@ class GazeboxApp:
         # Asked here, before the warm-up below has a thread: both import the macOS frameworks,
         # and this thread would wait for that one to be done with them.
         blocked = controls_blocked() + text_blocked() if reads else ""
+        self._capture_problem = capture_blocked()
+        if self._capture_problem:
+            self._refresh_menu()  # its first line says what is in the way
         err = f"{self.model.error_px:.0f} px" if self.model.error_px else "unknown"
         key = self.settings.hotkey
         print(
@@ -456,7 +544,8 @@ class GazeboxApp:
                 else ""
             )
             + (
-                f"AI snap is on ({self.settings.model}): the best match is copied at once. "
+                snap_blocked()
+                or f"AI snap is on ({self.settings.model}): the best match is copied at once. "
                 "Tap the key for the next one, Esc for the whole region.\n"
                 if self.settings.snap
                 else "AI snap is off (use --snap to turn it on).\n"
@@ -480,12 +569,16 @@ class GazeboxApp:
                 self.warming = context.warm_up()
             except Exception:
                 self.warming = None
+        if self._capture_problem:
+            # Below the hints, where it is seen. The overlay says it with each selection (see _outcome).
+            print(self._capture_problem)
         self._check_listener()
         if self.listener.warning and not self._hotkey_problem:
             print(self.listener.warning)
         # The dot waits for a tap of the key, so it is no use while the key is not heard.
         if self.settings.recenter == "start" and not self._hotkey_problem:
             self._invite_recenter(self.clock(), RECENTER_INVITE)
+        self.front, self.front_until = front, self.clock() + FRONT_WATCH_S
 
     def shutdown(self) -> None:
         self.timer.stop()
@@ -533,7 +626,8 @@ class GazeboxApp:
             return "Calibrating"
         if self.paused:
             return "Paused"
-        for problem in (self.tracker.error, self._hotkey_problem):
+        # Without the camera or the key there is no selection at all, so those come first.
+        for problem in (self.tracker.error, self._hotkey_problem, self._capture_problem):
             if problem:
                 return headline(problem)
         error = f"{self.model.error_px:.0f} px" if self.model.error_px else "unknown"
@@ -606,20 +700,75 @@ class GazeboxApp:
         self.calibrating = None
         from gazebox.setup import load_calibration
 
-        model, problem = load_calibration() if child.returncode == 0 else (None, None)
+        model, problem = None, None
+        if child.returncode == 0:
+            # Noted before the file is read, so that the look at the file
+            # (_poll_calibration_file) does not take the same one up again.
+            self.calibration_seen = calibration_stamp()
+            model, problem = load_calibration()
         if model is not None:
             self._use_model(model)
-            err = f"{model.error_px:.0f} px" if model.error_px else "unknown"
-            print(
-                f"Using the new calibration: error {err}, box {self.box_wh[0]} x {self.box_wh[1]} px.\n"
-                + cap_notice(self.box_cap, self.coverage, self.settings.box_coverage)
-                + "Tracking again."
-            )
+            print(self._new_calibration_text() + "Tracking again.")
         elif problem:
             print(f"The new calibration in {problem}, so the one from before stays in use. Tracking again.")
         else:
             print("No new calibration was saved, so the one from before stays in use. Tracking again.")
         self._resume()
+
+    def _new_calibration_text(self, short: bool = False) -> str:
+        """What is said of the calibration just taken up. In full, for the terminal: its error, its box, and a
+        cap that bites, each on a line. `short`, for the overlay: its error."""
+        err = f"{self.model.error_px:.0f} px" if self.model.error_px else "unknown"
+        if short:
+            return f"Using the new calibration: error {err}"
+        return (
+            f"Using the new calibration: error {err}, box {self.box_wh[0]} x {self.box_wh[1]} px.\n"
+            + cap_notice(self.box_cap, self.coverage, self.settings.box_coverage)
+        )
+
+    def _mid_selection(self) -> bool:
+        """Whether a selection is being made or worked on: the key is down, its record is not final, or Claude's
+        candidates are up."""
+        return self.machine.holding or self.capture is not None or self.pending is not None or bool(self.candidates)
+
+    def _poll_calibration_file(self, now: float) -> None:
+        """Take up a calibration that was saved while gazebox runs, by `gazebox calibrate` in another terminal.
+
+        The file is looked at every CALIBRATION_LOOK_S, and read only when
+        it is another file than the one last seen. A calibration that loads
+        is used from then on, as after the menu's Recalibrate. A file that
+        cannot be used is said once, and the calibration in use stays.
+
+        A selection under way is finished first: the box that was up is the
+        box that is captured, and its record says what it was made with.
+        While gazebox's own calibration window is open nothing is taken up
+        either: what that saves is taken up when it closes.
+        """
+        if now < self.calibration_look_due or self.calibrating is not None or self._mid_selection():
+            return
+        self.calibration_look_due = now + CALIBRATION_LOOK_S
+        stamp = calibration_stamp()
+        if stamp == self.calibration_seen:
+            return
+        self.calibration_seen = stamp
+        if stamp is None:
+            return  # the file is gone, and the calibration in use is none the worse for it
+        from gazebox.setup import load_calibration
+
+        model, problem = load_calibration()
+        if model is None:
+            print(
+                f"The calibration now in {problem}, so the one from before stays in use. "
+                "Run `gazebox calibrate` again."
+            )
+            return
+        self._use_model(model)
+        print(self._new_calibration_text(), end="")
+        self._refresh_menu()
+        if self.state.pin is None and self.state.dot is None:
+            # Whoever ran the calibration is looking at another terminal, so the screen says it
+            # too, unless a marker or the re-centre dot is up: those are not taken down for this.
+            self._flash(None, self._new_calibration_text(short=True), seconds=NOTICE_S, say=False)
 
     def set_skydive(self, on: bool) -> None:
         """Mark selections for Skydive, or stop, for the rest of this run, whether or not Skydive is running.
@@ -797,11 +946,41 @@ class GazeboxApp:
         self.state = self._State()
         self._dirty = True
 
+    # ---- the front ---------------------------------------------------------
+
+    def _poll_front(self, now: float) -> None:
+        """Give the front back to the app that had it before Qt started, once Qt has taken it.
+
+        On macOS Qt brings a program that is not an app bundle to the front
+        when its event loop starts, so that a window it opens does not end
+        up behind the terminal. gazebox has no window to type in: its
+        overlay lets every click and key through. In front, it only keeps
+        the keyboard from the terminal it was started from, where Ctrl+C
+        would then do nothing until the terminal was clicked.
+
+        Qt asks macOS for the front as the loop starts, and macOS gives it
+        a moment later. So this looks from the first turn of the loop on,
+        and for FRONT_WATCH_S. After that nothing of gazebox's own brings it
+        to the front, and the app noted at start may not be the one the
+        user is in any more.
+        """
+        if self.front is None:
+            return
+        if now >= self.front_until:
+            self.front = None
+            return
+        if now < self.front_ask_due or not macos.is_active():
+            return
+        self.front_ask_due = now + FRONT_ASK_S
+        self.handed_back = macos.activate(self.front)
+
     # ---- main loop ------------------------------------------------------
 
     def step(self) -> None:
         now = self.clock()
+        self._poll_front(now)
         self._poll_calibration()
+        self._poll_calibration_file(now)
         self._poll_mode(now)
         samples = self.tracker.drain()
         if self.paused:
@@ -1218,7 +1397,7 @@ class GazeboxApp:
         self.capture = Capture(frame, scale, rect, centre, png, record, self.clock() + AFTER_MARKER_S, outcome)
         if not self.settings.snap:
             self._point_at(rect)
-            self._flash(rect, self._done_text("Region copied"), pin=True)
+            self._flash_outcome(rect, "Region copied")
             return
         self.region, self.region_rgb, self.region_scale, self.region_record = rect, rgb, scale, record
         if outcome is None and self.settings.snap_elements:
@@ -1565,14 +1744,14 @@ class GazeboxApp:
             done.append("pointer moved")
         if pinned:
             done.append("marked")
-        text = " · ".join(done)
+        text, seconds = self._outcome(" · ".join(done))
         if pinned:
             self.state = self._State(pin=frame, pin_label=context.element_name(element), status=text)
             if fresh or not self.pin_until:
                 self.pin_until = now + self.pin_s
         else:
             self.state = self._State(flash=frame, status=text)
-        self.flash_until = now + FLASH_S
+        self.flash_until = now + seconds
         self._dirty = True
 
     def _say_reading_failed(self, error: Exception) -> None:
@@ -1596,17 +1775,33 @@ class GazeboxApp:
         except Exception as e:
             self._finish_region()
             self._point_at(self.region)
-            self._flash(self.region, self._done_text(f"AI failed ({e}); region kept"), pin=True)
+            self._snap_failed(e)
             return
         if not cands:
             self._finish_region()
             self._point_at(self.region)
-            self._flash(self.region, self._done_text("No clear target; region kept"), pin=True)
+            self._flash_outcome(self.region, "No clear target; region kept")
             return
         self.candidates = cands
         self.committed = {}
         self._commit(0)
         self.machine.enter_review(now)
+
+    def _snap_failed(self, error: Exception) -> None:
+        """Claude gave no answer, so the region stays the selection, and the user is told why.
+
+        The overlay has room for what is wrong in a few words, which is
+        where an error's text starts, and shows it for as long as a notice.
+        The terminal gets the whole text with what to do about it, once for
+        as long as the same thing goes wrong.
+        """
+        why = str(error) or type(error).__name__
+        if why != self._snap_failure:
+            print(f"AI snap failed: {why}")
+            self._snap_failure = why
+        short = why.split(". ")[0].split("\n")[0].rstrip(".")
+        text, seconds = self._outcome(self._done_text(f"AI failed ({short}); region kept"))
+        self._flash(self.region, text, pin=True, seconds=max(seconds, NOTICE_S))
 
     def _commit(self, index: int) -> None:
         """Make candidate `index` the selection, now: latest.json, clipboard, pointer, marker.
@@ -1677,7 +1872,7 @@ class GazeboxApp:
         if self.region_rgb is not None:
             self._to_clipboard(self.region_rgb)
         self._point_at(self.region)
-        self._flash(self.region, self._done_text("Region copied"), pin=True)
+        self._flash_outcome(self.region, "Region copied")
 
     # ---- helpers ---------------------------------------------------------
 
@@ -1708,6 +1903,17 @@ class GazeboxApp:
             text += " · marked"
         return text
 
+    def _outcome(self, text: str) -> tuple[str, float]:
+        """What the overlay says of a selection that was made, and for how long: `text`, as a rule.
+
+        With Screen Recording off the picture that was saved and copied is
+        of the desktop picture and not of what the user looked at. Then the
+        overlay says that, every time, for as long as a notice takes to read.
+        """
+        if self._capture_problem:
+            return headline(self._capture_problem), NOTICE_S
+        return text, FLASH_S
+
     def _flash(
         self, rect: Rect | None, text: str, pin: bool = False, seconds: float = FLASH_S, say: bool = True
     ) -> None:
@@ -1727,6 +1933,11 @@ class GazeboxApp:
             print(text)
         self.flash_until = now + seconds
         self._dirty = True
+
+    def _flash_outcome(self, rect: Rect | None, text: str) -> None:
+        """Show what became of a selection whose region is `rect`, and leave the marker on it."""
+        text, seconds = self._outcome(self._done_text(text))
+        self._flash(rect, text, pin=True, seconds=seconds)
 
     def _unpin(self) -> None:
         self.pin_until = 0.0
@@ -1752,7 +1963,8 @@ class GazeboxApp:
 
         The clipboard is read and compared, because Qt does not say when
         another app has taken it: on macOS it only looks when its own app
-        comes to the front, which gazebox never does. Reading it does look.
+        comes to the front, which gazebox does not once it has started.
+        Reading it does look.
         When that cannot be done the answer is no, and the clipboard is left
         as it is.
         """
@@ -1787,6 +1999,10 @@ def run_app(settings: config.Settings) -> int:
     if model is None:
         print(f"The calibration in {problem}. Run `gazebox calibrate`.")
         return 1
+    # Who is in front now, which on macOS is the terminal gazebox was started
+    # from. Noted before Qt starts, because Qt brings this process to the
+    # front when its event loop starts. The app gives the front back then.
+    front = macos.frontmost_app()
     from PySide6.QtWidgets import QApplication
 
     # The application object may be there already, when a calibration window
@@ -1800,7 +2016,7 @@ def run_app(settings: config.Settings) -> int:
     app = GazeboxApp(settings, model, qt_app)
     setup.write_pid()
     try:
-        app.start()
+        app.start(front)
         return qt_app.exec()
     finally:
         app.shutdown()

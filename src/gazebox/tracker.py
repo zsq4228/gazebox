@@ -20,6 +20,8 @@ from gazebox.features import extract_features
 
 # The download gives up when the server is silent for this long ...
 DOWNLOAD_TIMEOUT_S = 20.0
+# ... when there is no connection at all after this long, whatever was tried ...
+CONNECT_LIMIT_S = 60.0
 # ... and when the whole file has not arrived after this long, however steadily it trickles in.
 DOWNLOAD_LIMIT_S = 300.0
 DOWNLOAD_CHUNK = 64 * 1024
@@ -70,6 +72,49 @@ def ensure_face_model(path: Path | None = None, opener=None, live: bool | None =
     return path
 
 
+def _connect(opener, url: str):
+    """The open response for `url`. _BadDownload when there is none after CONNECT_LIMIT_S.
+
+    urllib gives each address of the host the whole timeout in turn, and
+    the model's host has a dozen. On a network that drops what is sent to
+    it, that comes to minutes of waiting on one line. So the connection is
+    made on a thread of its own and given up from here when its time is up.
+    A response that arrives after that is closed and not used.
+    """
+    answer: queue.SimpleQueue = queue.SimpleQueue()
+    given_up = threading.Event()
+
+    def close_late() -> None:
+        try:
+            response, _ = answer.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            if response is not None:
+                response.close()
+        except Exception:
+            pass
+
+    def connect() -> None:
+        try:
+            answer.put((opener(url, timeout=DOWNLOAD_TIMEOUT_S), None))
+        except BaseException as e:
+            answer.put((None, e))
+        if given_up.is_set():
+            close_late()
+
+    threading.Thread(target=connect, name="gazebox-download", daemon=True).start()
+    try:
+        response, error = answer.get(timeout=CONNECT_LIMIT_S)
+    except queue.Empty:
+        given_up.set()
+        close_late()  # one that arrived just now, before the thread could know
+        raise _BadDownload(f"there was no connection after {CONNECT_LIMIT_S:.0f} s") from None
+    if error is not None:
+        raise error
+    return response
+
+
 def _download_face_model(path: Path, opener, live: bool, clock) -> None:
     """Fetch the model to `path` through a .part file, so that `path` only ever holds the whole, checked file."""
     url, size = config.FACE_MODEL_URL, config.FACE_MODEL_BYTES
@@ -87,7 +132,7 @@ def _download_face_model(path: Path, opener, live: bool, clock) -> None:
         else:
             print(f"{label}: {mb:.1f} MB ...", flush=True)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with opener(url, timeout=DOWNLOAD_TIMEOUT_S) as response, open(part, "wb") as out:
+        with _connect(opener, url) as response, open(part, "wb") as out:
             while True:
                 chunk = response.read(DOWNLOAD_CHUNK)
                 if not chunk:
@@ -198,27 +243,56 @@ def camera_error(camera_index: int, status: str) -> str:
             "then start gazebox again."
         )
     if status == permissions.NOT_ASKED:
+        # An app that does not declare a use for the camera cannot ask for it. Terminal can.
+        elsewhere = (
+            ""
+            if host == "Terminal"
+            else f" If no prompt appears, {host} cannot ask for the camera: start gazebox from Terminal instead."
+        )
         return (
             f"macOS has not been told whether {host} may use the camera.\n"
-            "Start gazebox again and choose Allow when macOS asks. If no prompt appears, "
-            f"{host} cannot ask for the camera: start gazebox from Terminal instead."
+            f"Start gazebox again and choose Allow when macOS asks.{elsewhere}"
         )
+    # With a permission that cannot be read, OpenCV asks macOS itself when it opens the camera. It
+    # asks from the tracker's thread and gives up while the prompt is still on the screen.
+    asking = (
+        " If macOS is asking about the camera just now, choose Allow and start gazebox again."
+        if status == permissions.UNKNOWN
+        else ""
+    )
     return (
         f"Camera {camera_index} did not open: another app is using it, or there is no camera {camera_index}.\n"
-        "Close the app that has the camera, or pick another camera with --camera."
+        f"Close the app that has the camera, or pick another camera with --camera.{asking}"
     )
 
 
-def open_camera(camera_index: int, wait_s: float = CAMERA_OPEN_WAIT_S, stop: threading.Event | None = None):
+def face_model_error(path, error: Exception) -> str:
+    """What to say of a face model that is on disk and does not load: first line what, then what to do.
+
+    gazebox's own download checks the file before it is put in place, so
+    this is a file that got there some other way: cut short, or not the model.
+    """
+    if os.environ.get(config.FACE_MODEL_ENV):
+        remedy = (
+            f"Point {config.FACE_MODEL_ENV} at a face_landmarker.task, or unset it and gazebox downloads the "
+            "model itself."
+        )
+    else:
+        remedy = "Delete that file and start gazebox again: it downloads the model afresh."
+    return f"The face model at {path} could not be loaded ({error}).\n{remedy}"
+
+
+def open_camera(camera_index: int, wait_s: float | None = None, stop: threading.Event | None = None):
     """An opened cv2.VideoCapture for the camera, or None when it did not open within `wait_s`.
 
     A camera that fails to open is tried again every CAMERA_RETRY_S until
-    then. `stop`, once set, ends the wait early.
+    then. Left out, `wait_s` is CAMERA_OPEN_WAIT_S. `stop`, once set, ends
+    the wait early.
     """
     import cv2
 
     stop = stop or threading.Event()
-    deadline = time.monotonic() + wait_s
+    deadline = time.monotonic() + (CAMERA_OPEN_WAIT_S if wait_s is None else wait_s)
     while True:
         cap = cv2.VideoCapture(camera_index)
         if cap.isOpened():
@@ -353,7 +427,12 @@ class GazeTracker:
             num_faces=1,
             **recording,
         )
-        landmarker = vision.FaceLandmarker.create_from_options(options)
+        try:
+            landmarker = vision.FaceLandmarker.create_from_options(options)
+        except Exception as e:
+            cap.release()
+            self.error = face_model_error(self.model_path, e)
+            return
         last_ts = -1
         frames, fps_t0 = 0, time.monotonic()
         try:

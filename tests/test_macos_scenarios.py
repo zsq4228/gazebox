@@ -18,7 +18,11 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+import test_app  # noqa: E402
 from gazebox import context  # noqa: E402
+
+# The Qt application and a fitted model, as the tests of the app have them.
+qt_app, model = test_app.qt_app, test_app.model
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "darwin", reason="on a Mac these scenarios run for real in tests/macos/"
@@ -180,6 +184,13 @@ def test_the_selection_scenario_runs_to_the_end(scenarios, selection_run):
     said = result["start_text"]
     assert said.startswith("gazebox running.") and said.rstrip().endswith("Ctrl+C to quit.") and result["start_s"] >= 0
     assert "Each selection is kept in" in said and "Text recognition" not in said and "Accessibility" not in said
+    # Nobody is in front here: the app notes nobody, and never asks for anybody to be given the front back.
+    nobody = {"pid": None, "name": None}
+    assert result["front"] == {
+        "own_pid": result["front"]["own_pid"], "before": nobody, "noted": None, "started": nobody, "selected": nobody,
+        "handed_back": None,
+    }  # fmt: skip
+    assert isinstance(result["front"]["own_pid"], int) and result["front"]["own_pid"] != result["helper_pid"]
 
     # The synthetic calibration puts the gaze where the scenario means it to be, to the pixel.
     button, gaze = result["widgets"]["button"], result["gaze"]
@@ -196,6 +207,7 @@ def test_the_selection_scenario_runs_to_the_end(scenarios, selection_run):
     assert record["enrichment"]["status"] == "skipped" and "macOS" in record["enrichment"]["reason"]
     crops = result["crops"]
     assert crops["image"]["wh"] == [2 * w, 2 * h] and crops["image"]["spread"] > 2  # 2 px to the point, not blank
+    assert crops["image"]["box_edge"] < 0.1  # and nothing of the box on its edge
     assert crops["region_image"] is None and max(crops["context_image"]["wh"]) <= 1568
     assert sorted(name.split("/", 1)[1] for name in result["home"] if name.startswith("selections/")) == sorted(
         [f"{record['id']}.json", f"{record['id']}.png", Path(record["context_image"]).name]
@@ -282,11 +294,20 @@ def as_on_a_mac(linux: dict) -> dict:
             "becomes that control (--no-snap-elements keeps the box).",
         ),
     )  # fmt: skip
+    # Qt brought the scenario's process to the front as its event loop started, and the app gave the front back.
+    helper = {"pid": report["helper_pid"], "name": "Python"}
+    report["front"].update(
+        before=dict(helper), noted=report["helper_pid"], started=dict(helper), selected=dict(helper), handed_back=True
+    )
     pin = marker_rect(Rect(*button), *report["screen"]).as_list()
     report["marked"].update(pin=pin, pin_label="Export report", marker_pixels=6400)
     report["clipboard_wh"] = [2 * button[2], 2 * button[3]]
-    report["crops"]["image"] = {"path": record["image"], "wh": [2 * button[2], 2 * button[3]], "spread": 40.0}
-    report["crops"]["region_image"] = {"path": saved["image"], "wh": [2 * saved["rect"][2], 2 * saved["rect"][3]], "spread": 60.0}
+    report["crops"]["image"] = {
+        "path": record["image"], "wh": [2 * button[2], 2 * button[3]], "spread": 40.0, "box_edge": 0.0
+    }  # fmt: skip
+    report["crops"]["region_image"] = {
+        "path": saved["image"], "wh": [2 * saved["rect"][2], 2 * saved["rect"][3]], "spread": 60.0, "box_edge": 0.0
+    }  # fmt: skip
     report["home"] = ["latest.json"] + [
         f"selections/{name}" for name in (f"{selection}.json", f"{selection}.png", f"{selection}.element.png", picture)
     ]
@@ -309,7 +330,7 @@ def test_the_selection_smoke_tests_hold_together_on_a_report_shaped_like_a_mac_s
 
     good = as_on_a_mac(selection_run[0])
     tests = {name: fn for name, fn in vars(smoke).items() if name.startswith("test_")}
-    assert len(tests) == 9
+    assert len(tests) == 10
 
     def failing(report) -> set:
         monkeypatch.setitem(smoke._reports, "app_selection", report)
@@ -352,8 +373,17 @@ def test_the_selection_smoke_tests_hold_together_on_a_report_shaped_like_a_mac_s
     assert broken(lambda r: r.update(clipboard_wh=r["crops"]["region_image"]["wh"])) == {
         "test_the_clipboard_holds_the_button_s_crop"
     }
+    # The selection box still on the screen when the screenshot was taken: its line is all round the crop.
+    assert broken(lambda r: r["crops"]["region_image"].update(box_edge=0.97)) == {
+        "test_the_saved_crops_are_what_the_rects_and_the_screen_scale_imply_and_not_blank"
+    }
     not_installed = "Text recognition is not installed, so the text in a selection is not read.\n"
     assert broken(lambda r: r.update(start_text=r["start_text"] + not_installed)) == {
+        "test_starting_cold_the_app_finds_what_it_reads_the_screen_with"
+    }
+    # A runner has Screen Recording, so an app that says it is off has read the permission wrong.
+    no_capture = "\nScreen Recording is off for Terminal, so a capture shows only the desktop picture.\n"
+    assert broken(lambda r: r.update(start_text=r["start_text"] + no_capture)) == {
         "test_starting_cold_the_app_finds_what_it_reads_the_screen_with"
     }
     assert broken(lambda r: r["second"]["record"].update(enrichment={"status": "pending"})) == {
@@ -370,6 +400,41 @@ def test_the_selection_smoke_tests_hold_together_on_a_report_shaped_like_a_mac_s
     assert "test_the_scenario_ran_to_its_end_on_a_mac_that_lets_it" in broken(
         lambda r: r.update(listener={"active": None, "problem": "gazebox cannot see the hold key"})
     )
+    # Who has the keyboard: gazebox itself in front once it has started, or after a selection, is what the
+    # test of the front is there for. So is an app that gazebox did not note, and a question that failed.
+    front = "test_the_app_that_was_in_front_is_still_in_front_when_gazebox_has_started_and_after_a_selection"
+    assert broken(lambda r: r["front"]["started"].update(pid=r["front"]["own_pid"], name="Python")) == {front}
+    assert broken(lambda r: r["front"]["selected"].update(pid=r["front"]["own_pid"], name="Python")) == {front}
+    assert broken(lambda r: r["front"].update(noted=None)) == {front}
+    assert broken(lambda r: r["front"].update(before={"pid": 321, "name": "Finder"})) == {front}
+    assert broken(lambda r: r["front"].update(started={"failed": "RuntimeError('could not ask who is in front')"})) == {front}
+    assert broken(lambda r: r["front"].update(selected=None)) == {front}  # the scenario never got that far
+    # What macOS answered is printed for whoever reads the run, and not asserted: a Qt that no longer
+    # takes the front leaves nothing to give back.
+    assert broken(lambda r: r["front"].update(handed_back=None)) == set()
+
+
+def test_who_is_in_front_is_asked_in_a_process_of_its_own(scenarios, tmp_path, monkeypatch):
+    """The question itself only runs on a Mac. Here it is put to a made-up AppKit, to see that the little
+    program runs and that its answer is read right, a name with a space in it included."""
+    assert scenarios.app_in_front() == {"pid": None, "name": None}  # not a Mac: nothing is asked
+    (tmp_path / "AppKit.py").write_text(
+        "class App:\n"
+        "    def processIdentifier(self): return 4242\n"
+        "    def localizedName(self): return 'Visual Studio Code'\n"
+        "class NSWorkspace:\n"
+        "    @staticmethod\n"
+        "    def sharedWorkspace(): return NSWorkspace()\n"
+        "    def frontmostApplication(self): return App()\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.setattr(scenarios.sys, "platform", "darwin")
+    assert scenarios.app_in_front() == {"pid": 4242, "name": "Visual Studio Code"}
+    # No app in front, or no AppKit: the scenario is told, and reports it in place of an answer.
+    (tmp_path / "AppKit.py").write_text("raise ImportError('no AppKit here')\n")
+    with pytest.raises(RuntimeError, match="could not ask who is in front"):
+        scenarios.app_in_front()
+    assert "failed" in scenarios.guarded(scenarios.app_in_front)
 
 
 def test_the_calibration_made_for_the_selection_scenario_is_exact(scenarios):
@@ -399,6 +464,37 @@ def test_the_stand_in_tracker_hands_over_frames_at_a_camera_s_pace(scenarios, mo
     assert tracker.drain() == []
     clock["t"] += 0.02
     assert tracker.drain() == [(100.036, "the features")]
+
+
+def test_box_on_the_edge_tells_a_crop_taken_with_the_box_up_from_a_clean_one(scenarios, monkeypatch, qt_app, model):
+    """Measured on what the overlay really paints: a desktop, the box on it, and the crop the app would cut."""
+    import cv2
+    import numpy as np
+
+    from gazebox.capture import crop
+    from gazebox.overlay import OverlayState
+    from gazebox.selection import Rect
+
+    a = test_app.make_app(monkeypatch, qt_app, model)
+    rect = Rect(a.screen_w // 2 - 150, a.screen_h // 2 - 120, 300, 240)
+    for pixels_per_point in (2, 1):  # a laptop's own screen, and a runner's
+        for seed in (1, 2):
+            desktop = test_app.picture(a, seed)
+            a.overlay.state = OverlayState(box=rect)
+            with_the_box = test_app.screen_with_overlay(a, desktop)
+            a.overlay.state = OverlayState()
+            clean = test_app.screen_with_overlay(a, desktop)
+            if pixels_per_point == 1:
+                with_the_box, clean = with_the_box[::2, ::2], clean[::2, ::2]
+
+            def saved(frame):
+                return cv2.cvtColor(crop(np.ascontiguousarray(frame), rect, pixels_per_point), cv2.COLOR_RGB2BGR)
+
+            assert scenarios.box_on_the_edge(saved(with_the_box)) > 0.8
+            assert scenarios.box_on_the_edge(saved(clean)) < 0.02
+    # A made-up screenshot, as the scenario has it anywhere but on a Mac, is clean as well.
+    made_up = scenarios.made_up_screen(400, 300)
+    assert scenarios.box_on_the_edge(cv2.cvtColor(crop(made_up, Rect(50, 40, 200, 150), 2.0), cv2.COLOR_RGB2BGR)) < 0.1
 
 
 def test_marker_pixels_counts_the_marker_colour_around_a_rect(scenarios):

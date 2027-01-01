@@ -20,6 +20,8 @@ pytest
 
 The tests need no camera and no screen. They use synthetic gaze data, fake keys, a made-up Mac and a mocked Claude API, and Qt paints offscreen. On Linux, Qt needs the system OpenGL libraries (`libgl1` and `libegl1` on Debian and Ubuntu).
 
+One test file, `tests/test_real_tracker.py`, uses the real thing: it downloads the face model (3.8 MB) and runs MediaPipe on it, with made-up camera frames. Without a network it is skipped; in CI it has to run.
+
 The code that only runs on a Mac has smoke tests in `tests/macos`. They post key events, move the pointer and open System Settings, so they only run where `GAZEBOX_MAC_GUI=1` is set. CI sets it on its macOS 15 and macOS 26 runners.
 
 A change in behaviour comes with a test. For a bug, write the test that fails first.

@@ -67,15 +67,33 @@ def test_the_scenario_ran_to_its_end_on_a_mac_that_lets_it():
     assert run["box_wh"] == [BOX_PX, BOX_PX], explain(run)  # the box the context scenario's window was laid out for
 
 
+def test_the_app_that_was_in_front_is_still_in_front_when_gazebox_has_started_and_after_a_selection():
+    """Qt brings a program that is not an app bundle to the front when its event loop starts, and the app the
+    user was in loses the keyboard: after `gazebox` in a terminal, Ctrl+C there would do nothing until the
+    terminal was clicked. gazebox notes who is in front before Qt starts and gives the front back. Here that
+    app is the helper window's. Who is in front is asked in a process started for the question each time,
+    which cannot be told something out of date."""
+    run = report("app_selection")
+    front, helper = run["front"], run["helper_pid"]
+    in_front = {moment: (front[moment] or {}).get("pid") for moment in ("before", "started", "selected")}
+    # Before gazebox started, the helper's window had the keyboard, and that is the app gazebox noted.
+    assert in_front["before"] == helper and front["noted"] == helper, explain(front)
+    # It has it when gazebox is up and running, and still after a selection was made, marked and read.
+    assert in_front["started"] == helper, explain(front)
+    assert in_front["selected"] == helper, explain(front)
+    print("asked to give the front back to the app it had noted, macOS answered gazebox:", front["handed_back"])
+
+
 def test_starting_cold_the_app_finds_what_it_reads_the_screen_with():
-    """Nothing in the scenario loads a macOS framework before the app does, so this is the start a user gets:
-    the two questions about what cannot be read, the text, and only then the warm-up on its own thread."""
+    """The scenario loads a macOS framework before the app does only to note who is in front, as run_app
+    does, so this is the start a user gets: the two questions about what cannot be read, the text, and only
+    then the warm-up on its own thread."""
     run = report("app_selection")
     said = run["start_text"]
     assert said.startswith("gazebox running.") and "Each selection is kept in" in said, said
     assert "what gazebox reads at the spot" in said and "the selection becomes that control" in said, said
-    # Accessibility is on for the runner, so no line may say that it is off.
-    assert "Accessibility is off" not in said, said
+    # Accessibility and Screen Recording are on for the runner, so no line may say that either is off.
+    assert "Accessibility is off" not in said and "Screen Recording is off" not in said, said
     # Text recognition is installed on the runner (the workflow installs pyobjc-framework-Vision), so a line
     # saying that it is not would mean the import failed at start-up.
     assert run["ocr_available"] is True and "Text recognition is not installed" not in said, explain(run)
@@ -177,6 +195,9 @@ def test_the_saved_crops_are_what_the_rects_and_the_screen_scale_imply_and_not_b
     assert crops["image"]["wh"] == size(record["rect"]), explain(run)  # the button
     for name in ("image", "region_image", "context_image"):
         assert crops[name] is not None and crops[name]["spread"] > 2, explain(run)  # something is on them
+    # The box was off the screen when the screenshot was taken: the crop of the region, which is cut along
+    # the line the box was painted on, has next to none of the box's colour on its edge.
+    assert crops["region_image"]["box_edge"] < 0.1, explain(run)
     # The picture of the whole screen is kept small, and frames the button.
     assert max(crops["context_image"]["wh"]) <= 1568, explain(run)
     px = record["context_scale"]

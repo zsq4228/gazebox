@@ -244,6 +244,8 @@ def run_the_app(monkeypatch):
     monkeypatch.setattr(app_mod, "HotkeyListener", Keys)
     monkeypatch.setattr(app_mod, "can_enrich", lambda: False)  # nothing is selected here, so nothing is read
     monkeypatch.setattr(app_mod.macos, "skydive_running", lambda: False)  # the app asks as it starts
+    monkeypatch.setattr(app_mod.macos, "frontmost_app", lambda: None)  # and who is in front, and about Screen Recording
+    monkeypatch.setattr(app_mod, "capture_blocked", lambda: None)
     monkeypatch.setattr(app_mod.signal, "signal", lambda *args: None)
     QTimer.singleShot(0, app.quit)
     guard = QTimer()

@@ -37,6 +37,8 @@ def test_everything_is_false_off_macos(monkeypatch):
     assert macos.app_installed("com.apple.finder") is False and macos.skydive_installed() is False
     assert macos.main_display_size() is None
     assert macos.pump_run_loop(0.01) is False
+    assert macos.frontmost_app() is None and macos.app_pid("an app") is None
+    assert macos.is_active() is False and macos.activate("an app") is False
 
 
 def test_everything_is_false_without_the_frameworks(mac):
@@ -47,6 +49,7 @@ def test_everything_is_false_without_the_frameworks(mac):
     assert macos.app_installed("com.apple.finder") is False and macos.skydive_installed() is False
     assert macos.main_display_size() is None
     assert macos.pump_run_loop(0.01) is False
+    assert macos.frontmost_app() is None and macos.is_active() is False
 
 
 def running_apps(running):
@@ -205,3 +208,95 @@ def test_pump_run_loop_runs_the_loop_in_its_default_mode_for_that_long(mac):
 
     quartz.CFRunLoopRunInMode = broken
     assert macos.pump_run_loop(0.05) is False
+
+
+# ---- who is in front, and giving the front back ----------------------------------------------
+
+
+class RunningApp:
+    """Stands in for an NSRunningApplication."""
+
+    def __init__(self, pid, comes=True):
+        self.pid, self.comes, self.asked = pid, comes, []
+
+    def processIdentifier(self):
+        return self.pid
+
+    def activateWithOptions_(self, options):
+        self.asked.append(options)
+        return self.comes
+
+
+def appkit(mac, front=None, active=False, yields=True):
+    """AppKit as far as the front goes: the app in front, whether this process is it, and what it was asked."""
+    said = []
+
+    class Workspace:
+        def frontmostApplication(self):
+            return front
+
+    class NSWorkspace:
+        @staticmethod
+        def sharedWorkspace():
+            return Workspace()
+
+    class App:
+        def isActive(self):
+            return active
+
+        if yields:  # macOS 14 and later
+
+            def yieldActivationToApplication_(self, app):
+                said.append(("yield", app))
+
+    class NSApplication:
+        @staticmethod
+        def sharedApplication():
+            return App()
+
+    mac("AppKit", NSWorkspace=NSWorkspace, NSApplication=NSApplication)
+    return said
+
+
+def test_frontmost_app_is_the_app_in_front_unless_that_is_this_process(mac, monkeypatch):
+    terminal = RunningApp(501)
+    appkit(mac, front=terminal)
+    assert macos.frontmost_app() is terminal and macos.app_pid(terminal) == 501
+    monkeypatch.setattr(macos.os, "getpid", lambda: 501)
+    assert macos.frontmost_app() is None  # nobody to give the front back to
+    appkit(mac, front=None)  # no app is in front, as before anyone has logged in
+    assert macos.frontmost_app() is None and macos.app_pid(None) is None
+
+
+def test_app_pid_of_something_that_is_no_app_is_none(mac):
+    assert macos.app_pid(object()) is None
+
+
+def test_is_active_asks_the_application_object(mac):
+    appkit(mac, active=True)
+    assert macos.is_active() is True
+    appkit(mac, active=False)
+    assert macos.is_active() is False
+
+
+def test_activate_lets_the_app_come_to_the_front_and_asks_it_to(mac):
+    terminal = RunningApp(501)
+    said = appkit(mac, active=True)
+    assert macos.activate(terminal) is True
+    # Its key window and no more: what was in front before. And first the leave macOS 14 wants for it.
+    assert said == [("yield", terminal)] and terminal.asked == [0]
+    assert macos.activate(None) is False
+
+
+def test_activate_works_where_there_is_no_leave_to_give_and_says_when_the_app_did_not_come(mac):
+    terminal = RunningApp(501)
+    said = appkit(mac, active=True, yields=False)  # macOS 13
+    assert macos.activate(terminal) is True and said == [] and terminal.asked == [0]
+    gone = RunningApp(502, comes=False)  # it has quit since
+    assert macos.activate(gone) is False and gone.asked == [0]
+
+    class Broken:
+        def activateWithOptions_(self, options):
+            raise RuntimeError("no such app")
+
+    assert macos.activate(Broken()) is False

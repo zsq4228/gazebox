@@ -36,6 +36,32 @@ def test_linux_job(workflow):
     assert "pytest -q" in linux
 
 
+def test_the_runs_that_skip_tests_list_them_with_the_reason(workflow):
+    """Both jobs skip the macOS smoke tests in their first run of the suite. -rs puts each one in the log."""
+    steps = re.split(r"^      - ", job(workflow, "linux") + job(workflow, "macos"), flags=re.M)[1:]
+    suite_runs = [step for step in steps if "python -m pytest" in step and "tests/macos" not in step]
+    assert len(suite_runs) == 2 and all("python -m pytest -q -rs" in step for step in suite_runs)
+    # The smoke step reports every test, skipped ones included.
+    smoke = next(step for step in steps if 'GAZEBOX_MAC_GUI: "1"' in step)
+    assert "python -m pytest -q -rA tests/macos" in smoke
+
+
+def test_a_smoke_test_that_cannot_run_is_skipped_at_a_desk_and_fails_in_ci(monkeypatch):
+    """The smoke tests are the only run the macOS code gets, so in CI none of them may pass by not running."""
+    monkeypatch.syspath_prepend(str(ROOT / "tests" / "macos"))
+    import mac_gui
+
+    monkeypatch.delenv("CI", raising=False)
+    with pytest.raises(pytest.skip.Exception, match="not granted here"):
+        mac_gui.cannot_run_here("Input Monitoring is not granted here")
+    monkeypatch.setenv("CI", "true")  # as GitHub Actions sets it
+    with pytest.raises(pytest.fail.Exception, match="not granted here. In CI every smoke test has to run."):
+        mac_gui.cannot_run_here("Input Monitoring is not granted here")
+    # No smoke test skips itself in any other way.
+    for test_file in (ROOT / "tests" / "macos").glob("test_*.py"):
+        assert "pytest.skip(" not in test_file.read_text(), test_file.name
+
+
 def test_macos_job_runs_the_suite_offscreen_then_the_gui_smoke_tests(workflow):
     macos = job(workflow, "macos")
     assert "os: [macos-15, macos-26]" in macos

@@ -6,6 +6,7 @@ the framework it needs is missing, so callers never have to guard them.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -109,7 +110,8 @@ def hide_dock_icon() -> bool:
 
     Call it after the QApplication exists. Qt turns a plain Python process
     into a regular Dock app while it starts up, so an earlier call is undone.
-    Windows still show, but the app no longer comes to the front by itself.
+    Its windows still show. Qt brings it to the front all the same, once,
+    as its event loop starts: see frontmost_app() and activate().
     """
     if sys.platform != "darwin":
         return False
@@ -118,6 +120,70 @@ def hide_dock_icon() -> bool:
 
         app = AppKit.NSApplication.sharedApplication()
         return bool(app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory))
+    except Exception:
+        return False
+
+
+def frontmost_app():
+    """The app that is in front and has the keyboard, for activate() to bring back later; None when there is none.
+
+    It is AppKit's NSRunningApplication for it. None as well when that app
+    is this process, which has nobody to give the front back to.
+
+    AppKit answers with what was in front when this process last let its
+    main run loop turn. Asked once, before Qt starts, that is now.
+    """
+    if sys.platform != "darwin":
+        return None
+    try:
+        import AppKit
+
+        front = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        if front is None or int(front.processIdentifier()) == os.getpid():
+            return None
+        return front
+    except Exception:
+        return None
+
+
+def app_pid(app) -> int | None:
+    """The process id of an app that frontmost_app() returned; None for anything else."""
+    try:
+        return int(app.processIdentifier())
+    except Exception:
+        return None
+
+
+def is_active() -> bool:
+    """Whether this process is the app in front. Call it from the main thread, once Qt has made the application."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        import AppKit
+
+        return bool(AppKit.NSApplication.sharedApplication().isActive())
+    except Exception:
+        return False
+
+
+def activate(app) -> bool:
+    """Bring `app`, as frontmost_app() returned it, to the front again. False when it could not be asked to come.
+
+    For this process to call while it is in front itself. Only the app's
+    main and key windows come forward, which is how it was in front before.
+    """
+    if sys.platform != "darwin" or app is None:
+        return False
+    try:
+        import AppKit
+
+        # From macOS 14 on an app comes to the front when the one in front
+        # lets it. An older macOS does not know the call, and does not need it.
+        AppKit.NSApplication.sharedApplication().yieldActivationToApplication_(app)
+    except Exception:
+        pass
+    try:
+        return bool(app.activateWithOptions_(0))
     except Exception:
         return False
 

@@ -192,6 +192,37 @@ def test_no_connection_ends_with_an_error_that_names_the_way_out(pinned, failure
         assert f"{tracker.DOWNLOAD_TIMEOUT_S:.0f} s" in str(e.value)
 
 
+def test_a_connection_that_never_comes_about_is_given_up_after_one_wait_and_not_one_for_each_address(
+    pinned, monkeypatch
+):
+    """urllib gives every address of the host its whole timeout in turn, and the model's host has a dozen.
+    Where the packets are dropped, as on a network that blocks the host, that is minutes on one line."""
+    monkeypatch.setattr(tracker, "CONNECT_LIMIT_S", 0.2)
+    let_go, closed = threading.Event(), threading.Event()
+
+    class Late(Response):
+        def close(self):
+            closed.set()
+
+    def trying_address_after_address(url, timeout=None):
+        assert let_go.wait(30), "nobody let the connection attempt go"
+        return Late(PAYLOAD)
+
+    began = time.monotonic()
+    with pytest.raises(tracker.FaceModelError) as e:
+        tracker.ensure_face_model(opener=trying_address_after_address)
+    assert time.monotonic() - began < 5.0
+    assert "could not download the face model: there was no connection after " in str(e.value)
+    assert names_the_way_out(str(e.value)) and nothing_left()
+    # A connection that comes about after all, later, is let go of and nothing is made of it.
+    let_go.set()
+    assert closed.wait(10) and nothing_left()
+
+
+def test_the_wait_for_a_connection_is_long_enough_for_a_slow_one_and_far_from_minutes():
+    assert tracker.DOWNLOAD_TIMEOUT_S <= tracker.CONNECT_LIMIT_S <= 90.0
+
+
 def test_a_refusal_by_the_server_is_passed_on_with_its_status(pinned):
     gone = urllib.error.HTTPError(config.FACE_MODEL_URL, 404, "Not Found", None, None)
     with pytest.raises(tracker.FaceModelError) as e:
@@ -559,8 +590,7 @@ def test_start_settles_the_permission_on_the_calling_thread_before_the_tracker_t
         (
             ("not_asked", "not_asked"),
             "macOS has not been told whether Terminal may use the camera.",
-            "Start gazebox again and choose Allow when macOS asks. If no prompt appears, Terminal cannot ask for "
-            "the camera: start gazebox from Terminal instead.",
+            "Start gazebox again and choose Allow when macOS asks.",
         ),
     ],
     ids=["denied", "prompt-not-answered"],
@@ -654,9 +684,74 @@ def test_the_error_says_whether_it_is_the_permission_or_the_camera(on_a_mac, mon
     monkeypatch.setattr(tracker, "CAMERA_OPEN_WAIT_S", 0.05)
     monkeypatch.setattr(tracker, "CAMERA_RETRY_S", 0.01)
     t = tracker.GazeTracker(0, model_path="/nowhere/face_landmarker.task")
+    began = time.monotonic()
     t._loop()
     assert t.error.startswith(says)
+    assert time.monotonic() - began < 2.0  # the tracker waits as long as the constant says now, not when it loaded
     assert "--camera" in tracker.camera_error(2, "granted") and "camera 2" in tracker.camera_error(2, "granted")
+
+
+def test_the_camera_errors_send_nobody_from_terminal_to_terminal_and_allow_for_a_prompt_that_is_still_up(
+    on_a_mac, monkeypatch
+):
+    assert tracker.camera_error(0, "not_asked").endswith("Start gazebox again and choose Allow when macOS asks.")
+    monkeypatch.setattr(on_a_mac, "host_app", lambda: {"name": "Zed", "bundle_id": None, "pid": 1})
+    assert tracker.camera_error(0, "not_asked").endswith(
+        "choose Allow when macOS asks. If no prompt appears, Zed cannot ask for the camera: start gazebox from "
+        "Terminal instead."
+    )
+    # A permission that cannot be read is asked for by OpenCV, from the tracker's thread, which gives up on
+    # the camera while the prompt is still on the screen.
+    assert tracker.camera_error(0, "unknown").endswith(
+        "pick another camera with --camera. If macOS is asking about the camera just now, choose Allow and start "
+        "gazebox again."
+    )
+    assert "asking" not in tracker.camera_error(0, "granted")
+
+
+def test_a_face_model_that_does_not_load_is_named_with_what_to_do_about_it(on_a_mac, monkeypatch, tmp_path):
+    """A file that was put there by hand and is cut short, or is a web page: MediaPipe's own words for it
+    are "Unable to open zip archive", and the remedy is to be rid of the file."""
+
+    class Opened:
+        released = False
+
+        def set(self, prop, value):
+            pass
+
+        def release(self):
+            Opened.released = True
+
+    def broken(options):
+        raise RuntimeError("Unable to open zip archive.")
+
+    vision = types.SimpleNamespace(
+        FaceLandmarkerOptions=lambda **options: options,
+        RunningMode=types.SimpleNamespace(VIDEO="video"),
+        FaceLandmarker=types.SimpleNamespace(create_from_options=broken),
+    )
+    tasks = types.SimpleNamespace(BaseOptions=lambda **options: options, vision=vision)
+    monkeypatch.setitem(sys.modules, "cv2", types.SimpleNamespace(CAP_PROP_FRAME_WIDTH=3, CAP_PROP_FRAME_HEIGHT=4))
+    monkeypatch.setitem(sys.modules, "mediapipe", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mediapipe.tasks", types.SimpleNamespace(python=tasks))
+    monkeypatch.setitem(sys.modules, "mediapipe.tasks.python", tasks)
+    monkeypatch.setattr(tracker, "open_camera", lambda index, stop=None: Opened())
+    path = config.face_model_path()
+    t = tracker.GazeTracker(0, model_path=path)
+    t._run(threading.Event())
+    assert t.error == (
+        f"The face model at {path} could not be loaded (Unable to open zip archive.).\n"
+        "Delete that file and start gazebox again: it downloads the model afresh."
+    )
+    assert Opened.released  # the camera is let go of, and its light goes off
+    # A file the user named is theirs to put right.
+    own = tmp_path / "mine.task"
+    monkeypatch.setenv(config.FACE_MODEL_ENV, str(own))
+    t = tracker.GazeTracker(0, model_path=own)
+    t._run(threading.Event())
+    assert t.error.endswith(
+        f"Point {config.FACE_MODEL_ENV} at a face_landmarker.task, or unset it and gazebox downloads the model itself."
+    )
 
 
 def test_a_tracker_stopped_while_the_camera_was_still_being_tried_reports_no_error(on_a_mac, monkeypatch):

@@ -805,6 +805,30 @@ def made_up_screen(width: int, height: int):
     return frame
 
 
+# Prints the process id and the name of the app in front, as a process that has just started is told them.
+FRONT_SCRIPT = """
+import AppKit
+app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+print(int(app.processIdentifier()), app.localizedName())
+"""
+
+
+def app_in_front() -> dict:
+    """The app that is in front and has the keyboard now: {"pid", "name"}, both None anywhere but on a Mac.
+
+    Asked in a process of its own. AppKit tells a process who is in front
+    as of the last turn of that process's main run loop, and a process
+    started for the question has nothing older to go by.
+    """
+    if sys.platform != "darwin":
+        return {"pid": None, "name": None}
+    done = subprocess.run([sys.executable, "-c", FRONT_SCRIPT], capture_output=True, text=True, timeout=30)
+    pid, _, name = done.stdout.strip().partition(" ")
+    if done.returncode != 0 or not pid.isdigit():
+        raise RuntimeError(f"could not ask who is in front (exit code {done.returncode}): {done.stderr[-500:]}")
+    return {"pid": int(pid), "name": name}
+
+
 def marker_pixels(frame, rect, scale: float, pad: int = 60) -> int:
     """How many pixels of the marker's colour a screen grab shows on and around `rect` ([x, y, w, h] in points)."""
     import numpy as np
@@ -818,6 +842,24 @@ def marker_pixels(frame, rect, scale: float, pad: int = 60) -> int:
     return int((distance <= 24).sum())
 
 
+def box_on_the_edge(image) -> float:
+    """How much of the outermost row of pixels round `image` has the colour of the selection box, from 0 to 1.
+
+    `image` is a saved crop as cv2 reads it (blue, green, red). The box is a
+    line along the edge of what is captured, and it has to be off the screen
+    before the screenshot is taken. A crop taken with the box still up has
+    that line nearly all the way round it; the crops of earlier runs on
+    macOS 15 and 26 had no pixel on their edge anywhere near its colour.
+    """
+    import numpy as np
+
+    from gazebox.overlay import ACCENT
+
+    colour = np.array([ACCENT.blue(), ACCENT.green(), ACCENT.red()])
+    edge = np.concatenate([image[0], image[-1], image[:, 0], image[:, -1]]).astype(int)
+    return float((np.abs(edge - colour).sum(axis=1) <= 60).mean())
+
+
 def app_selection(out_dir: Path) -> dict:
     """Two selections through the whole app: hold right Option with the gaze 40 px under a button, and let go.
 
@@ -827,9 +869,15 @@ def app_selection(out_dir: Path) -> dict:
     Anywhere but a Mac the keys are put on the app's queue and the screenshot
     is made up, so that the same steps run as far as they can.
 
-    The app starts as `gazebox run` starts it: nothing here imports a macOS
-    framework before it does, so what start-up prints and how long its
-    warm-up takes are what a user gets.
+    The app starts as `gazebox run` starts it, and in run_app's order: who
+    is in front is noted, then Qt's application object is made, then the
+    app. Nothing here imports a macOS framework before that, so what
+    start-up prints and how long its warm-up takes are what a user gets.
+
+    Who is in front is reported three times: before the app starts, when
+    it has started, and after the first selection. On a Mac that should be
+    the helper window's app each time. Qt brings this process to the front
+    as its event loop starts, and the app gives the front back.
 
     The first selection is the one the smoke test asserts on. The helper
     window has been sent one accessibility message by then, with two seconds
@@ -865,28 +913,41 @@ def app_selection(out_dir: Path) -> dict:
     on_a_mac = sys.platform == "darwin"
     SteadyGaze.features = None
     gazebox.tracker.GazeTracker = SteadyGaze
-    app = QApplication([])
-    app.setQuitOnLastWindowClosed(False)
-    geo = app.primaryScreen().geometry()
-    screen = (geo.width(), geo.height())
-    if not on_a_mac:
-        app_mod.HotkeyListener = NoKeyboard
-        app_mod.grab_primary = lambda: made_up_screen(*screen)
-    out: dict = {
-        "screen": list(screen),
-        "hide_dock_icon": macos.hide_dock_icon(),  # as run_app does for a menu bar app
-        "steps": [],
-    }
+    out: dict = {"steps": []}
     document = (out_dir / "invoice.txt").resolve()
     document.write_text("Quarterly invoice total\n")
+    # The helper's window is up and in front before there is an application object in this process, as
+    # the app the user is in is up and in front before `gazebox` is started.
     helper, widgets = start_helper_window(document)
     helpers = [helper]
     done = {"finished": False}
     try:
         time.sleep(SETTLE_S)
-        gaze = gaze_point(widgets)
-        out["helper_pid"], out["widgets"], out["gaze"] = helper.pid, widgets, list(gaze)
+        out["helper_pid"], out["widgets"] = helper.pid, widgets
 
+        # As run_app does, and in its order: who is in front is noted before Qt starts, to be given the
+        # front back. This process has asked macOS nothing before this.
+        front = macos.frontmost_app()
+        out["front"] = {
+            "own_pid": os.getpid(),
+            "before": guarded(app_in_front),
+            "noted": macos.app_pid(front),
+            "started": None,
+            "selected": None,
+            "handed_back": None,  # what macOS said when the app asked it to give the front back; None: never asked
+        }
+        app = QApplication([])
+        app.setQuitOnLastWindowClosed(False)
+        geo = app.primaryScreen().geometry()
+        screen = (geo.width(), geo.height())
+        if not on_a_mac:
+            app_mod.HotkeyListener = NoKeyboard
+            app_mod.grab_primary = lambda: made_up_screen(*screen)
+        out["screen"] = list(screen)
+        out["hide_dock_icon"] = macos.hide_dock_icon()  # as run_app does for a menu bar app
+
+        gaze = gaze_point(widgets)
+        out["gaze"] = list(gaze)
         SteadyGaze.features = gaze_features(gaze, screen)
         model = synthetic_calibration(screen, ERROR_PX, BOX_PX)
         # A marker for a minute: longer than both selections take, so that none runs out while it is looked at.
@@ -911,7 +972,7 @@ def app_selection(out_dir: Path) -> dict:
         said = io.StringIO()
         started = time.monotonic()
         with contextlib.redirect_stdout(said):
-            gazebox_app.start()
+            gazebox_app.start(front)
         out["start_s"], out["start_text"] = round(time.monotonic() - started, 2), said.getvalue()
         out["listener"] = {"active": gazebox_app.listener.active, "problem": gazebox_app.listener.problem}
 
@@ -974,9 +1035,14 @@ def app_selection(out_dir: Path) -> dict:
                 return None
             image = cv2.imread(path, cv2.IMREAD_COLOR)
             if image is None:
-                return {"path": path, "wh": None, "spread": None}
+                return {"path": path, "wh": None, "spread": None, "box_edge": None}
             # The spread of the pixel values is 0 for a blank image.
-            return {"path": path, "wh": [image.shape[1], image.shape[0]], "spread": round(float(image.std()), 2)}
+            return {
+                "path": path,
+                "wh": [image.shape[1], image.shape[0]],
+                "spread": round(float(image.std()), 2),
+                "box_edge": round(box_on_the_edge(image), 3),
+            }
 
         def settled(record) -> bool:
             """Whether the app has nothing more to add to its latest selection."""
@@ -1038,6 +1104,9 @@ def app_selection(out_dir: Path) -> dict:
                     out["first_contact"] = timed(
                         lambda: context.element_chain(helper.pid, x + w / 2, y + h / 2, deadline_s=2.0)
                     )
+                    # The event loop has been running for a second and a half and more: Qt has brought
+                    # this process to the front by now, and the app has had its turn to give the front back.
+                    out["front"]["started"] = guarded(app_in_front)
                     out["post"] = guarded(press) or "posted"
                     go("hold")
             elif name == "hold":
@@ -1062,6 +1131,8 @@ def app_selection(out_dir: Path) -> dict:
                 phase["around"] = around
                 out["marked"] = guarded(lambda: grab("selection_marked.png", around))
                 out["clipboard_wh"] = guarded(on_the_clipboard)
+                out["front"]["selected"] = guarded(app_in_front)
+                out["front"]["handed_back"] = gazebox_app.handed_back
                 out["tap"] = guarded(tap_the_key) or "posted"
                 go("tapped")
             elif name == "tapped" and waited >= 0.9:

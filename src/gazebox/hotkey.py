@@ -208,6 +208,10 @@ class UnknownKeyError(ValueError):
     """The hotkey setting names no key."""
 
 
+class NoKeyListenerError(RuntimeError):
+    """There is nothing on this machine to listen for a key with."""
+
+
 def pynput_name(name: str) -> str:
     """The pynput name for a key as a person writes it: "Right-Option" gives alt_r, "F13" gives f13.
 
@@ -226,7 +230,12 @@ def resolve_key(name: str):
     pynput Key name (f13 to f19 are free on most keyboards; alt_r is right
     Option), or one character.
     """
-    from pynput import keyboard
+    try:
+        from pynput import keyboard
+    except ImportError as e:
+        # pynput loads a part of itself for each system, and refuses where it has none that works:
+        # anywhere but macOS with no display to connect to, for one.
+        raise NoKeyListenerError(f"the hold key cannot be listened for on this machine ({e})") from e
 
     if len(name) == 1:
         return keyboard.KeyCode.from_char(name)

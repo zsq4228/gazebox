@@ -12,18 +12,18 @@ reads those saved selections. The plugin does not contain gazebox itself, so
 gazebox has to be installed and running on the Mac.
 
 Take one step at a time and wait for its result. You can run steps 1 and 2
-yourself. From step 3 on, have the user type the commands in their own
-terminal app and tell you what they print: macOS gives camera, screen and
-keyboard access to the app a command is typed in, the calibration fills the
-screen, and gazebox keeps running.
+yourself. From step 3 on, the user types the commands in their own terminal app
+and tells you what they print: macOS gives its permissions to the app a command
+is typed in, the calibration fills the screen, and gazebox keeps running.
 
 ## Steps
 
 1. See what is there: `gazebox doctor --json`. If the command is not found but
    `~/.gazebox/python` exists, run
-   `"$(head -n 1 ~/.gazebox/python)" -m gazebox doctor --json`. When `ready`
-   is true there is nothing to set up: go to step 5. If `running_pid` is null,
-   gazebox is not running: have the user type `gazebox` first.
+   `"$(head -n 1 ~/.gazebox/python)" -m gazebox doctor --json`. Its permissions
+   and `ready` are for `host_app`, the app it ran in: use them only if that is
+   the user's terminal app. If `ready` is true, go to step 5. If `running_pid`
+   is null, gazebox is not running: have the user type `gazebox` first.
 2. Install it if it is missing, as a tool of its own. Do not clone it into
    the user's project or make a virtualenv there.
 
@@ -75,7 +75,7 @@ what it prints. It gives the text to paste into Skydive's Custom instructions
 
 - No box while holding right Option: gazebox is not running, or the terminal
   app lacks Input Monitoring, or it has not been quit and opened again since
-  that was switched on. `gazebox doctor` says which.
+  that was switched on. `gazebox doctor`, typed there, says which.
 - A capture shows only the wallpaper: the terminal app lacks Screen Recording.
 - The box sits far from where they look: double-tap right Option and look at
   the dot. If that does not help, run `gazebox calibrate` with the head where

@@ -143,13 +143,29 @@ def find_candidates(
     hint: str | None = None,
     client=None,
 ) -> list[Candidate]:
-    """Blocking call to Claude. Returns [] on refusal or unusable output."""
-    import anthropic
+    """Blocking call to Claude. Returns [] on refusal or unusable output.
+
+    What the user can put right comes back as a SnapError: what is wrong
+    first, in a few words, then what to do about it.
+    """
+    try:
+        import anthropic
+    except ImportError as e:
+        from gazebox import config
+
+        raise SnapError(
+            f"the anthropic package is not installed. To get it: {config.install_command('anthropic')}"
+        ) from e
 
     client = client or anthropic.Anthropic()
     kwargs, factor = build_request(rgb, model, effort, hint)
     try:
         response = client.beta.messages.create(**kwargs)
+    except TypeError as e:
+        # With no key and no login the SDK refuses before it sends anything, with a TypeError of its own.
+        if "authentication method" not in str(e):
+            raise
+        raise SnapError("no Claude API credentials. Set ANTHROPIC_API_KEY, or run `ant auth login`.") from e
     except anthropic.AuthenticationError as e:
         raise SnapError("Claude API credentials missing or invalid (set ANTHROPIC_API_KEY)") from e
     except anthropic.RateLimitError as e:

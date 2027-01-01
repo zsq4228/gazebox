@@ -32,8 +32,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
+      # -rs lists every skipped test with its reason: most of them are the macOS
+      # smoke tests, which only the job below runs.
       - name: Tests
-        run: python -m pytest -q
+        run: python -m pytest -q -rs
 
   # GitHub's macOS runners have a real window server, and Screen Recording,
   # Accessibility and Input Monitoring are already granted there. That makes
@@ -57,7 +59,7 @@ jobs:
       - name: Tests (offscreen)
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -m pytest -q
+        run: python -m pytest -q -rs
       # These post key events, move the pointer and open System Settings, so
       # they only run where GAZEBOX_MAC_GUI=1 says that is fine. They run even
       # when a test above failed: this is the only run the macOS code gets.

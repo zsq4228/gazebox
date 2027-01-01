@@ -112,3 +112,40 @@ def test_api_errors_become_snap_errors():
     )
     with pytest.raises(snap.SnapError, match="credentials"):
         find_candidates(image(), "claude-opus-5-5", client=unauthorized)
+
+
+class NoCredentials:
+    """Stands in for a client with no key and no login: the SDK refuses before it sends anything."""
+
+    def __init__(self, error):
+        self.beta = self
+        self.messages = self
+        self.error = error
+
+    def create(self, **kwargs):
+        raise self.error
+
+
+def test_no_credentials_at_all_says_how_to_give_some():
+    """The SDK raises a TypeError of its own for this, before any request, and its text is about HTTP headers."""
+    sdk_says = TypeError(
+        '"Could not resolve authentication method. Expected one of api_key, auth_token, or credentials to be set. '
+        'Or for the `Authorization` header to be explicitly omitted"'
+    )
+    with pytest.raises(snap.SnapError) as e:
+        find_candidates(image(), "claude-opus-5-5", client=NoCredentials(sdk_says))
+    assert str(e.value) == "no Claude API credentials. Set ANTHROPIC_API_KEY, or run `ant auth login`."
+    # Another TypeError is a mistake in gazebox, and is not dressed up as the user's.
+    with pytest.raises(TypeError, match="unexpected keyword"):
+        find_candidates(image(), "claude-opus-5-5", client=NoCredentials(TypeError("unexpected keyword argument")))
+
+
+def test_without_the_anthropic_package_the_error_says_how_to_get_it(monkeypatch):
+    import sys
+
+    from gazebox import config
+
+    monkeypatch.setitem(sys.modules, "anthropic", None)  # makes `import anthropic` fail
+    with pytest.raises(snap.SnapError) as e:
+        find_candidates(image(), "claude-opus-5-5")
+    assert str(e.value) == f"the anthropic package is not installed. To get it: {config.install_command('anthropic')}"

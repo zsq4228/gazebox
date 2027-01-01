@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 import pytest
-from mac_gui import requires_mac_gui, run_scenario, smoke_out
+from mac_gui import cannot_run_here, requires_mac_gui, run_scenario, smoke_out
 
 from gazebox import macos, permissions, setup
 
@@ -72,7 +72,7 @@ def test_version():
 def test_a_request_for_what_is_granted_already_goes_through_and_shows_nothing(name):
     probe = getattr(permissions, name)
     if probe() != "granted":
-        pytest.skip(f"{name} is not granted here, so the request would put a prompt on the screen")
+        cannot_run_here(f"{name} is not granted here, so the request would put a prompt on the screen")
     outcome = setup.request_permission(name)
     # None would mean the call is misspelled or missing: request_permission swallows the error.
     assert outcome is not None
@@ -110,7 +110,7 @@ def test_the_display_size_read_without_qt_is_the_one_qt_reports():
 def test_the_live_key_test_hears_a_key_with_either_listener():
     result = run_scenario("key_test")
     if result["input_monitoring"] != "granted":
-        pytest.skip("Input Monitoring is not granted here")
+        cannot_run_here("Input Monitoring is not granted here")
     assert result["blocked"] is None, explain(result)
     for backend in ("pynput", "quartz"):
         assert result["posts"].get(backend) == "posted", explain(result)

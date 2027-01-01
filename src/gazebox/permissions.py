@@ -37,6 +37,8 @@ PANES = {
     "accessibility": ("Privacy_Accessibility", "Accessibility"),
 }
 _SETTINGS_URL = "x-apple.systempreferences:com.apple.preference.security?"
+# The package whose framework reads and asks for the camera permission.
+CAMERA_PACKAGE = "pyobjc-framework-AVFoundation"
 
 _IOKIT = "/System/Library/Frameworks/IOKit.framework/IOKit"
 _CARBON = "/System/Library/Frameworks/Carbon.framework/Carbon"
@@ -154,6 +156,23 @@ def _running_app(pid: int) -> tuple[str | None, str | None]:
 
 def camera() -> str:
     return _probe(lambda: _CAMERA_STATUS.get(_camera_status(), UNKNOWN))
+
+
+def camera_package_missing() -> bool:
+    """Whether camera() answers "unknown" for want of the package it reads the permission with.
+
+    That is how gazebox's code stands when it was brought up to date without
+    its dependencies: the package came later than the first releases.
+    """
+    if sys.platform != "darwin":
+        return False
+    try:
+        import AVFoundation  # noqa: F401
+    except ImportError:
+        return True
+    except Exception:
+        return False
+    return False
 
 
 def screen_recording() -> str:
@@ -284,6 +303,7 @@ def summary() -> dict:
         "macos": macos_version,
         "host_app": host_app(),
         "camera": camera(),
+        "camera_package_missing": camera_package_missing(),
         "input_monitoring": input_monitoring(),
         "screen_recording": screen_recording(),
         "accessibility": accessibility(),

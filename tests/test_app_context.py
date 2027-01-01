@@ -516,6 +516,20 @@ def test_a_clear_control_becomes_the_selection(monkeypatch, qt_app, model):
     assert config.marker_tag(a.state.pin_label) == "gazebox: this = Export report"
 
 
+def test_a_control_taken_with_screen_recording_off_says_what_its_picture_is(monkeypatch, qt_app, model):
+    """Accessibility can name the control while Screen Recording is off. The crop of it is cut from a capture
+    that shows the desktop picture, so "copied" would say too much, a tenth of a second after the notice."""
+    a = make_app(monkeypatch, qt_app, model, collect=Reader(in_box()), pin_s=20.0, recenter="off")
+    monkeypatch.setattr(app_mod, "capture_blocked", lambda: test_app.NO_SCREEN_RECORDING)
+    start_app(a, monkeypatch)
+    select_region(a, monkeypatch)
+    assert a.state.status == test_app.NO_SCREEN_RECORDING_SHORT
+    read_screen(a)
+    assert latest_selection()["kind"] == "element" and a.state.pin_label == "Export report"  # all as ever
+    assert a.state.status == test_app.NO_SCREEN_RECORDING_SHORT
+    assert a.flash_until - a.clock.t == pytest.approx(app_mod.NOTICE_S)  # and up long enough to be read
+
+
 def test_the_control_takes_over_as_soon_as_the_lookup_is_back_and_the_text_follows(monkeypatch, qt_app, model):
     """The lookup takes hundredths of a second and the text tenths, or two seconds the first time. A marker and
     a clipboard that changed whenever the text happened to be done would change under a user who has gone on."""

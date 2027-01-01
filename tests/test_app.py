@@ -4,7 +4,9 @@ import dataclasses
 import os
 import queue
 import re
+import signal
 import sys
+import time
 import types
 from concurrent.futures import Future
 
@@ -147,6 +149,7 @@ def make_app(
     monkeypatch.setattr(app_mod.context, "warm_up", lambda: None)
     monkeypatch.setattr(app_mod, "controls_blocked", lambda: "")
     monkeypatch.setattr(app_mod, "text_blocked", lambda: "")
+    monkeypatch.setattr(app_mod, "capture_blocked", lambda: None)  # Screen Recording is on unless a test says not
     moved = []
     monkeypatch.setattr(app_mod, "warp_cursor", lambda x, y: moved.append((x, y)))
     mac = types.SimpleNamespace(skydive_running=False)
@@ -239,6 +242,63 @@ def test_hold_release_captures_region(monkeypatch, qt_app, model):
     assert (w, h) == a.box_wh and abs(x + w / 2 - sx) < 60
     assert clipboard_size()[0] == 2 * w  # Retina-style 2x frame
     assert a.moved == []  # pointer untouched without --warp
+
+
+def test_nothing_gazebox_draws_is_on_the_screen_when_the_screenshot_is_taken(monkeypatch, qt_app, model):
+    """The box is up until the key comes up, and the screenshot follows a moment later. What the overlay
+    shows at that moment is in the crop, on the clipboard and in what a marker is compared with."""
+    from gazebox.overlay import OverlayState
+
+    a = make_app(monkeypatch, qt_app, model, pin_s=20.0)
+    frame, shown = a.shown.frame, []
+
+    def grab():
+        shown.append(dataclasses.replace(a.overlay.state))
+        return frame
+
+    monkeypatch.setattr(app_mod, "grab_primary", grab)
+    look_and_hold(a, 400, 400)
+    assert a.overlay.state.box is not None  # the box is painted while the key is down
+    release(a, monkeypatch)
+    assert shown[0] == OverlayState()
+    # The second selection starts with the first one's marker up. That is gone by then as well.
+    a.step()
+    assert a.overlay.state.pin is not None
+    a.clock.t += 2.0
+    del shown[:]
+    look_and_hold(a, 600, 500)
+    release(a, monkeypatch)
+    assert shown[0] == OverlayState()
+
+
+def test_the_screenshot_is_of_the_primary_display_as_rgb(monkeypatch):
+    """mss lists all displays side by side first, and then each display. The calibration, the box and the
+    crop are all in the coordinates of the primary one."""
+    from gazebox import capture
+
+    def display(blue):
+        shot = np.zeros((4, 6, 4), dtype=np.uint8)
+        shot[...] = (blue, 20, 30, 255)  # mss hands over BGRA
+        return shot
+
+    displays = {"all": display(1), "primary": display(10), "second": display(99)}
+
+    class Grabber:
+        monitors = ["all", "primary", "second"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def grab(self, monitor):
+            return displays[monitor]
+
+    monkeypatch.setitem(sys.modules, "mss", types.SimpleNamespace(MSS=Grabber))
+    frame = capture.grab_primary()
+    assert frame.shape == (4, 6, 3) and frame.flags["C_CONTIGUOUS"]
+    assert tuple(frame[0, 0]) == (30, 20, 10)  # red, green, blue of the primary display
 
 
 def test_gaze_history_is_unfiltered(monkeypatch, qt_app, model):
@@ -1269,6 +1329,61 @@ def test_looking_under_the_marker_runs_on_a_thread_of_its_own(monkeypatch, qt_ap
     a.shutdown()
 
 
+def test_a_snap_that_fails_keeps_the_region_and_says_why_where_it_can_be_read(monkeypatch, qt_app, model, capsys):
+    """For less than a second on the overlay was all there was, and the reason is a sentence with a remedy in it."""
+    import gazebox.snap
+
+    why = "no Claude API credentials. Set ANTHROPIC_API_KEY, or run `ant auth login`."
+
+    def fail(rgb, model, effort):
+        raise gazebox.snap.SnapError(why)
+
+    def select_and_fail(fx, fy):
+        region = select_region(a, monkeypatch, fx, fy)
+        assert isinstance(a.pending.exception(timeout=5), gazebox.snap.SnapError)
+        a.clock.t += 0.3
+        a.step()
+        return region
+
+    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=[], pin_s=20.0)
+    monkeypatch.setattr(gazebox.snap, "find_candidates", fail)
+    capsys.readouterr()
+    region = select_and_fail(0.5, 0.5)
+    assert latest_selection()["kind"] == "region" and a.state.pin.as_list() == region
+    assert capsys.readouterr().out == f"AI snap failed: {why}\n"
+    # The overlay has what is wrong, in its first few words, and keeps it up for as long as a notice.
+    assert a.state.status == "AI failed (no Claude API credentials); region kept · marked"
+    wait(a, app_mod.NOTICE_S - 0.5)
+    assert a.state.status.startswith("AI failed (no Claude API credentials)")
+    wait(a, 1.0)
+    assert a.state.status == "" and a.state.pin.as_list() == region
+    # The next selection fails the same way: the overlay says so again, the terminal has it already.
+    a.clock.t += 1.0
+    select_and_fail(0.4, 0.4)
+    assert a.state.status.startswith("AI failed (no Claude API credentials)") and capsys.readouterr().out == ""
+
+
+def test_start_up_says_so_when_snap_is_on_and_the_package_it_needs_is_not_there(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=[], recenter="off")
+    start_app(a, monkeypatch)
+    out = capsys.readouterr().out
+    assert "AI snap is on (" in out and "anthropic package" not in out  # it is installed where the tests run
+    monkeypatch.setitem(sys.modules, "anthropic", None)  # as where gazebox was installed without its snap extra
+    assert app_mod.snap_blocked() == (
+        "AI snap needs the anthropic package, which is not installed here. "
+        f"To get it: {config.install_command('anthropic')}\n"
+    )
+    b = make_app(monkeypatch, qt_app, model, snap=True, candidates=[], recenter="off")
+    start_app(b, monkeypatch)
+    out = capsys.readouterr().out
+    assert "AI snap needs the anthropic package, which is not installed here. To get it: " in out
+    assert "AI snap is on (" not in out
+    # With snap off nobody is told about a package they do not need.
+    c = make_app(monkeypatch, qt_app, model, recenter="off")
+    start_app(c, monkeypatch)
+    assert "anthropic" not in capsys.readouterr().out
+
+
 def test_escape_cancels_while_claude_is_looking(monkeypatch, qt_app, model):
     a = make_app(monkeypatch, qt_app, model, snap=True, candidates=[])
     look_and_hold(a, a.screen_w * 0.5, a.screen_h * 0.5)
@@ -1605,10 +1720,13 @@ def test_the_cap_is_a_share_of_the_screen_height_on_both_sides(monkeypatch, qt_a
     assert rec["rect"][2:] == [540, 540] and rec["expected_coverage"] == round(a.coverage, 3)
 
 
-def start_app(a, monkeypatch):
-    """What run_app does first: print the hints and, unless switched off, put the re-centre dot up."""
+def start_app(a, monkeypatch, front=None):
+    """What run_app does first: print the hints and, unless switched off, put the re-centre dot up.
+
+    `front` stands in for the app that was in front before Qt started, as run_app notes it.
+    """
     monkeypatch.setattr(app_mod.signal, "signal", lambda *args: None)
-    a.start()
+    a.start(front)
     a.timer.stop()  # the tests step the app themselves
 
 
@@ -2735,6 +2853,32 @@ NO_INPUT_MONITORING = (
 )
 
 
+def test_ctrl_c_in_the_terminal_ends_the_event_loop(monkeypatch, qt_app, model, capsys):
+    """Start-up prints "Ctrl+C to quit.", and with --no-menu that is the only way out. The signal reaches
+    Python only between two of its own instructions, which the app's timer sees to while Qt's loop runs."""
+    from PySide6.QtCore import QTimer
+
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    before = signal.getsignal(signal.SIGINT)
+    ended_by_the_guard = []
+    guard = QTimer()
+    guard.setSingleShot(True)
+    guard.timeout.connect(lambda: ended_by_the_guard.append(True) or qt_app.quit())
+    try:
+        a.start()  # with the handler the app really installs
+        assert signal.getsignal(signal.SIGINT) is not before
+        QTimer.singleShot(50, lambda: os.kill(os.getpid(), signal.SIGINT))
+        guard.start(10000)
+        began = time.monotonic()
+        qt_app.exec()
+        assert not ended_by_the_guard and time.monotonic() - began < 5.0
+    finally:
+        guard.stop()
+        signal.signal(signal.SIGINT, before)
+        a.shutdown()
+    assert "Ctrl+C to quit." in capsys.readouterr().out
+
+
 def test_the_app_listens_with_the_listener_the_settings_name(monkeypatch, qt_app, model):
     assert make_app(monkeypatch, qt_app, model).listener.backend == "pynput"
     a = make_app(monkeypatch, qt_app, model, hotkey="f13", hotkey_backend="quartz")
@@ -2852,6 +2996,178 @@ def test_a_camera_error_is_what_a_hold_shows_in_place_of_a_guess(monkeypatch, qt
     a.step()
     assert a.state.status == "Camera access is off for Terminal."
     assert capsys.readouterr().out == "Camera access is off for Terminal.\n"
+
+
+# ---- Screen Recording off: every capture shows the desktop picture and nothing else -----------
+
+NO_SCREEN_RECORDING = (
+    "Screen Recording is off for Terminal, so a capture shows only the desktop picture.\n"
+    "Turn it on in System Settings > Privacy & Security > Screen & System Audio Recording. Then, or if it is on "
+    "there already, quit Terminal, open it again and start gazebox."
+)
+NO_SCREEN_RECORDING_SHORT = "Screen Recording is off for Terminal, so a capture shows only the desktop picture."
+
+
+def test_screen_recording_off_is_said_once_at_start_in_the_menu_and_with_every_selection(
+    monkeypatch, qt_app, model, capsys
+):
+    a = make_app(monkeypatch, qt_app, model, recenter="off", pin_s=20.0)
+    asked = []
+    monkeypatch.setattr(app_mod, "capture_blocked", lambda: asked.append(1) or NO_SCREEN_RECORDING)
+    start_app(a, monkeypatch)
+    out = capsys.readouterr().out
+    assert out.count(NO_SCREEN_RECORDING) == 1
+    assert out.index("Ctrl+C to quit.") < out.index(NO_SCREEN_RECORDING)  # last, where it is seen
+    assert a.status_text == NO_SCREEN_RECORDING_SHORT
+    assert a.state.status == ""  # nothing is on the screen about it until something is captured
+
+    # The selection is made and kept as ever, and says what its picture is in place of "Region copied".
+    rect = select_region(a, monkeypatch)
+    assert latest_selection()["kind"] == "region" and a.state.pin.as_list() == rect
+    assert a.state.status == NO_SCREEN_RECORDING_SHORT
+    # It stays up long enough to be read, and the marker stays after it.
+    wait(a, app_mod.NOTICE_S - 0.5)
+    assert app_mod.NOTICE_S - 0.5 > app_mod.FLASH_S and a.state.status == NO_SCREEN_RECORDING_SHORT
+    wait(a, 1.0)
+    assert a.state.status == "" and a.state.pin.as_list() == rect
+    # With the next selection again. The terminal has it once, and macOS is asked once: its answer does not change.
+    a.clock.t += 2.0
+    select_region(a, monkeypatch, 0.6, 0.4)
+    assert a.state.status == NO_SCREEN_RECORDING_SHORT
+    assert capsys.readouterr().out == "" and asked == [1]
+
+
+def test_with_screen_recording_on_nothing_is_said_about_it(monkeypatch, qt_app, model, capsys):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    monkeypatch.setattr(app_mod, "capture_blocked", lambda: None)
+    start_app(a, monkeypatch)
+    assert "Screen Recording" not in capsys.readouterr().out and a.status_text == "Ready, calibration error 80 px"
+    select_region(a, monkeypatch)
+    assert a.state.status == "Region copied"
+    wait(a, app_mod.FLASH_S + 0.1)
+    assert a.state.status == ""
+
+
+def test_a_camera_or_a_key_that_does_not_work_comes_before_screen_recording_in_the_menu(monkeypatch, qt_app, model):
+    """Without the camera or the key there is no selection at all, so that is what the one line says."""
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    monkeypatch.setattr(app_mod, "capture_blocked", lambda: NO_SCREEN_RECORDING)
+    start_app(a, monkeypatch)
+    assert a.status_text == NO_SCREEN_RECORDING_SHORT
+    a.listener.problem = NO_INPUT_MONITORING
+    a.step()
+    assert a.status_text == "gazebox cannot see the hold key: Input Monitoring is off for Terminal."
+    a.tracker.error = "Camera access is off for Terminal.\nTurn it on."
+    a.step()
+    assert a.status_text == "Camera access is off for Terminal."
+
+
+def test_with_snap_the_region_that_is_kept_says_what_its_picture_is_too(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, snap=True, candidates=[], recenter="off")
+    monkeypatch.setattr(app_mod, "capture_blocked", lambda: NO_SCREEN_RECORDING)
+    start_app(a, monkeypatch)
+    select_and_snap(a, monkeypatch)
+    assert a.state.status == NO_SCREEN_RECORDING_SHORT
+    wait(a, app_mod.NOTICE_S - 0.5)
+    assert a.state.status == NO_SCREEN_RECORDING_SHORT
+
+
+def test_capture_blocked_reads_the_permission_and_says_what_to_do(monkeypatch):
+    from gazebox import permissions
+
+    monkeypatch.setattr(permissions, "host_name", lambda: "Terminal")
+    monkeypatch.setattr(permissions, "screen_recording", lambda: permissions.DENIED)
+    assert app_mod.capture_blocked() == NO_SCREEN_RECORDING
+    assert app_mod.headline(NO_SCREEN_RECORDING) == NO_SCREEN_RECORDING_SHORT
+    assert permissions.settings_path("screen_recording") in NO_SCREEN_RECORDING
+    # Only a plain no counts: on, not a Mac, and an answer that could not be read all say nothing.
+    for status in (permissions.GRANTED, permissions.UNSUPPORTED, permissions.UNKNOWN):
+        monkeypatch.setattr(permissions, "screen_recording", lambda status=status: status)
+        assert app_mod.capture_blocked() is None
+
+    def broken():
+        raise OSError("no such framework")
+
+    monkeypatch.setattr(permissions, "screen_recording", broken)
+    assert app_mod.capture_blocked() is None  # a question about a permission never stops the app
+
+
+def test_anywhere_but_a_mac_there_is_no_screen_recording_to_be_off(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert app_mod.capture_blocked() is None  # the real question, with nothing standing in for macOS
+
+
+# ---- the app that was in front keeps the keyboard ---------------------------------------------
+
+
+def the_front(monkeypatch, active, comes=True):
+    """macOS as far as the front goes: whether gazebox is in front, and who it asked to have the front back."""
+    mac = types.SimpleNamespace(active=active, comes=comes, asked=[])
+
+    def activate(app):
+        mac.asked.append(app)
+        mac.active = not mac.comes
+        return mac.comes
+
+    monkeypatch.setattr(app_mod.macos, "is_active", lambda: mac.active)
+    monkeypatch.setattr(app_mod.macos, "activate", activate)
+    return mac
+
+
+def test_the_app_that_was_in_front_gets_the_front_back_once_qt_has_taken_it(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    mac = the_front(monkeypatch, active=False)
+    start_app(a, monkeypatch, front="Terminal")
+    # Qt asks macOS for the front as the event loop starts, and macOS gives it a moment later.
+    wait(a, 0.2)
+    assert mac.asked == [] and a.handed_back is None
+    mac.active = True
+    a.clock.t += 1 / 60
+    a.step()
+    assert mac.asked == ["Terminal"] and a.handed_back is True  # at once, on the very next step
+    # That was all: the terminal is in front again and is not asked for a second time.
+    wait(a, 2 * app_mod.FRONT_WATCH_S)
+    assert mac.asked == ["Terminal"]
+
+
+def test_a_front_that_does_not_come_back_is_asked_for_again_a_few_times_and_then_no_more(monkeypatch, qt_app, model):
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    mac = the_front(monkeypatch, active=True, comes=False)
+    start_app(a, monkeypatch, front="Terminal")
+    a.step()
+    assert mac.asked == ["Terminal"] and a.handed_back is False
+    a.clock.t += app_mod.FRONT_ASK_S / 2
+    a.step()
+    assert len(mac.asked) == 1  # not on every frame
+    wait(a, app_mod.FRONT_WATCH_S + 1)
+    asked = len(mac.asked)
+    assert 3 <= asked <= app_mod.FRONT_WATCH_S / app_mod.FRONT_ASK_S + 1 and set(mac.asked) == {"Terminal"}
+    wait(a, 5.0)
+    assert len(mac.asked) == asked
+
+
+def test_gazebox_in_front_long_after_start_is_left_there(monkeypatch, qt_app, model):
+    """By then the app that was noted at start may not be the one the user is in, and Qt no longer brings
+    gazebox to the front: whoever did, meant it."""
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    mac = the_front(monkeypatch, active=False)
+    start_app(a, monkeypatch, front="Terminal")
+    wait(a, app_mod.FRONT_WATCH_S + 0.1)
+    mac.active = True
+    wait(a, 2.0)
+    assert mac.asked == [] and a.handed_back is None
+
+
+def test_with_nobody_noted_in_front_macos_is_not_asked_about_the_front(monkeypatch, qt_app, model):
+    def unasked(*args):
+        raise AssertionError("asked macOS about the front with nobody to give it back to")
+
+    a = make_app(monkeypatch, qt_app, model, recenter="off")
+    monkeypatch.setattr(app_mod.macos, "is_active", unasked)
+    monkeypatch.setattr(app_mod.macos, "activate", unasked)
+    start_app(a, monkeypatch)  # as anywhere but on a Mac, and as the tests and scenarios that pass no app
+    wait(a, 1.0)
+    assert a.handed_back is None
 
 
 # ---- the menu bar item ----------------------------------------------------------------------
@@ -3033,13 +3349,13 @@ def test_a_hold_while_paused_says_so_and_captures_nothing(monkeypatch, qt_app, m
     assert len(a.raw_history) > 20
     a.toggle_pause()
     assert len(a.raw_history) == 0
-    # A frame that was on its way when the tracker stopped is not taken either.
-    a.tracker.q.put((a.clock.t, synthetic_features(300, 300)))
     capsys.readouterr()
     monkeypatch.setattr(app_mod, "grab_primary", lambda: pytest.fail("captured while paused"))
-    a.keys.put(("down", a.clock.t))
-    a.clock.t += 1.0
-    a.step()
+    # Frames that were on their way when the tracker stopped are not taken either. They are stamped
+    # during the hold, where a frame that got through would give the hold a box: one from before the
+    # key went down is passed over in any case.
+    look_and_hold(a, 300, 300)
+    assert len(a.raw_history) == 0
     assert a.state.box is None and a.state.status == app_mod.PAUSED_TEXT
     assert a.state.status == "Paused: choose Resume tracking in the gazebox menu"
     a.keys.put(("up", a.clock.t))
@@ -3256,6 +3572,146 @@ def test_quitting_while_the_calibration_runs_ends_it_too(monkeypatch, qt_app, mo
     a.shutdown()
     assert children[0].terminated
     assert a.listener.stopped and a.tracker.calls[-1] == "stop"
+
+
+# ---- a calibration saved while gazebox runs, by `gazebox calibrate` in another terminal --------
+
+
+def finer_than(model):
+    return dataclasses.replace(model, error_px=40.0, rms_x_px=30.0, rms_y_px=34.0)
+
+
+def calibrated_app(monkeypatch, qt_app, model, **settings):
+    """The app as run_app starts it: on the calibration that is in the file."""
+    model.save(config.calibration_path())
+    a = make_app(monkeypatch, qt_app, model, recenter="off", screen=SCREEN, **settings)
+    start_app(a, monkeypatch)
+    return a
+
+
+def test_a_calibration_saved_in_another_terminal_is_taken_up_without_a_restart(monkeypatch, qt_app, model, capsys):
+    """The app's own messages send the user to `gazebox calibrate`, and the terminal gazebox runs in is taken,
+    so the command is run in another one. What it saves has to count here."""
+    a = calibrated_app(monkeypatch, qt_app, model)
+    a.offset = (30.0, -12.0)  # from a re-centre under the old calibration
+    box_before = a.box_wh
+    capsys.readouterr()
+    wait(a, 3 * app_mod.CALIBRATION_LOOK_S)
+    assert a.model is model and capsys.readouterr().out == ""  # the file is as it was, and so is everything else
+
+    finer_than(model).save(config.calibration_path())
+    wait(a, app_mod.CALIBRATION_LOOK_S + 0.1)
+    assert a.model.error_px == 40.0 and a.box_wh != box_before and a.box_wh == a.estimator.box_wh
+    assert a.offset == (0.0, 0.0)  # the old offset belonged to the old calibration
+    # Said as the menu's Recalibrate says it: in the terminal, in the menu, and on the overlay, since the
+    # user is looking at another terminal.
+    assert capsys.readouterr().out == (
+        f"Using the new calibration: error 40 px, box {a.box_wh[0]} x {a.box_wh[1]} px.\n"
+    )
+    assert a.status_text == "Ready, calibration error 40 px"
+    assert a.state.status == "Using the new calibration: error 40 px"
+    wait(a, app_mod.NOTICE_S + 0.1)
+    assert a.state.status == ""
+    # Once: the file is not read again until it changes again.
+    wait(a, 5 * app_mod.CALIBRATION_LOOK_S)
+    assert capsys.readouterr().out == "" and not a.paused and a.tracker.calls == ["start"]
+    rect = select_region(a, monkeypatch)
+    assert tuple(rect[2:]) == a.box_wh and latest_selection()["calibration_error_px"] == 40.0
+
+
+def test_a_calibration_that_comes_during_a_selection_waits_until_the_selection_is_done(monkeypatch, qt_app, model):
+    """The box that was up is the box that is captured, and its record says what it was made with."""
+    a = calibrated_app(monkeypatch, qt_app, model)
+    look_and_hold(a, 500, 400)
+    shown = a.state.box
+    finer_than(model).save(config.calibration_path())
+    a.clock.t += 2 * app_mod.CALIBRATION_LOOK_S
+    a.step()
+    assert a.model is model and a.state.box == shown  # the key is still down
+    release(a, monkeypatch)
+    assert a.model is model and a.capture is not None  # its record is not final yet
+    saved = latest_selection()
+    assert saved["rect"] == shown.as_list() and saved["calibration_error_px"] == 80.0
+    wait(a, app_mod.CALIBRATION_LOOK_S + 0.1)
+    assert a.capture is None and a.model.error_px == 40.0
+    assert latest_selection()["calibration_error_px"] == 80.0  # the record still says what it was made with
+
+
+def test_a_marker_on_the_screen_is_not_taken_down_to_say_that_a_calibration_came(monkeypatch, qt_app, model, capsys):
+    a = calibrated_app(monkeypatch, qt_app, model, pin_s=30.0, marker_follows_content=False)
+    rect = select_region(a, monkeypatch)
+    wait(a, 1.5)  # the selection is settled and says so no longer; its marker is up
+    assert a.state.pin.as_list() == rect and a.state.status == ""
+    capsys.readouterr()
+    finer_than(model).save(config.calibration_path())
+    wait(a, app_mod.CALIBRATION_LOOK_S + 0.1)
+    assert a.model.error_px == 40.0 and "Using the new calibration: error 40 px" in capsys.readouterr().out
+    assert a.state.pin.as_list() == rect and a.state.status == ""
+
+
+def test_a_calibration_file_that_cannot_be_used_is_said_once_and_the_one_in_use_stays(monkeypatch, qt_app, model, capsys):
+    a = calibrated_app(monkeypatch, qt_app, model)
+    capsys.readouterr()
+    config.calibration_path().write_text('{"version": 99}')
+    wait(a, app_mod.CALIBRATION_LOOK_S + 0.1)
+    out = capsys.readouterr().out
+    assert a.model is model and a.status_text == "Ready, calibration error 80 px"
+    assert out.startswith(f"The calibration now in {config.calibration_path()} cannot be used (")
+    assert out.endswith("so the one from before stays in use. Run `gazebox calibrate` again.\n")
+    wait(a, 5 * app_mod.CALIBRATION_LOOK_S)
+    assert capsys.readouterr().out == ""  # once
+    # A good one that follows is taken up as any other.
+    finer_than(model).save(config.calibration_path())
+    wait(a, app_mod.CALIBRATION_LOOK_S + 0.1)
+    assert a.model.error_px == 40.0 and capsys.readouterr().out.startswith("Using the new calibration: error 40 px")
+
+
+def test_a_calibration_file_that_goes_away_changes_nothing(monkeypatch, qt_app, model, capsys):
+    a = calibrated_app(monkeypatch, qt_app, model)
+    capsys.readouterr()
+    config.calibration_path().unlink()
+    wait(a, 2 * app_mod.CALIBRATION_LOOK_S)
+    assert a.model is model and capsys.readouterr().out == ""
+    rect = select_region(a, monkeypatch)
+    assert tuple(rect[2:]) == a.box_wh
+    # And one that is put there afterwards is a new one.
+    finer_than(model).save(config.calibration_path())
+    wait(a, app_mod.CALIBRATION_LOOK_S + 0.1)
+    assert a.model.error_px == 40.0
+
+
+def test_what_the_menu_s_recalibrate_saved_is_taken_up_once(monkeypatch, qt_app, model, capsys, children):
+    """Its result is taken up when its window closes. The look at the file must not take it up a second time."""
+    a = calibrated_app(monkeypatch, qt_app, model)
+    a.recalibrate()
+    finer_than(model).save(config.calibration_path())
+    wait(a, 2 * app_mod.CALIBRATION_LOOK_S)
+    assert a.model is model and a.calibrating is not None  # its window is still open: nothing is taken up yet
+    capsys.readouterr()
+    children[0].returncode = 0
+    a.step()
+    assert a.model.error_px == 40.0 and capsys.readouterr().out.count("Using the new calibration") == 1
+    in_use = a.model
+    wait(a, 5 * app_mod.CALIBRATION_LOOK_S)
+    assert a.model is in_use and capsys.readouterr().out == ""
+
+
+def test_the_calibration_file_is_looked_at_about_once_a_second_and_not_on_every_frame(monkeypatch, qt_app, model):
+    a = calibrated_app(monkeypatch, qt_app, model)
+    looks = []
+    stamp = app_mod.calibration_stamp
+    monkeypatch.setattr(app_mod, "calibration_stamp", lambda: looks.append(1) or stamp())
+    wait(a, 10.0)  # 300 steps
+    assert 9 <= len(looks) <= 11
+
+
+def test_calibration_stamp_tells_one_saved_file_from_the_next(model):
+    assert app_mod.calibration_stamp() is None  # no file
+    model.save(config.calibration_path())
+    first = app_mod.calibration_stamp()
+    assert first is not None and app_mod.calibration_stamp() == first
+    model.save(config.calibration_path())  # the same calibration, saved again: still another file
+    assert app_mod.calibration_stamp() != first
 
 
 # ---- Skydive mode, the config file, quit ------------------------------------------------------
@@ -3646,8 +4102,11 @@ def running(monkeypatch, qt_app, model):
     monkeypatch.setattr(app_mod.signal, "signal", lambda *args: None)
     monkeypatch.setattr(macos, "hide_dock_icon", lambda: seen_while_running.setdefault("dock_hidden", True))
     monkeypatch.setattr(macos, "skydive_running", lambda: False)  # the app asks as it starts
+    monkeypatch.setattr(macos, "frontmost_app", lambda: None)  # and who is in front, and about Screen Recording
+    monkeypatch.setattr(app_mod, "capture_blocked", lambda: None)
 
-    def go(settings=None, calibrated=True):
+    def go(settings=None, calibrated=True, stay=False):
+        """With `stay` the event loop goes on until the test quits the application, or 20 s are over."""
         if calibrated:
             model.save(config.calibration_path())
 
@@ -3656,7 +4115,8 @@ def running(monkeypatch, qt_app, model):
             seen_while_running["other"] = setup.other_instance()
             qt_app.quit()
 
-        QTimer.singleShot(0, look_and_quit)
+        if not stay:
+            QTimer.singleShot(0, look_and_quit)
         guard = QTimer()
         guard.setSingleShot(True)
         guard.timeout.connect(qt_app.quit)
@@ -3719,6 +4179,42 @@ def test_run_app_hides_the_dock_icon_after_the_application_object_is_there_and_b
     assert order[:3] == ["application object", "dock icon hidden", "app"]
 
 
+def test_run_app_notes_who_is_in_front_before_qt_starts_and_gives_the_front_back_from_the_event_loop(
+    running, monkeypatch, qt_app
+):
+    """On macOS Qt brings the process to the front when its event loop starts. The terminal gazebox was
+    started from has to be noted before that, and has the keyboard back a moment after."""
+    from gazebox import macos
+
+    order, asked = [], []
+    real = QtWidgets.QApplication
+
+    class Application:
+        def instance(self):
+            order.append("application object")
+            return real.instance()
+
+        def __call__(self, argv):
+            order.append("application object")
+            return real.instance() or real(argv)
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+    def activate(app):
+        asked.append(app)
+        qt_app.quit()
+        return True
+
+    monkeypatch.setattr(QtWidgets, "QApplication", Application())
+    monkeypatch.setattr(macos, "frontmost_app", lambda: order.append("front noted") or "Terminal")
+    monkeypatch.setattr(macos, "is_active", lambda: True)  # Qt has brought gazebox to the front
+    monkeypatch.setattr(macos, "activate", activate)
+    assert running(stay=True) == 0
+    assert order[:2] == ["front noted", "application object"]
+    assert asked == ["Terminal"]
+
+
 def test_run_app_without_a_calibration_says_what_to_run(running, capsys):
     assert running(calibrated=False) == 1
     assert capsys.readouterr().out == "No calibration yet. Run `gazebox calibrate` first.\n"
@@ -3744,7 +4240,7 @@ def test_a_calibration_file_from_version_1_still_loads(running, model, capsys):
 
 
 def test_the_pid_file_goes_even_when_the_app_cannot_start(running, monkeypatch, capsys):
-    def no_start(self):
+    def no_start(self, front=None):
         raise RuntimeError("no camera thread")
 
     monkeypatch.setattr(app_mod.GazeboxApp, "start", no_start)

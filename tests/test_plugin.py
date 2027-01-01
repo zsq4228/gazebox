@@ -222,6 +222,12 @@ def test_setup_skill_describes_the_first_run_as_the_code_does_it():
     # Ready is not running: the report says which under another key, and the check of a selection needs both.
     assert "running_pid" in setup.report(try_camera=False)
     assert "If `running_pid` is null, gazebox is not running: have the user type `gazebox` first." in flat
+    # The doctor reports the permissions of the app it is run from, which for an agent's own run is the
+    # chat app and not the user's terminal. The report names that app, and the skill says to look.
+    assert "host_app" in setup.report(try_camera=False)
+    assert "Its permissions and `ready` are for `host_app`, the app it ran in" in flat
+    assert "use them only if that is the user's terminal app" in flat
+    assert "`gazebox doctor`, typed there, says which" in flat
     # macOS asks about the camera itself. The page of System Settings is opened for the other two.
     assert "macOS asks about the camera in a prompt with Allow" in flat
     assert "For the other two, gazebox opens the right page of System Settings" in flat
@@ -322,6 +328,11 @@ def test_launcher_finds_gazebox_through_the_recorded_python(tmp_path, gazebox_ho
 
 
 def test_launcher_says_what_to_do_when_gazebox_is_missing(tmp_path):
+    # The launcher looks in these two folders last, whatever HOME and PATH it is given. With a gazebox in
+    # one of them it is not missing, and the launcher would start that one's server and wait on it.
+    installed = [folder for folder in ("/opt/homebrew/bin", "/usr/local/bin") if os.access(f"{folder}/gazebox", os.X_OK)]
+    if installed:
+        pytest.skip(f"a gazebox is installed in {installed[0]}, so the launcher finds one on this machine")
     out = subprocess.run([str(LAUNCHER)], env=launcher_env(tmp_path), capture_output=True, text=True, timeout=20)
     assert out.returncode == 127
     assert "gazebox doctor" in out.stderr and "GAZEBOX_BIN" in out.stderr

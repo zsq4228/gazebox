@@ -404,14 +404,14 @@ def run(settings: config.Settings) -> int:
 
 def _plainly(action) -> int:
     """Run `action`. A mistake the user can put right ends with its message and no traceback."""
-    from gazebox.hotkey import UnknownKeyError
+    from gazebox.hotkey import NoKeyListenerError, UnknownKeyError
     from gazebox.tracker import FaceModelError
 
     try:
         return action()
     except UnknownKeyError as e:
         print(f"gazebox: {e}.\nSet the key with --key, or as hotkey in {config.config_path()}.", file=sys.stderr)
-    except FaceModelError as e:
+    except (FaceModelError, NoKeyListenerError) as e:
         print(f"gazebox: {e}", file=sys.stderr)
     except KeyboardInterrupt:  # Ctrl+C while still setting up, before there is an app to quit
         print()

@@ -27,6 +27,8 @@ gazebox runs on macOS 13 or later on Apple silicon. It no longer needs the Acces
 - `GAZEBOX_FACE_MODEL` names a face model file you already have, and nothing is downloaded.
 - Installing with `uv tool install`, which needs no Python set up beforehand. The Qt download is a quarter of what it was.
 - Figures in the README, and the README in Chinese as a file of its own, `README.zh-CN.md`.
+- gazebox says so when Screen Recording is off: in the terminal at start, in the menu, and on screen with each selection, whose picture then shows only the desktop picture.
+- A calibration made with `gazebox calibrate` in another terminal is taken up by the gazebox that is running, with no restart.
 
 ### Changed
 
@@ -47,6 +49,9 @@ gazebox runs on macOS 13 or later on Apple silicon. It no longer needs the Acces
 
 - A quick look, press and release captured the place you had looked at before. A release now never uses gaze from before the key went down.
 - The text under the box or the dot was cut short with some fonts.
+- Starting gazebox took the keyboard away from the terminal it was started in, so that Ctrl+C did nothing until the terminal was clicked. The app that was in front now stays in front.
+- The MCP server told the agent to have you hold right Option whatever your key was. It now names the key in the config file.
+- On a network that blocks the face model's server, the first run waited for minutes. It now gives up after a minute and says how to supply the file yourself.
 
 ## 0.3.0 - 2026-12-25
 

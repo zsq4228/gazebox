@@ -95,6 +95,28 @@ def test_calibration_is_passed_over_for_as_long_as_the_face_model_it_needs_is_mi
     assert setup.next_step(report, skipped={"face_model", "screen_recording"}) is None
 
 
+def test_calibration_is_passed_over_while_the_camera_is_switched_off():
+    """The window could only say that the camera is off, which the camera step has said already."""
+    report = facts(camera="denied", calibration=NO_CALIBRATION, screen_recording="denied")
+    assert setup.next_step(report) == ("camera", "settings")
+    assert setup.next_step(report, skipped={"camera"}) == ("screen_recording", "request")
+    assert setup.cannot_start(report) == (
+        "gazebox cannot start without a calibration, and a calibration needs the camera, which is off for Terminal. "
+        "Turn it on in System Settings > Privacy & Security > Camera, then run `gazebox` again: it carries on from here."
+    )
+    # A camera macOS has not been asked about is another matter: the calibration window asks.
+    waiting = facts(camera="not_asked", calibration=NO_CALIBRATION)
+    assert setup.next_step(waiting, skipped={"camera"}) == ("calibration", "calibrate")
+
+
+def test_s_at_a_camera_that_is_off_opens_no_calibration_window_and_says_why_gazebox_cannot_start():
+    mac = Machine(camera="denied", calibration=NO_CALIBRATION)
+    user = User(mac, "s")
+    assert walk(mac, user) is False
+    assert did(mac) == [("open", "camera")]  # no ("calibrate", ...)
+    assert user.said[-1].startswith("gazebox cannot start without a calibration, and a calibration needs the camera")
+
+
 def test_gazebox_cannot_start_without_the_face_model_or_a_calibration_that_loads():
     assert setup.cannot_start(facts()) is None
     # The wrong screen and a missing permission are the user's call: the app starts and says what it cannot do.
@@ -359,12 +381,43 @@ def test_when_system_settings_does_not_open_the_page_is_named_instead():
     assert "Open System Settings > Privacy & Security > Input Monitoring: switch on Terminal there." in user.asked[0]
 
 
-def test_an_app_that_cannot_ask_for_the_camera_is_named_as_the_problem():
+def test_enter_before_the_camera_prompt_is_answered_asks_for_the_answer_and_opens_no_page():
+    """macOS lists an app on the Camera page only once it has an answer about it, so the page is no help yet.
+    And Terminal can ask for the camera: telling its user to run gazebox from Terminal would lead nowhere."""
     mac = Machine(camera="not_asked")
+    user = User(mac, "", "", allow("camera"))  # Enter twice with the prompt still up, then Allow
+    assert walk(mac, user) is True
+    assert did(mac) == [("request", "camera")]  # asked once, and no page opened
+    assert user.asked[0].startswith("macOS is asking about the camera: choose Allow.")
+    for again in user.asked[1:]:
+        assert again == (
+            "macOS still has no answer about the camera for Terminal. If its prompt is on the screen, choose Allow "
+            f"in it. Then press Enter here {setup.ASK}:"
+        )
+    assert "cannot ask for the camera" not in user.heard
+
+
+def test_an_app_that_cannot_ask_for_the_camera_is_named_as_the_problem():
+    mac = Machine(camera="not_asked", host_app={"name": "Zed", "bundle_id": "dev.zed.Zed", "pid": 501})
     user = User(mac, "", "q")  # Enter, with no prompt having come up
     assert walk(mac, user) is False
-    assert did(mac) == [("request", "camera"), ("open", "camera")]
-    assert "If no prompt came up, Terminal cannot ask for the camera. Run gazebox from Terminal instead." in user.said
+    assert did(mac) == [("request", "camera")]
+    assert user.asked[1] == (
+        "macOS still has no answer about the camera for Zed. If its prompt is on the screen, choose Allow in it. "
+        f"If no prompt came up, Zed cannot ask for the camera: run gazebox from Terminal instead. "
+        f"Then press Enter here {setup.ASK}:"
+    )
+
+
+def test_a_hold_key_that_does_not_exist_is_refused_before_the_first_step():
+    """Not after the permissions and half a minute of calibration, when the key is first listened for."""
+    unknown = "unknown key 'right_opt'. Use right_option, right_command, right_control, right_shift"
+    mac = Machine(**NOTHING_SET_UP, hotkey=dict(HOTKEY, key="right_opt", label="right_opt", can_listen=False, problem=unknown))
+    user = User(mac)
+    with pytest.raises(hotkey.UnknownKeyError, match="unknown key 'right_opt'"):
+        walk(mac, user)
+    assert mac.log == [] and user.said == [] and user.asked == []
+    # The command line turns that into one line and no traceback, as it does when the app refuses the key.
 
 
 def test_q_stops_and_the_next_run_carries_on_from_the_same_step():
@@ -880,7 +933,7 @@ def test_report_on_a_mac_that_is_set_up(mac):
     assert report["gazebox"] == __version__ and report["requires"] == "macOS 13 or later on Apple silicon"
     assert report["supported"] is True and report["unsupported"] is None and report["machine"] == "arm64"
     assert report["host_app"] == HOST and report["camera_opens"] is True and mac.opened == [0]
-    assert report["face_model"] == {"path": str(config.face_model_path()), "present": True}
+    assert report["face_model"] == {"path": str(config.face_model_path()), "present": True, "from_env": False}
     assert report["hotkey"] == {
         "key": "alt_r", "label": "right Option", "backend": "pynput", "can_listen": True, "problem": None,
         "test_due": False,
@@ -1062,11 +1115,43 @@ def test_with_no_calibration_there_is_nothing_to_report_about_it(mac):
 
 
 def test_the_face_model_can_be_the_user_s_own(mac, monkeypatch, tmp_path):
-    assert setup.face_model_facts() == {"path": str(config.face_model_path()), "present": False}
+    assert setup.face_model_facts() == {"path": str(config.face_model_path()), "present": False, "from_env": False}
     own = tmp_path / "mine.task"
     own.write_bytes(b"model")
     monkeypatch.setenv(config.FACE_MODEL_ENV, str(own))
-    assert setup.face_model_facts() == {"path": str(own), "present": True}
+    assert setup.face_model_facts() == {"path": str(own), "present": True, "from_env": True}
+
+
+def test_a_face_model_of_the_user_s_own_that_is_not_there_is_not_said_to_be_downloaded():
+    """With the variable set gazebox fetches nothing, so "downloads it when it starts" would send the user
+    round in a circle, and so would an offer to try the download again."""
+    missing = {"path": "/Users/me/mine.task", "present": False, "from_env": True}
+    [line] = [line for line in lines(facts(face_model=missing)) if "face model" in line]
+    assert line == (
+        f"FAIL face model: {config.FACE_MODEL_ENV} is set to /Users/me/mine.task, and there is no such file. "
+        "Point it at a face_landmarker.task, or unset it and `gazebox` downloads the model (3.8 MB)."
+    )
+    mac = Machine(face_model=missing)
+    mac.downloads = [tracker.FaceModelError(f"{config.FACE_MODEL_ENV} is set to /Users/me/mine.task, and there is no such file.")]
+    user = User(mac, "q")
+    assert walk(mac, user) is False
+    assert user.asked == [f"Press Enter when the file is there {setup.ASK}:"] and "download again" not in user.heard
+
+
+def test_a_camera_permission_that_cannot_be_read_for_want_of_its_package_says_which_and_how_to_get_it(monkeypatch):
+    """gazebox's code brought up to date in a clone without its dependencies, as a `git pull` leaves it:
+    the package that reads the camera permission came with 0.4."""
+    monkeypatch.setattr(config, "install_command", lambda package, has_pip=None: f"python -m pip install {package}")
+    report = facts(camera="unknown", camera_package_missing=True)
+    [line] = [line for line in lines(report) if line.split()[1] == "Camera:"]
+    assert line == (
+        "info Camera: could not be read, because the package pyobjc-framework-AVFoundation is not installed here. "
+        "gazebox works without it as long as the camera is already allowed; to see and ask for the permission, "
+        "run: python -m pip install pyobjc-framework-AVFoundation"
+    )
+    # Where the package is there and macOS still gives no answer, the line is the one for any permission.
+    [line] = [line for line in lines(facts(camera="unknown")) if line.split()[1] == "Camera:"]
+    assert line.startswith("info Camera: could not be read. If gazebox misbehaves, look in System Settings")
 
 
 def test_whether_the_key_can_be_listened_for_goes_by_input_monitoring(mac):
@@ -1284,7 +1369,9 @@ def test_a_pid_that_now_belongs_to_another_program_is_not_taken_for_gazebox(anot
     assert setup.other_instance() is None
 
 
-@pytest.mark.parametrize("content", ["", "not a number\n", "-5\n", "0\n"])
+@pytest.mark.parametrize(
+    "content", ["", "not a number\n", "-5\n", "0\n", "2147483648\n", "4294967296\n", "99999999999999999999\n"]
+)
 def test_a_pid_file_that_makes_no_sense_is_ignored(content):
     config.pid_path().parent.mkdir(parents=True, exist_ok=True)
     config.pid_path().write_text(content)
@@ -1337,6 +1424,62 @@ def test_load_calibration_gives_the_model_or_the_reason():
     config.calibration_path().write_text('{"version": 2}')
     model, problem = setup.load_calibration()
     assert model is None and "from another gazebox version; recalibrate" in problem
+
+
+def calibration_file_with(**changes) -> dict:
+    """A good calibration file with some of its entries replaced, as a hand edit leaves it."""
+    save_calibration()
+    content = json.loads(config.calibration_path().read_text())
+    content.update(changes)
+    config.calibration_path().write_text(json.dumps(content))
+    return content
+
+
+@pytest.mark.parametrize(
+    "changes, why",
+    [
+        ({"screen": "ab"}, "screen"),
+        ({"screen": [1440, 0]}, "screen"),
+        ({"screen": [1440, 900, 2]}, "screen"),
+        ({"error_px": "80"}, "error_px"),
+        ({"rms_x_px": [30.0]}, "rms_x_px"),
+        ({"jitter_px": float("nan")}, "jitter_px"),
+        ({"mean": []}, "mean"),
+        ({"scale": [1.0] * 8}, "scale"),
+        ({"weights": [[1.0, 2.0]] * 7}, "weights"),
+        ({"weights": [[1.0] * 3] * 9}, "weights"),
+        ({"y_mean": [720.0]}, "y_mean"),
+        ({"mean": ["a"] * 9}, "mean"),
+        ({"scale": [0.0] * 9}, "scale"),
+        ({"head_mean": [0.5, 0.45]}, "head_mean"),
+        ({"head_std": "steady"}, "steady"),
+        ({"meta": [1, 2]}, "meta"),
+    ],
+)
+def test_a_calibration_file_with_the_wrong_things_in_it_is_refused_when_it_is_loaded(changes, why):
+    """Valid JSON, the right version, and still no calibration: found when the file is read, with the entry
+    named, and not as an exception on every camera frame or a traceback from the doctor."""
+    calibration_file_with(**changes)
+    model, problem = setup.load_calibration()
+    assert model is None and problem.startswith(f"{config.calibration_path()} cannot be used (")
+    assert why in problem and "Traceback" not in problem
+    facts_of_it = setup.calibration_facts((1440, 900))
+    assert facts_of_it["usable"] is False and facts_of_it["problem"] == problem
+
+
+def test_a_calibration_file_from_before_the_later_figures_still_loads():
+    """Format version 1 as the first release wrote it: no error per axis, no jitter, no head position."""
+    content = calibration_file_with()
+    for later in ("rms_x_px", "rms_y_px", "jitter_px", "head_mean", "head_std", "meta"):
+        del content[later]
+    config.calibration_path().write_text(json.dumps(content))
+    model, problem = setup.load_calibration()
+    assert problem is None and model.error_px == 80.0 and model.rms_x_px is None and model.head_mean is None
+    # And one with no error figure at all, and whole numbers where a hand wrote them.
+    content.update(error_px=None, screen=[1440, 900], y_mean=[720, 450])
+    config.calibration_path().write_text(json.dumps(content))
+    model, problem = setup.load_calibration()
+    assert problem is None and model.error_px is None
 
 
 def test_a_request_that_cannot_be_made_does_not_leave_the_user_waiting_for_a_prompt():

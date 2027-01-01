@@ -46,6 +46,14 @@ def test_host_app_finds_the_responsible_process():
     assert isinstance(host["pid"], int) and host["pid"] > 0, host
 
 
+def test_an_app_is_named_from_its_process_id():
+    """On a runner the responsible process is no app, so host_app() above comes back without a name whether
+    the lookup works or not, and it swallows whatever the lookup raises. Finder is an app on every Mac."""
+    found = subprocess.run(["pgrep", "-x", "Finder"], capture_output=True, text=True)
+    assert found.stdout.split(), f"Finder is not running here: {found}"
+    assert permissions._running_app(int(found.stdout.split()[0])) == ("Finder", "com.apple.finder")
+
+
 def test_settings_pages_open():
     """Opens each privacy page; the screenshots show whether it was the right one."""
     opened = {}
@@ -100,7 +108,8 @@ def test_quartz_listener_hears_right_option_and_not_left():
     assert phases["both_options"] == ["down", "up"], explain(result)
     assert phases["side_bit"] == ["down", "up"], explain(result)
     assert phases["after_stop"] == [], explain(result)
-    assert result["tap_valid_after_stop"] is not True, explain(result)  # stop() must take the tap down
+    # stop() must take the tap down. False and nothing else: a check that could not be made is not a tap that is gone.
+    assert result["tap_valid_after_stop"] is False, explain(result)
     # Times on the queue are time.monotonic() readings taken as the events arrived.
     assert result["lag_s"] and all(0 <= lag < 5 for lag in result["lag_s"]), explain(result)
 

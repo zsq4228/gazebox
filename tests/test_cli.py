@@ -367,6 +367,19 @@ def test_a_broken_file_does_not_stop_the_commands_that_do_not_read_it(monkeypatc
     assert f"gazebox: {path} is not valid TOML" in config_error(["config"], capsys)
 
 
+def test_install_command_names_this_python_and_the_tool_that_installs_into_it(monkeypatch):
+    monkeypatch.setattr(config.sys, "executable", "/Users/me/my tools/gazebox/bin/python")
+    assert config.install_command("mcp", has_pip=True) == "'/Users/me/my tools/gazebox/bin/python' -m pip install mcp"
+    # An environment uv made has no pip of its own.
+    assert config.install_command("mcp", has_pip=False) == (
+        "uv pip install --python '/Users/me/my tools/gazebox/bin/python' mcp"
+    )
+    assert config.install_command("tomli") in (
+        "'/Users/me/my tools/gazebox/bin/python' -m pip install tomli",
+        "uv pip install --python '/Users/me/my tools/gazebox/bin/python' tomli",
+    )
+
+
 def test_python_3_10_reads_the_file_with_tomli(monkeypatch):
     try:
         import tomllib
@@ -379,8 +392,15 @@ def test_python_3_10_reads_the_file_with_tomli(monkeypatch):
     assert config.load_settings().hotkey == "f15"
     # An install that was updated in place has no tomli yet. It says what to do ...
     monkeypatch.setitem(sys.modules, "tomli", None)
-    with pytest.raises(config.ConfigError, match="needs the tomli package.\nInstall it .*pip install tomli"):
+    # The line names the Python gazebox runs in: the `pip` a shell finds may belong to another one.
+    monkeypatch.setattr(config.sys, "executable", "/Users/me/gazebox/.venv/bin/python")
+    with pytest.raises(config.ConfigError) as refused:
         config.load_settings()
+    assert str(refused.value).endswith(
+        "on this Python that needs the tomli package.\n"
+        f"Install it: {config.install_command('tomli')}\nThen run gazebox again."
+    )
+    assert "/Users/me/gazebox/.venv/bin/python" in str(refused.value) and " install" in str(refused.value)
     # ... and carries on as it always did for as long as there is no config file.
     config.config_path().unlink()
     assert config.load_settings() == config.Settings()
@@ -535,6 +555,22 @@ def test_a_key_name_gazebox_does_not_know_ends_with_a_message_and_no_traceback(m
     err = capsys.readouterr().err
     assert err.startswith("gazebox: unknown key 'right_optoin'. Use right_option, right_command")
     assert f"Set the key with --key, or as hotkey in {config.config_path()}." in err
+
+
+def test_a_machine_with_nothing_to_listen_for_keys_with_ends_with_one_line_and_no_traceback(monkeypatch, capsys):
+    """Anywhere but on macOS, with no display to connect to, pynput refuses to load. gazebox has said by then
+    that it may not work there, and a traceback is not how to say that it does not."""
+    from gazebox import hotkey
+
+    monkeypatch.setitem(sys.modules, "pynput", None)  # makes the import fail, as it does there
+    monkeypatch.setattr("gazebox.app.run_app", lambda settings: hotkey.resolve_key(settings.hotkey) and 0)
+    assert cli.main(["run"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("gazebox: the hold key cannot be listened for on this machine (") and err.count("\n") == 1
+    # The doctor still gives its report there: it does not hold an unreadable table of keys against the key.
+    from gazebox import setup
+
+    assert setup.hotkey_facts(config.Settings(), "unsupported")["problem"] is None
 
 
 # ---- recordings ---------------------------------------------------------------------

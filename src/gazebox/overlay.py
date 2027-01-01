@@ -52,8 +52,9 @@ class Overlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        # Qt.Tool windows on macOS hide while the app is inactive; gazebox is never
-        # the active app, so keep it visible.
+        # Qt.Tool windows on macOS hide while the app is inactive. gazebox is not
+        # the active app (it gives the front back when Qt brings it there at
+        # start), so keep it visible.
         self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow)
         self._origin = screen.geometry().topLeft()
         self.setGeometry(screen.geometry())

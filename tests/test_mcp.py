@@ -129,10 +129,36 @@ def test_starting_the_server_loads_none_of_the_heavy_modules(gazebox_home):
     assert out.stdout.strip() == "4 ['text', 'image'] []"
 
 
+def test_typed_in_a_terminal_the_server_says_what_it_is_before_it_waits(monkeypatch, capsys):
+    """`gazebox mcp` is started by a chat app, which talks to it on its standard input. Typed by hand it
+    would wait there for ever with nothing on the screen."""
+    ran = []
+    server = type("Server", (), {"run": lambda self: ran.append("ran")})()
+    monkeypatch.setattr(mcp_server, "build_server", lambda: server)
+    monkeypatch.setattr(mcp_server.sys, "stdin", type("Terminal", (), {"isatty": lambda self: True})())
+    assert mcp_server.main() == 0 and ran == ["ran"]
+    captured = capsys.readouterr()
+    assert captured.out == ""  # standard output belongs to the protocol
+    assert captured.err == (
+        "gazebox mcp is the server that Codex, ChatGPT or Claude Code starts and talks to; it is not for typing "
+        "into. Ctrl+C ends it. To select by looking, run `gazebox`.\n"
+    )
+    # Started by an app, it says nothing: not a terminal, or no standard input at all.
+    for stdin in (type("Pipe", (), {"isatty": lambda self: False})(), None):
+        monkeypatch.setattr(mcp_server.sys, "stdin", stdin)
+        assert mcp_server.main() == 0 and capsys.readouterr().err == ""
+
+
 def test_main_says_how_to_get_the_mcp_package_when_it_is_missing(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", None)
+    monkeypatch.setattr(config.sys, "executable", "/Users/me/gazebox/.venv/bin/python")
     assert mcp_server.main() == 1
-    assert "pip install 'gazebox[mcp]'" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    # Into the Python gazebox runs in, and by the package's own name: that works whatever the install knows of extras.
+    assert err.rstrip().endswith("/Users/me/gazebox/.venv/bin/python -m pip install mcp") or err.rstrip().endswith(
+        "uv pip install --python /Users/me/gazebox/.venv/bin/python mcp"
+    )
+    assert "gazebox[mcp]" not in err
 
 
 # ---- get_gaze_selection ----------------------------------------------------------
@@ -142,8 +168,35 @@ def test_nothing_selected_yet_names_the_next_step():
     result = call(build_server())
     (text,) = texts(result)
     assert "No gaze selection yet" in text
-    assert "hold right Option" in text and "wait_for_gaze_selection" in text and "gazebox run" in text
+    assert "hold right Option" in text and "wait_for_gaze_selection" in text
+    # `gazebox` alone: it sees that everything is in place first. `gazebox run` would send a new user
+    # straight to "No calibration yet".
+    assert "gazebox has to be running for this (`gazebox` in a terminal)" in text and "gazebox run" not in text
     assert result.structured_content is None and not result.is_error
+
+
+def test_the_server_names_the_hold_key_that_the_config_file_sets(fast_poll):
+    """The server is started by the chat app and never sees the flags gazebox was started with, but the
+    config file is the same one. An agent that says "hold right Option" to someone whose key is F13 has
+    them hold a key gazebox does not listen to."""
+    config.config_path().parent.mkdir(parents=True, exist_ok=True)
+    config.config_path().write_text('hotkey = "f13"\n')
+    server = build_server()
+    told = asyncio.run(server.list_tools())
+    said = [server.instructions, *(t.description for t in told)]
+    said.append(texts(call(server))[0])  # nothing selected yet
+    said.append(texts(call(server, "wait_for_gaze_selection", timeout_seconds=0.05))[0])
+    said.append(texts(call(server, "get_gaze_context"))[0])
+    save(label="an old one")
+    said.append(texts(call(server, max_age_seconds=-1))[0])
+    assert not any("right Option" in text for text in said), said
+    assert sum("hold F13" in text for text in said) >= 5 and len(server.instructions) <= 512
+    # A config file that cannot be read stops no server: it names the default key.
+    config.config_path().write_text("hotkey = \n")
+    assert "hold right Option" in build_server().instructions
+    # And with no file, or the default key in it, every text is as it is written in this module.
+    config.config_path().unlink()
+    assert build_server().instructions == INSTRUCTIONS
 
 
 def test_a_selection_comes_back_as_a_text_block_and_then_the_crop():
@@ -360,7 +413,8 @@ def test_wait_says_so_when_nothing_comes_and_names_the_next_step(fast_poll):
     result = call(build_server(), "wait_for_gaze_selection", timeout_seconds=0.05)
     (text,) = texts(result)
     assert "No new gaze selection in 0 s" in text
-    assert "gazebox run" in text and "wait_for_gaze_selection again" in text
+    assert "(`gazebox` in a terminal)" in text and "gazebox run" not in text
+    assert "wait_for_gaze_selection again" in text
     assert result.structured_content is None and not result.is_error
 
 

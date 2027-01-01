@@ -21,6 +21,7 @@ the walk-through and the tracker make them.
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import queue
@@ -78,7 +79,7 @@ def _is_gazebox(pid: int) -> bool:
         os.kill(pid, 0)
     except PermissionError:
         pass  # there is one, and it belongs to someone else
-    except OSError:
+    except (OSError, OverflowError):  # no such process, or a number no process can have
         return False
     # The number may have gone to another program since the file was written.
     # A gazebox has the word in its command line as a name of its own: the
@@ -184,7 +185,8 @@ def platform_problem() -> str | None:
 def face_model_facts() -> dict:
     own = os.environ.get(config.FACE_MODEL_ENV)
     path = Path(own).expanduser() if own else config.face_model_path()
-    return {"path": str(path), "present": path.is_file()}
+    # `from_env`: the file is the user's own, and gazebox downloads none in its place.
+    return {"path": str(path), "present": path.is_file(), "from_env": bool(own)}
 
 
 def _created(model, path: Path) -> float:
@@ -199,20 +201,69 @@ def _created(model, path: Path) -> float:
         return time.time()
 
 
+def _is_measure(value) -> bool:
+    """Whether a value from a calibration file is a number that can be a size or an error in px."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def check_calibration(model) -> None:
+    """Raise ValueError, naming the entry, when a calibration that parsed is not one gazebox can work from.
+
+    The file is the user's to edit, and JSON of the right version can still
+    hold an entry of the wrong size or kind. Left alone it would load, and
+    fail on every camera frame or in the middle of the doctor's report.
+    Every file gazebox itself has written passes.
+    """
+    import numpy as np
+
+    from gazebox.features import FEATURE_NAMES
+    from gazebox.model import EYE_COLS, HEAD_COLS
+
+    def numbers(name: str, shape: tuple[int, ...], optional: bool = False) -> np.ndarray | None:
+        value = getattr(model, name)
+        if value is None and optional:
+            return None
+        try:
+            array = np.asarray(value, dtype=float)
+        except (TypeError, ValueError):
+            array = None
+        if array is None or array.shape != shape or not np.all(np.isfinite(array)):
+            raise ValueError(f"its `{name}` is not {' x '.join(str(side) for side in shape)} numbers")
+        return array
+
+    columns = EYE_COLS + HEAD_COLS
+    numbers("mean", (columns,))
+    if np.any(numbers("scale", (columns,)) == 0):
+        raise ValueError("its `scale` has a zero in it")
+    numbers("weights", (columns, 2))
+    numbers("y_mean", (2,))
+    numbers("head_mean", (HEAD_COLS,), optional=True)
+    numbers("head_std", (HEAD_COLS,), optional=True)
+    if len(model.screen) != 2 or not all(_is_measure(side) and side > 0 for side in model.screen):
+        raise ValueError("its `screen` is not the width and height of the screen it was made for")
+    for name in ("error_px", "jitter_px", "rms_x_px", "rms_y_px"):
+        value = getattr(model, name)
+        if value is not None and not (_is_measure(value) and value >= 0):
+            raise ValueError(f"its `{name}` is not a number")
+    if not isinstance(model.meta, dict):
+        raise ValueError("its `meta` is not a table")
+    if not np.all(np.isfinite(model.predict(np.zeros(len(FEATURE_NAMES))))):
+        raise ValueError("it predicts no point on the screen")
+
+
 def load_calibration(path: Path | None = None):
     """(model, None) for the calibration file, or (None, why it cannot be used).
 
     The file is the user's, and may be from another version of gazebox, cut
-    short, or not a calibration at all. Whatever is wrong with it, the remedy
-    is the same: `gazebox calibrate`.
+    short, edited, or not a calibration at all. Whatever is wrong with it,
+    the remedy is the same: `gazebox calibrate`.
     """
     from gazebox.model import GazeModel
 
     path = path or config.calibration_path()
     try:
         model = GazeModel.load(path)
-        if len(model.screen) != 2:
-            raise ValueError("it does not say what screen it was made for")
+        check_calibration(model)
         return model, None
     except Exception as e:
         reason = str(e) if isinstance(e, (OSError, ValueError)) else f"{type(e).__name__}: {e}"
@@ -406,6 +457,11 @@ def next_step(report: dict, skipped: Collection[str] = (), requested: Collection
                 # The window cannot follow a face without the model, which was
                 # passed over: it would only try the same download once more.
                 continue
+            if report["camera"] == DENIED:
+                # Nor without the camera. Its step was passed over, and the
+                # window could only say what that step has said. A camera
+                # macOS was never asked about is another matter: the window asks.
+                continue
             return step, "calibrate"
         if step == "key_test":
             return step, "listen"
@@ -430,6 +486,13 @@ def cannot_start(report: dict) -> str | None:
             "it carries on from here."
         )
     if not report["calibration"]["usable"]:
+        if report["camera"] == DENIED:
+            host = (report.get("host_app") or {}).get("name") or "your terminal app"
+            return (
+                "gazebox cannot start without a calibration, and a calibration needs the camera, which is off for "
+                f"{host}. Turn it on in {permissions.settings_path('camera')}, then run `gazebox` again: it "
+                "carries on from here."
+            )
         return "gazebox cannot start without a calibration. Run `gazebox` again and it takes you through one."
     return None
 
@@ -458,6 +521,12 @@ def permission_line(name: str, report: dict) -> tuple[str, str]:
         if name == "screen_recording":  # macOS does not say whether it ever asked
             return "todo", f"{title}: off for {host}. Run `gazebox` and it asks, or turn it on in {page}."
         return "FAIL", f"{title}: off for {host}. Turn it on in {page}."
+    if name == "camera" and report.get("camera_package_missing"):
+        return "info", (
+            f"{title}: could not be read, because the package {permissions.CAMERA_PACKAGE} is not installed here. "
+            "gazebox works without it as long as the camera is already allowed; to see and ask for the "
+            f"permission, run: {config.install_command(permissions.CAMERA_PACKAGE)}"
+        )
     return "info", f"{title}: could not be read. If gazebox misbehaves, look in {page}."
 
 
@@ -489,6 +558,14 @@ def doctor_lines(report: dict) -> list[tuple[str, str]]:
     model = report["face_model"]
     if model["present"]:
         lines.append(("ok", f"face model: {model['path']}"))
+    elif model.get("from_env"):
+        lines.append(
+            (
+                "FAIL",
+                f"face model: {config.FACE_MODEL_ENV} is set to {model['path']}, and there is no such file. "
+                "Point it at a face_landmarker.task, or unset it and `gazebox` downloads the model (3.8 MB).",
+            )
+        )
     else:
         lines.append(
             ("todo", f"face model: not at {model['path']} yet. `gazebox` downloads it (3.8 MB) when it starts.")
@@ -830,6 +907,12 @@ class Walk:
                 and _off(report["screen_recording"])
             ):
                 report["screen_recording"] = self.system.screen_recording_now()
+            if first and report["hotkey"].get("problem"):
+                # There is no such key to hold. Said now, as the app says it, and not after the
+                # permissions and the calibration, when the walk first listens for the key.
+                from gazebox.hotkey import UnknownKeyError
+
+                raise UnknownKeyError(str(report["hotkey"]["problem"]).rstrip("."))
             if first and self.thorough:
                 self._say_what_is_in_place(report)
             first = False
@@ -916,8 +999,19 @@ class Walk:
             if outcome:
                 prompt = " If macOS shows a prompt as well, choose Open System Settings in it."
         if name == "camera" and report["camera"] == NOT_ASKED:
-            # Asked, and macOS showed nothing: an app that does not declare a use for the camera cannot ask.
-            self.say(f"If no prompt came up, {host} cannot ask for the camera. Run gazebox from Terminal instead.")
+            # Asked for, and macOS still has no answer. Its prompt may still be on the screen. Or it
+            # showed none: an app that does not declare a use for the camera cannot ask, though
+            # Terminal can. The page in System Settings is no help yet, since macOS lists an app
+            # there only once it has an answer about it.
+            elsewhere = (
+                ""
+                if host == "Terminal"
+                else f" If no prompt came up, {host} cannot ask for the camera: run gazebox from Terminal instead."
+            )
+            return self.ask(
+                f"macOS still has no answer about the camera for {host}. If its prompt is on the screen, choose "
+                f"Allow in it.{elsewhere} Then press Enter here {ASK}:"
+            )
         if name not in self.opened:
             self.opened.add(name)
             where = f"System Settings is open at {page}" if self.system.open_settings(name) else f"Open {page}"
@@ -945,6 +1039,9 @@ class Walk:
             self.system.download_model()
         except FaceModelError as e:
             self.say(str(e))
+            if report["face_model"].get("from_env"):
+                # The user's own file, which is not there. Nothing is downloaded in its place.
+                return self.ask(f"Press Enter when the file is there {ASK}:")
             return self.ask(f"Press Enter to try the download again {ASK}:")
         return ""
 
