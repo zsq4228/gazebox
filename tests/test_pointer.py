@@ -49,6 +49,9 @@ def test_where_that_is_not_possible_pynput_moves_it(monkeypatch, pynput_mouse):
 def test_a_failure_of_both_reaches_the_caller(monkeypatch):
     """The app prints it and carries on with the selection."""
     monkeypatch.setattr(macos, "warp_pointer", lambda x, y: False)
+    # Both names: on a Mac an earlier test may have imported the real pynput.mouse,
+    # and Python then hands it over without looking at its parent package again.
     monkeypatch.setitem(sys.modules, "pynput", None)
+    monkeypatch.setitem(sys.modules, "pynput.mouse", None)
     with pytest.raises(ImportError):
         pointer.warp_cursor(1, 2)
