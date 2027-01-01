@@ -6,7 +6,9 @@
     python scripts/make_readme_assets.py --check    # exit 1 if a figure in docs/assets is out of date
 
 What the figures show of the product is asked of the product when this runs:
-the marker's colour and tag text (gazebox.config), the size of the box
+the marker's colour and tag text (gazebox.config), the size of the box for a
+calibration error and how often it contains what is looked at
+(gazebox.selection), where the marker goes around a control
 (gazebox.selection), where the calibration dots sit (gazebox.calibration), the
 pixels-to-degrees conversion (gazebox.calibration), and how the overlay draws
 the box and the marker (gazebox.overlay, by watching it paint). Change the
@@ -45,12 +47,17 @@ from gazebox import calibration, config, selection  # noqa: E402
 
 SCREEN_W, SCREEN_H = 1440, 900  # logical pixels of a 13-inch Mac laptop
 SCREEN_MM = 286.0  # width of that panel
-EXAMPLE_ERROR_PX = 120.0  # the calibration result the example box is sized for
+# The calibration result the example box is sized for: the error on each axis,
+# root mean square, in pixels across and up and down. The larger one is the
+# vertical one, as selection.box_dims says it usually is.
+EXAMPLE_RMS_PX = (85.0, 110.0)
 ESTIMATE_BEARING = math.radians(-40)  # which way the example estimate is off, seen from where the eye rests
+LOOKS = 40  # how many places box-scale.svg shows the point looked at could be, for one estimate
 FOVEA_DEG = (1.0, 2.0)  # the README's figure for the fovea
 WEBCAM_ERROR_DEG = (2.0, 5.0)  # the README's figure for webcam gaze tracking
 SPOKEN = "click this"
 AGENT = "Skydive"
+CONTROL_NAME = "Export"  # the control the marker closes onto in marker.png, as gazebox would have read its name
 KEYCAPS = {"alt_r": "right option", "alt_l": "left option", "alt": "option"}
 HERO_SHOWN_AT = 840  # the width the README gives hero.svg, in CSS pixels
 READABLE_PX = 9.5  # text smaller than this on the page can be guessed at but not read
@@ -130,6 +137,20 @@ def rect(x, y, w, h, r=0.0, **attrs) -> str:
     return el("rect", x=float(x), y=float(y), width=float(w), height=float(h), rx=float(r) if r else None, **attrs)
 
 
+def corners(x, y, w, h, r, fill) -> str:
+    """The four pieces by which a rectangle is larger than the same rectangle
+    with rounded corners, filled. Laid over a drawing that was cut off at the
+    rectangle, they round its corners: not every SVG renderer clips to a shape."""
+    x, y, w, h, r = (float(v) for v in (x, y, w, h, r))
+    turn = f"a{num(r)} {num(r)} 0 0 1"
+    d = (
+        f"M{num(x)} {num(y)}h{num(w)}v{num(h)}h{num(-w)}Z"
+        f"M{num(x + r)} {num(y)}h{num(w - 2 * r)}{turn} {num(r)} {num(r)}v{num(h - 2 * r)}{turn} {num(-r)} {num(r)}"
+        f"h{num(2 * r - w)}{turn} {num(-r)} {num(-r)}v{num(2 * r - h)}{turn} {num(r)} {num(-r)}Z"
+    )
+    return el("path", d=d, fill=fill, fill_rule="evenodd")
+
+
 def bar(x, y, w, h=12.0, fill=BAR) -> str:
     """A rounded bar standing in for a line of text."""
     return rect(x, y, w, h, r=h / 2, fill=fill)
@@ -184,7 +205,8 @@ _ADVANCE = {ch: w / 1000 for w, chars in _WIDTHS.items() for ch in chars}
 
 
 def text_width(text: str, size: float, bold: bool = False) -> float:
-    return sum(_ADVANCE.get(ch, 0.56) for ch in text) * size * (1.08 if bold else 1.0)
+    # fsum, because sum() adds floats differently from Python 3.12 on, and the figures must not depend on that.
+    return math.fsum(_ADVANCE.get(ch, 0.56) for ch in text) * size * (1.08 if bold else 1.0)
 
 
 # ---- what the product says ------------------------------------------------
@@ -197,25 +219,63 @@ def _changed(what: str, where: str, error: Exception) -> SystemExit:
     )
 
 
-def box_at(centre: tuple[float, float], error_px: float | None = EXAMPLE_ERROR_PX) -> selection.Rect:
-    """The box gazebox draws around a gaze point on the reference screen, for a
-    calibration error. Width and height are read off the result, so a box that
-    is not square needs no change here."""
-    s = config.Settings()
+@lru_cache(maxsize=None)
+def example_estimator():
+    """What gazebox decides about the box for the example calibration on the
+    reference screen: its width and height, and how often it contains what is
+    looked at. It is the object the running app asks, with the built-in settings."""
     try:
-        size = selection.box_size(error_px, s.box_scale, s.box_min, s.box_max, s.box_default)
-        return selection.box_around(centre, size, SCREEN_W, SCREEN_H)
+        return selection.HoldEstimator(config.Settings(), (SCREEN_W, SCREEN_H), EXAMPLE_RMS_PX)
+    except (AttributeError, TypeError, ValueError) as e:
+        raise _changed("the box sizing in gazebox.selection", "example_estimator", e) from e
+
+
+def box_at(centre: tuple[float, float]) -> selection.Rect:
+    """The box gazebox draws around a gaze estimate on the reference screen, for
+    the example calibration. Width and height are read off the result, so the
+    figures follow whatever shape the product gives it."""
+    try:
+        return example_estimator().rect(centre)
     except (AttributeError, TypeError) as e:
         raise _changed("the box sizing in gazebox.selection", "box_at", e) from e
 
 
-def calibration_targets() -> list[tuple[str, float, float]]:
-    """(kind, x, y) of every calibration dot on the reference screen, in the order shown."""
+def box_holds(box: selection.Rect, point: tuple[float, float]) -> bool:
+    """Whether `point` is inside `box`, its edges included."""
+    return box.x <= point[0] <= box.x + box.w and box.y <= point[1] <= box.y + box.h
+
+
+def coverage_text() -> str:
+    """How often the example box contains what is looked at, as gazebox works it out: "95%"."""
+    try:
+        return f"{example_estimator().coverage:.0%}"
+    except (AttributeError, TypeError) as e:
+        raise _changed("HoldEstimator.coverage", "coverage_text", e) from e
+
+
+def mean_miss(rms_x: float, rms_y: float) -> float:
+    """The mean distance between the eye and its estimate, for an error that is
+    Gaussian with these root mean squares on the two axes. It is the one figure
+    a calibration reports as its accuracy. (The longer axis times sqrt(2 / pi)
+    times the complete elliptic integral of the second kind, summed here.)"""
+    long, short = max(rms_x, rms_y), min(rms_x, rms_y)
+    m = 1.0 - (short / long) ** 2
+    steps = 2000
+    integral = math.fsum(math.sqrt(1.0 - m * math.sin((i + 0.5) * math.pi / 2 / steps) ** 2) for i in range(steps))
+    return long * math.sqrt(2.0 / math.pi) * integral * (math.pi / 2 / steps)
+
+
+# What that calibration reports as its accuracy: about 2.3 degrees on the reference screen.
+EXAMPLE_ERROR_PX = mean_miss(*EXAMPLE_RMS_PX)
+
+
+def calibration_targets() -> list[tuple[float, float]]:
+    """(x, y) of every calibration dot on the reference screen, in the order shown."""
     try:
         session = calibration.CalibrationSession(SCREEN_W, SCREEN_H)
-        return [(str(kind), float(x), float(y)) for kind, x, y in session.targets]
+        return [(float(x), float(y)) for x, y in session.points]
     except (AttributeError, TypeError, ValueError) as e:
-        raise _changed("CalibrationSession.targets", "calibration_targets", e) from e
+        raise _changed("CalibrationSession.points", "calibration_targets", e) from e
 
 
 @lru_cache(maxsize=None)
@@ -235,9 +295,27 @@ def px_per_deg(deg: float) -> float:
 
 def estimate_offset() -> tuple[float, float]:
     """From where the eye rests to where the example estimate of it lands: the
-    example error along one bearing. Every figure that shows a box shows this
-    same miss, because the box is drawn around the estimate and not the eye."""
+    example calibration's mean miss along one bearing. Every figure that shows a
+    box shows this same miss, because the box is drawn around the estimate and
+    not the eye."""
     return EXAMPLE_ERROR_PX * math.cos(ESTIMATE_BEARING), EXAMPLE_ERROR_PX * math.sin(ESTIMATE_BEARING)
+
+
+def example_looks() -> list[tuple[float, float]]:
+    """LOOKS places the point looked at could be for one estimate, as offsets from the estimate.
+
+    They are not drawn at random. They are spread the way the example
+    calibration's error spreads the distance between estimate and eye: the
+    i-th lies as far out as that share of them does, each one a golden angle
+    on from the last, so the cloud is even and comes out the same on every
+    run. How many of them the real box holds is then counted, not assumed.
+    """
+    golden = math.pi * (3.0 - math.sqrt(5.0))
+    out = []
+    for i in range(LOOKS):
+        r = math.sqrt(-2.0 * math.log(1.0 - (i + 0.5) / LOOKS))
+        out.append((EXAMPLE_RMS_PX[0] * r * math.cos(i * golden), EXAMPLE_RMS_PX[1] * r * math.sin(i * golden)))
+    return out
 
 
 def gaze_disc(cx: float, cy: float, colour: str, strength: float) -> list[str]:
@@ -545,6 +623,7 @@ def extent(prims: list[Prim]) -> tuple[float, float]:
 # ---- the thing being looked at --------------------------------------------
 
 BLOCK_W, BLOCK_H = 184, 196
+BUTTON_IN_BLOCK = (0, 162, 104, 34)  # the block's button: x, y, width, height from the block's top left corner
 BLOCK_CLEAR = 20  # the least room the box leaves around the block
 COLUMN_W = 500
 BLOCK_IN_COLUMN = (126, 122)  # set in from the margin, as a figure in running text is
@@ -556,7 +635,7 @@ def target_block(x, y, paper: Paper = LIGHT) -> list[str]:
         rect(x, y, BLOCK_W, 96, r=12, fill=paper.soft),
         bar(x, y + 114, BLOCK_W, 12, paper.line),
         bar(x, y + 136, 112, 12, paper.line),
-        rect(x, y + 162, 104, 34, r=9, fill=paper.button),
+        rect(x + BUTTON_IN_BLOCK[0], y + BUTTON_IN_BLOCK[1], *BUTTON_IN_BLOCK[2:], r=9, fill=paper.button),
         bar(x + 28, y + 174, 48, 10, paper.on_button),
     ]
 
@@ -623,30 +702,39 @@ def column_under(pin: selection.Rect) -> tuple[float, float]:
 
 
 def logo_svg() -> str:
-    """The marker as a mark: frame, tag, and a dot for the gaze.
+    """The marker as a mark: a square frame, its tag, and a dot for the gaze.
 
     The geometry is the logo's own. The colour, and how much wider the white
-    line under the frame is than the frame, are the marker's.
+    line under the frame is than the frame, are the marker's. The dot sits
+    where the eye rests in the example box: off its middle, towards the lower
+    left, because the box is drawn around an estimate that missed up and to
+    the right. A dot in the middle of a wide frame reads as a camera.
     """
-    frame = frame_only(paint_overlay(pin=box_at((SCREEN_W / 2, SCREEN_H / 2))))
+    box = box_at((SCREEN_W / 2, SCREEN_H / 2))
+    frame = frame_only(paint_overlay(pin=box))
     colours = [p.stroke for p in frame if p.stroke]
     under = max(colours, key=lambda s: s[2])
     over = min(colours, key=lambda s: s[2])
     line = 14.0
     halo = line * under[2] / over[2]
-    frame = dict(x=48.0, y=91.0, width=160.0, height=130.0, rx=24.0, fill="none")
-    tag = dict(x=41.0, y=34.0, width=78.0, height=30.0, rx=9.0)
+    side, left, top = 150.0, 53.0, 75.0
+    ex, ey = estimate_offset()
+    dot = (left + side * (0.5 - ex / box.w), top + side * (0.5 - ey / box.h))
+    frame = dict(x=left, y=top, width=side, height=side, rx=24.0, fill="none")
+    # The tag starts at the frame's outer edge, as the overlay's does.
+    tag = dict(x=left - line / 2, y=20.0, width=84.0, height=30.0, rx=9.0)
     body = [
         el("rect", **frame, stroke=under[0], stroke_width=halo, stroke_opacity=under[1]),
         el("rect", **tag, fill=under[0], fill_opacity=under[1], stroke=under[0], stroke_width=halo - line,
            stroke_opacity=under[1]),  # fmt: skip
         el("rect", **frame, stroke=over[0], stroke_width=line),
         el("rect", **tag, fill=over[0]),
-        el("circle", cx=128.0, cy=156.0, r=14.0, fill=over[0]),
+        el("circle", cx=dot[0], cy=dot[1], r=14.0, fill=over[0]),
     ]
     return document(
         256, 256, "gazebox",
-        f"The gazebox marker: a rounded {MARK_NAME} frame with a small tag above its top left corner and a dot inside.",
+        f"The gazebox marker: a square {MARK_NAME} frame with rounded corners, a small tag above its top left "
+        "corner, and a dot inside it, off its middle.",
         body,
     )  # fmt: skip
 
@@ -661,9 +749,9 @@ LOOP_S = 9.0
 # The sketched screen, in screen pixels: where its right-hand column starts, and
 # where the eye rests before it comes to the block in that column. First the
 # chart, then the top of the column.
-COLUMN_AT = (884, 228)
+COLUMN_AT = (884, 190)
 BLOCK_AT = (COLUMN_AT[0] + BLOCK_IN_COLUMN[0], COLUMN_AT[1] + BLOCK_IN_COLUMN[1])
-GAZE_PATH = [(596, 381), (1040, 284)]
+GAZE_PATH = [(596, 381), (COLUMN_AT[0] + 156, COLUMN_AT[1] + 56)]
 
 # The storyboard, in seconds from the start of the loop.
 T_GAZE = 0.2
@@ -992,19 +1080,31 @@ def span(lo: float, hi: float, unit: str) -> str:
 
 def box_scale_svg() -> str:
     """Three views of the same patch of screen at one scale: what the eye sees
-    sharply (A), how far off a webcam estimate is (B), and the box gazebox draws
-    around one such estimate (C)."""
+    sharply (A), how far off a webcam estimate is (B), and the box gazebox
+    draws around one such estimate (C).
+
+    gazebox knows the estimate and not the eye. C therefore also shows where,
+    for that estimate, the place really looked at can be: the example error
+    spread around the estimate (example_looks). The box is as large as it is
+    so that it holds that place as often as the coverage setting says, and the
+    dots that fall outside it are the selections that would have missed."""
     ring_lo, ring_hi = (px_per_deg(d) for d in WEBCAM_ERROR_DEG)
+    gaze = (SCREEN_W / 2, SCREEN_H / 2)
     estimate = estimate_offset()
-    box = box_at((SCREEN_W / 2 + estimate[0], SCREEN_H / 2 + estimate[1]))
-    # One scale for all three tiles, small enough that the widest ring and the box fit with room to spare.
-    reach_x = max(ring_hi, abs(estimate[0]) + box.w / 2)
-    reach_y = max(ring_hi, abs(estimate[1]) + box.h / 2)
+    box = box_at((gaze[0] + estimate[0], gaze[1] + estimate[1]))
+    looks = [
+        (estimate[0] + dx, estimate[1] + dy, box_holds(box, (gaze[0] + estimate[0] + dx, gaze[1] + estimate[1] + dy)))
+        for dx, dy in example_looks()
+    ]
+    held = sum(1 for _, _, inside in looks if inside)
+    # One scale for all three tiles, small enough that the widest ring, the box and every dot fit with room.
+    reach_x = max(ring_hi, abs(estimate[0]) + box.w / 2, *(abs(x) for x, _, _ in looks))
+    reach_y = max(ring_hi, abs(estimate[1]) + box.h / 2, *(abs(y) for _, y, _ in looks))
     scale = min(TILE_W / (2 * reach_x + 90), TILE_H / (2 * reach_y + 90))
     # The overlay painted the frame at screen coordinates; the tiles put the true gaze point at 0,0.
     marker = group(
         prims_svg(frame_only(paint_overlay(pin=box))),
-        transform=f"translate({num(-SCREEN_W / 2)} {num(-SCREEN_H / 2)})",
+        transform=f"translate({num(-gaze[0])} {num(-gaze[1])})",
     )
 
     half_w, half_h = TILE_W / 2 / scale, TILE_H / 2 / scale
@@ -1041,12 +1141,19 @@ def box_scale_svg() -> str:
         el("path", d=f"M0 0L{num(estimate[0])} {num(estimate[1])}", stroke=INK, stroke_width=hair),
         el("circle", cx=estimate[0], cy=estimate[1], r=5 / scale, fill=INK),
     ])  # fmt: skip
+    # Where the place looked at can be for this estimate: a dot where the box holds it, a ring where it does not.
+    small = 3.0 / scale
+    cloud = group([
+        el("circle", cx=x, cy=y, r=small, fill=MUTED) if inside
+        else el("circle", cx=x, cy=y, r=small, fill="none", stroke=INK, stroke_width=hair)
+        for x, y, inside in looks
+    ], id="looks")  # fmt: skip
 
     size = f"{box.w} px" if box.w == box.h else f"{box.w} × {box.h} px"
     tiles = [
         ("A", span(*FOVEA_DEG, "°"), fovea(GAZE_ON_CARD)),
         ("B", span(*WEBCAM_ERROR_DEG, "°"), fovea(0.12) + band + [dot]),
-        ("C", size, fovea(GAZE_ON_CARD) + [dot, marker]),
+        ("C", coverage_text(), fovea(GAZE_ON_CARD) + [cloud, dot, marker]),
     ]
 
     body = [rect(0.5, 0.5, SCALE_W - 1, SCALE_H - 1, r=22, fill=CARD, stroke=EDGE)]
@@ -1075,9 +1182,13 @@ def box_scale_svg() -> str:
         "Why gazebox selects a box and not a point",
         f"Three views of the same patch of screen, to scale, with a ruler in degrees of visual angle. "
         f"A: the fovea, the part of the eye that sees sharply, covers {span(*FOVEA_DEG, '')} degrees. "
-        f"B: a webcam's estimate of where you look is typically off by {span(*WEBCAM_ERROR_DEG, '')} degrees. "
-        f"C: the box gazebox draws around one such estimate, {size} on a {SCREEN_W} by {SCREEN_H} screen, "
-        f"still contains what you looked at.",
+        f"B: a webcam's estimate of where you look is typically off by {span(*WEBCAM_ERROR_DEG, '')} degrees; "
+        f"the dot is one such estimate. "
+        f"C: gazebox knows only the estimate. The box it draws around it, {size} on a {SCREEN_W} by {SCREEN_H} "
+        f"screen, still contains what you looked at. Its width and height come from the error that calibration "
+        f"measured on each axis, so that this holds about {coverage_text()} of the time: the small marks are "
+        f"{len(looks)} places the point looked at could be for this estimate, {held} of them dots inside the "
+        f"box and {len(looks) - held} of them rings outside it.",
         body,
     )  # fmt: skip
 
@@ -1089,25 +1200,19 @@ CAL_W, CAL_H = 960, 600
 
 def calibration_svg() -> str:
     """The calibration screen with every dot at its place, numbered in the order
-    it appears. Dots used to measure the error on unseen points are hollow."""
+    it appears. On the real screen one dot shows at a time, and smaller; the
+    numbers are the figure's."""
     targets = calibration_targets()
     k = CAL_W / SCREEN_W
     body = [rect(0.5, 0.5, CAL_W - 1, CAL_H - 1, r=22, fill=CARD, stroke=EDGE)]
-    for i, (kind, x, y) in enumerate(targets, start=1):
-        held_out = kind != "fit"
-        body.append(
-            el("circle", cx=x * k, cy=y * k, r=20.0, fill="none" if held_out else INK,
-               stroke=INK if held_out else None, stroke_width=2.0 if held_out else None)
-        )  # fmt: skip
-        body.append(label(x * k, y * k, str(i), 20, fill=INK if held_out else CARD, bold=True, anchor="middle"))
-    kinds = [kind for kind, _, _ in targets]
-    fit, held = kinds.count("fit"), len(kinds) - kinds.count("fit")
+    for i, (x, y) in enumerate(targets, start=1):
+        body.append(el("circle", cx=x * k, cy=y * k, r=20.0, fill=INK))
+        body.append(label(x * k, y * k, str(i), 20, fill=CARD, bold=True, anchor="middle"))
     desc = (
-        f"The calibration screen with its {len(targets)} dots at their real positions, "
-        "numbered in the order they appear."
+        f"The calibration screen with all {len(targets)} dots at their real positions, numbered in the order "
+        "they appear, one at a time. Every dot is used to fit the gaze model, and every dot also tests it: its "
+        "error is measured with a model fitted on the other dots."
     )
-    if held:
-        desc += f" The {fit} filled dots fit the gaze model; the {held} hollow dots measure its error."
     return document(CAL_W, CAL_H, "The gazebox calibration dots", desc, body)
 
 
@@ -1130,46 +1235,90 @@ def _render_svg(body: list[str], w: float, h: float, image, clip=None, family: s
     painter.end()
 
 
+MARKER_SHOWN_AT = 720  # the width the README gives marker.png, in CSS pixels
+MARKER_SCALE = 0.8  # marker.png draws the screen at this scale: two panels of it fit side by side in that width
+MARKER_EDGE, MARKER_GAP = 20, 12  # the card around the two panels, and the space between them
+MARKER_PANEL_W = (MARKER_SHOWN_AT - 2 * MARKER_EDGE - MARKER_GAP) / 2
+
+
+def marker_png_scale(pin: selection.Rect) -> float:
+    """The scale marker.png draws the screen at: MARKER_SCALE, or less if the
+    product's box has grown too wide for a panel at that scale."""
+    return min(MARKER_SCALE, MARKER_PANEL_W / (pin.w + 2 * 16))
+
+
+def control_frame(pin: selection.Rect) -> selection.Rect:
+    """Where the marker goes once the selection has become the button in the
+    example block, as the app works it out for a control at that place."""
+    bx, by = block_under(pin)
+    x, y, w, h = BUTTON_IN_BLOCK
+    button = selection.Rect(round(bx + x), round(by + y), w, h)
+    try:
+        return selection.marker_rect(button, SCREEN_W, SCREEN_H)
+    except (AttributeError, TypeError) as e:
+        raise _changed("selection.marker_rect", "control_frame", e) from e
+
+
+def marker_states() -> list[dict]:
+    """The two markers marker.png shows, as what the overlay is given for each:
+    on the box as a release leaves it, and on a control gazebox could name."""
+    pin = box_at((SCREEN_W / 2, SCREEN_H / 2))
+    return [{"pin": pin}, {"pin": control_frame(pin), "pin_label": CONTROL_NAME}]
+
+
 def marker_png(path: Path) -> None:
-    """The real overlay's marker at the size it has on screen, over a sketched
-    page that is white on the left half and near black on the right, on the card
-    the other figures sit on. The file has two pixels to the screen's one, so it
-    is sharp on a dense display when the README shows it 720 wide."""
-    from PySide6.QtCore import QPoint, QRect
-    from PySide6.QtGui import QColor, QImage, QRegion
+    """The real overlay's marker, twice over the same piece of a sketched page:
+    on the box as a release leaves it, over a white page, and closed onto the
+    one control gazebox could name, over a near black page. Both sit on the
+    card the other figures sit on. The file has two pixels to the page's one,
+    so it is sharp on a dense display when the README shows it 720 wide."""
+    from PySide6.QtCore import QPoint, QPointF, QRect
+    from PySide6.QtGui import QColor, QImage, QPainter, QRegion
     from PySide6.QtWidgets import QWidget
 
     from gazebox.overlay import Overlay, OverlayState
 
     app = _qt_app()
-    pin = box_at((SCREEN_W / 2, SCREEN_H / 2))
-    w, edge, bezel = 720, 20, 5
-    page_w = w - 2 * edge
-    # Just enough page to hold the marker: its tag above the frame, and a margin.
-    above = round(pin.y - extent(paint_overlay(pin=pin))[0]) + 22
-    page_h = above + pin.h + 24
-    h = page_h + 2 * edge
-    # The page shows this part of the reference screen, with the column of text in the middle of it.
-    view = QRect(round(column_under(pin)[0] - (page_w - COLUMN_W) / 2), pin.y - above, page_w, page_h)
-    to_page = f"translate({num(edge - view.x())} {num(edge - view.y())})"
+    box, control = marker_states()
+    pin = box["pin"]
+    w, edge, gap, panel_w, bezel, dense = MARKER_SHOWN_AT, MARKER_EDGE, MARKER_GAP, MARKER_PANEL_W, 5, 2
+    # Both panels show the same piece of the reference screen: the box, its tag above it, and a margin.
+    k = marker_png_scale(pin)
+    margin = (panel_w / k - pin.w) / 2
+    above = pin.y - extent(paint_overlay(**box))[0] + margin
+    view = QRect(round(pin.x - margin), round(pin.y - above), round(panel_w / k), round(above + pin.h + margin))
+    panel_h = view.height() * k
+    h = round(panel_h + 2 * edge)
 
-    def page(paper: Paper) -> list[str]:
-        text = group(column(*column_under(pin), paper), transform=to_page)
-        return [rect(edge, edge, page_w, page_h, r=10, fill=paper.sheet), text]
-
-    image = QImage(w * 2, h * 2, QImage.Format.Format_ARGB32_Premultiplied)
-    image.setDevicePixelRatio(2.0)
+    image = QImage(w * dense, h * dense, QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(dense)
     image.fill(QColor(0, 0, 0, 0))  # outside the card's rounded corners the page behind shows through
-    card = [
-        rect(0.5, 0.5, w - 1, h - 1, r=15, fill=CARD, stroke=EDGE),
-        rect(edge - bezel, edge - bezel, page_w + 2 * bezel, page_h + 2 * bezel, r=10 + bezel, fill=BEZEL),
-    ]
-    _render_svg(card, w, h, image)
-    _render_svg(page(WHITE), w, h, image, clip=(edge, edge, page_w / 2, page_h))
-    _render_svg(page(DARK), w, h, image, clip=(w / 2, edge, page_w / 2, page_h))
+    _render_svg([rect(0.5, 0.5, w - 1, h - 1, r=15, fill=CARD, stroke=EDGE)], w, h, image)
     overlay = Overlay(_Screen(app.primaryScreen()))
-    overlay.state = OverlayState(pin=pin)
-    overlay.render(image, QPoint(edge, edge), QRegion(view), QWidget.RenderFlag.DrawChildren)
+    for i, (state, paper) in enumerate(zip((box, control), (WHITE, DARK))):
+        x = edge + i * (panel_w + gap)
+        to_panel = f"translate({num(x - view.x() * k)} {num(edge - view.y() * k)}) scale({num(k)})"
+        page = [
+            rect(x - bezel, edge - bezel, panel_w + 2 * bezel, panel_h + 2 * bezel, r=10 + bezel, fill=BEZEL),
+            rect(x, edge, panel_w, panel_h, r=10, fill=paper.sheet),
+        ]
+        _render_svg(page, w, h, image)
+        # The column runs on past the piece of page that is shown, so it is cut at the panel's edge.
+        text = group(column(*column_under(pin), paper), transform=to_panel)
+        cut = [text, corners(x, edge, panel_w, panel_h, 10, BEZEL)]
+        _render_svg(cut, w, h, image, clip=(x, edge, panel_w, panel_h))
+        # The overlay paints this piece of the screen at the panel's scale, so its lines and letters stay sharp.
+        layer = QImage(
+            round(panel_w * dense), round(panel_h * dense), QImage.Format.Format_ARGB32_Premultiplied
+        )
+        layer.setDevicePixelRatio(k * dense)
+        layer.fill(QColor(0, 0, 0, 0))
+        overlay.state = OverlayState(**state)
+        overlay.render(layer, QPoint(0, 0), QRegion(view), QWidget.RenderFlag.DrawChildren)
+        layer.setDevicePixelRatio(dense)
+        painter = QPainter(image)
+        painter.drawImage(QPointF(x, edge), layer)
+        painter.end()
     image.save(str(path), "PNG")
 
 
@@ -1233,7 +1382,8 @@ def social_preview_png(path: Path) -> None:
     _render_svg(body, w, h, image, family=family)
     # The column runs on past the piece of page that is shown, so it is cut at the piece's edge.
     on_sheet = (px, py, sheet[2] * k, sheet[3] * k)
-    _render_svg([group(scene, transform=to_card)], w, h, image, clip=on_sheet, family=family)
+    cut = [group(scene, transform=to_card), corners(*on_sheet, 18 * k, CARD)]
+    _render_svg(cut, w, h, image, clip=on_sheet, family=family)
     image.save(str(path), "PNG")
 
 
@@ -1243,10 +1393,18 @@ def raster_inputs() -> dict[str, dict]:
     tagline. The PNGs come out different from machine to machine with the fonts,
     so they cannot be compared the way the SVGs are. This note is written next
     to them instead, and --check compares it with what the code says now."""
-    pin = box_at((SCREEN_W / 2, SCREEN_H / 2))
-    painted = "\n".join(prims_svg(paint_overlay(pin=pin)))
-    marker = {"box": [pin.w, pin.h], "overlay": hashlib.sha256(painted.encode("utf-8")).hexdigest()[:16]}
-    return {"marker.png": marker, "social-preview.png": {**marker, "tagline": tagline()}}
+
+    def digest(**state) -> str:
+        painted = "\n".join(prims_svg(paint_overlay(**state)))
+        return hashlib.sha256(painted.encode("utf-8")).hexdigest()[:16]
+
+    box, control = marker_states()
+    pin = box["pin"]
+    marker = {"box": [pin.w, pin.h], "overlay": digest(**box)}
+    return {
+        "marker.png": {**marker, "control": digest(**control)},
+        "social-preview.png": {**marker, "tagline": tagline()},
+    }
 
 
 # ---- command line ---------------------------------------------------------

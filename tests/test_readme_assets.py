@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from gazebox import calibration, config
+from gazebox import calibration, config, selection
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "docs" / "assets"
@@ -45,6 +45,7 @@ INPUTS = "raster-inputs.json"  # what the two PNGs were drawn from
 MARK = "#%02x%02x%02x" % tuple(config.MARKER_RGB)
 SCREEN = (1440, 900)  # the reference screen the figures are drawn for
 HERO_SHOWN_AT = 840  # the width the README gives the hero, in CSS pixels
+MARKER_SHOWN_AT = 720  # and marker.png
 READABLE_PX = 9.5  # text smaller than this on the page can be guessed at but not read
 LAYERS = {"gaze", "gaze-move", "key-down", "box", "box-move", "mark", "callout", "say", "agent"}
 MOVES = {"gaze-move", "box-move"}  # layers that change place, not opacity
@@ -158,14 +159,64 @@ def test_file_is_within_its_size_budget(name):
 def test_raster_figures_have_the_expected_shape():
     assert png_size(ASSETS / "social-preview.png") == (1280, 640)  # the size GitHub asks for
     width, height = png_size(ASSETS / "marker.png")
-    assert width == 1440 and height % 2 == 0  # 720 logical pixels at 2x
+    assert width == 2 * MARKER_SHOWN_AT and height % 2 == 0  # two file pixels to the page's one
 
 
 def test_assets_readme_describes_marker_png_as_it_is():
+    script = load_script()
     row = next(line for line in read("README.md").splitlines() if line.startswith("| `marker.png`"))
-    # The file is 2x and shown at half its width, so the marker is the size it has on screen, not double.
-    assert "twice" not in row and "| 720 px |" in row
+    assert f"| {MARKER_SHOWN_AT} px |" in row and script.MARKER_SHOWN_AT == MARKER_SHOWN_AT
     assert f"{png_size(ASSETS / 'marker.png')[0]} px wide" in row
+    # The marker is drawn smaller than it is on screen, and the row says by how much.
+    scale = script.marker_png_scale(script.box_at((SCREEN[0] / 2, SCREEN[1] / 2)))
+    assert scale == script.MARKER_SCALE, "the box no longer fits a panel at the scale the texts give"
+    assert f"{scale:g} of the size" in row
+
+
+def test_assets_readme_states_the_example_and_the_rule_as_the_script_and_the_code_have_them():
+    """docs/assets/README.md explains the figures with numbers. Each is worked out here from where it comes from."""
+    from statistics import NormalDist
+
+    from gazebox import marker
+
+    script = load_script()
+    text = " ".join(read("README.md").split())
+    s = config.Settings()
+    box = script.example_estimator()
+    w, h = box.box_wh
+    rms_x, rms_y = script.EXAMPLE_RMS_PX
+    mm_per_px = script.SCREEN_MM / script.SCREEN_W
+    degrees = calibration.px_to_cm_and_deg(script.EXAMPLE_ERROR_PX, mm_per_px)[1]
+    looks = script.example_looks()
+    held = sum(1 for dx, dy in looks if abs(dx) <= w / 2 and abs(dy) <= h / 2)
+    reach = NormalDist().inv_cdf((1 + math.sqrt(s.box_coverage)) / 2)  # selection.box_dims, in units of the error
+    assert selection.box_dims(100, 100, s.box_coverage, 1, 10**6, 10**6) == (round(200 * reach),) * 2
+    tag_on_page = marker.tag_pt(*SCREEN) * script.HERO_SCALE * HERO_SHOWN_AT / script.HERO_W
+    assert tag_on_page >= READABLE_PX  # which is why no tag is enlarged today
+    for said in (
+        f"{script.SCREEN_W} x {script.SCREEN_H} logical pixels and {script.SCREEN_MM:g} mm wide",
+        f"an error of {rms_x:g} px across and {rms_y:g} px up and down",
+        f"a box of {w} x {h} px",
+        f"a mean error of about {script.EXAMPLE_ERROR_PX:.0f} px, which is {degrees:.1f} degrees",
+        f"The {len(looks)} small marks",
+        f"{held} of the {len(looks)} fall inside it",
+        f"and {len(looks) - held} fall outside",
+        f"reaches {reach:.2f} times the root-mean-square error",
+        f"holds the point {s.box_coverage:.0%} of the time",
+        f"between {s.box_min} px and {s.box_max_frac:g} of the screen's height",
+        f"The figure over the tile, {s.box_coverage:.0%}",
+        f"all {len(calibration.CALIBRATION_POINTS)} dots",
+        f"The tag's words are {marker.tag_pt(*SCREEN):g} pt on the reference screen",
+        f"about {tag_on_page:.0f} px tall when the hero is shown {HERO_SHOWN_AT} px wide",
+        f"fall under {READABLE_PX:g} px",
+        f'is named "{script.CONTROL_NAME}"',
+        f"covers {script.FOVEA_DEG[0]:g} to {script.FOVEA_DEG[1]:g} degrees",
+        f"off by {script.WEBCAM_ERROR_DEG[0]:g} to {script.WEBCAM_ERROR_DEG[1]:g} degrees",
+    ):
+        assert said in text, said
+    for name in ("HoldEstimator", "marker_rect", "box_dims"):
+        assert f"`gazebox.selection.{name}`" in text and hasattr(selection, name)
+    assert "`gazebox.calibration.CalibrationSession.points`" in text
 
 
 def test_marker_colour_and_tag_come_from_config():
@@ -178,11 +229,15 @@ def test_marker_colour_and_tag_come_from_config():
 
 
 def test_hero_shows_the_marker_at_its_true_size_on_the_screen():
+    script = load_script()
     root = tree("hero.svg")
     _, _, w, h = hero_frame(root)
-    # No bigger than the box can be, no smaller than it can be: not a tight box around one button.
+    # The box the product sizes for the example calibration: each side from the error on its own
+    # axis, within the limits. Not a tight box around one button.
     s = config.Settings()
-    assert s.box_min <= w <= SCREEN[0] and s.box_min <= h <= SCREEN[1]
+    cap = round(s.box_max_frac * SCREEN[1])
+    assert (w, h) == selection.box_dims(*script.EXAMPLE_RMS_PX, s.box_coverage, s.box_min, cap, cap)
+    assert s.box_min < w < cap and s.box_min < h < cap and w != h  # an example that neither limit shapes
     # The overlay layers sit inside the one group that scales the whole reference screen, sketch included.
     screen = by_id(root, "screen")
     assert re.fullmatch(r"translate\([\d. ]+\) scale\([\d.]+\)", screen.get("transform"))
@@ -235,9 +290,9 @@ def test_hero_box_is_as_far_off_as_the_example_error():
 
 @pytest.mark.parametrize("w, h", [(360, 360), (300, 400), (450, 288), (640, 640), (240, 280)])
 def test_block_stays_inside_a_box_of_any_shape(w, h):
-    """The box is due to stop being square. Whatever its shape, the figures put
-    the eye on the block and the whole block inside the box, off to the side the
-    estimate missed on."""
+    """The box is as wide and as tall as the calibration error makes it.
+    Whatever its shape, the figures put the eye on the block and the whole
+    block inside the box, off to the side the estimate missed on."""
     script = load_script()
     box = script.selection.Rect(500, 300, w, h)
     (gx, gy), (bx, by) = script.gaze_under(box), script.block_under(box)
@@ -296,13 +351,63 @@ def test_hero_animation_is_css_only_and_respects_reduced_motion():
 def test_calibration_figure_has_every_dot_where_the_code_puts_it():
     root = tree("calibration.svg")
     scale = float(root.get("viewBox").split()[2]) / SCREEN[0]
-    targets = calibration.CalibrationSession(*SCREEN).targets
-    drawn = [(float(c.get("cx")), float(c.get("cy"))) for c in root.iter(SVG + "circle")]
-    assert len(drawn) == len(targets) > 0
-    for (cx, cy), (_, x, y) in zip(drawn, targets):
+    targets = calibration.CalibrationSession(*SCREEN).points
+    dots = list(root.iter(SVG + "circle"))
+    drawn = [(float(c.get("cx")), float(c.get("cy"))) for c in dots]
+    assert len(drawn) == len(targets) == len(calibration.CALIBRATION_POINTS) > 0
+    for (cx, cy), (x, y) in zip(drawn, targets):
         assert cx == pytest.approx(x * scale, abs=0.01) and cy == pytest.approx(y * scale, abs=0.01)
     numbers = [node.text for node in root.iter(SVG + "text")]
     assert numbers == [str(i) for i in range(1, len(targets) + 1)]
+    # Every dot is fitted and every dot is a test, so none is drawn as another kind.
+    assert len({(c.get("fill"), c.get("stroke"), c.get("r")) for c in dots}) == 1
+    assert str(len(targets)) in root.find(SVG + "desc").text
+
+
+def test_logo_is_a_square_frame_with_the_gaze_off_its_middle():
+    """A dot in the middle of a wide frame reads as a camera. The frame is
+    square, and the dot sits where the eye rests in a box drawn around an
+    estimate that missed: inside the frame, away from its middle."""
+    root = tree("logo.svg")
+    (frame,) = [r for r in root.iter(SVG + "rect") if r.get("stroke") == MARK and r.get("fill") == "none"]
+    x, y, w, h = box_of(frame)
+    assert w == h
+    (dot,) = list(root.iter(SVG + "circle"))
+    cx, cy, r = (float(dot.get(k)) for k in ("cx", "cy", "r"))
+    line = float(frame.get("stroke-width"))
+    assert x + line / 2 + r < cx < x + w - line / 2 - r and y + line / 2 + r < cy < y + h - line / 2 - r
+    assert math.hypot(cx - (x + w / 2), cy - (y + h / 2)) >= 0.15 * w
+
+
+def test_box_scale_figure_shows_the_rule_the_box_is_sized_by():
+    """The box is sized to hold the point looked at a set share of the time.
+    The figure names that share and shows it: marks for where the point could
+    be, dots where the box holds it and rings where it does not."""
+    script = load_script()
+    root = tree("box-scale.svg")
+    coverage = config.Settings().box_coverage
+    assert f"{coverage:.0%}" in [node.text for node in root.iter(SVG + "text")]
+    assert f"{coverage:.0%}" in root.find(SVG + "desc").text
+
+    marks = list(by_id(root, "looks").iter(SVG + "circle"))
+    assert len(marks) == script.LOOKS
+    # The frame is painted in screen pixels and moved so that the eye is at 0, 0, where the marks are drawn.
+    (frame,) = [r for r in root.iter(SVG + "rect") if r.get("stroke") == MARK and r.get("fill") == "none"]
+    fx, fy, fw, fh = box_of(frame)
+    fx, fy = fx - SCREEN[0] / 2, fy - SCREEN[1] / 2
+    assert (fw, fh) == script.example_estimator().box_wh
+    held = 0
+    for mark in marks:
+        cx, cy = float(mark.get("cx")), float(mark.get("cy"))
+        inside = fx <= cx <= fx + fw and fy <= cy <= fy + fh
+        assert (mark.get("fill") != "none") == inside, "a dot is inside the box and a ring is outside it"
+        held += inside
+    # As many inside as the setting promises, to the nearest mark, and the figure does show a miss.
+    assert abs(held / len(marks) - coverage) <= 0.5 / len(marks) + 1e-9
+    assert 0 < held < len(marks)
+    assert f"{held} of them dots" in root.find(SVG + "desc").text
+    # The eye itself, at 0, 0, is inside the box drawn around the estimate that missed it.
+    assert fx < 0 < fx + fw and fy < 0 < fy + fh
 
 
 # ---- the script that writes them ------------------------------------------
@@ -372,8 +477,9 @@ def test_hero_storyboard_state_by_state():
 
 
 def test_enlarged_tag_is_drawn_only_while_the_tag_is_too_small_to_read():
-    """The overlay's tag is due to grow. When its text reaches a readable size
-    at the README's width the callout has nothing left to do and goes away."""
+    """The overlay's tag can be read at the README's width as it is, so the
+    hero shows it once. Were the tag made smaller, it would be shown a second
+    time, enlarged."""
     pytest.importorskip("PySide6.QtSvg")
     script = load_script()
     marker = script.paint_overlay(pin=script.box_at((SCREEN[0] / 2, SCREEN[1] / 2)))
@@ -488,25 +594,64 @@ def marker_image(generated):
     return image, rgb
 
 
+def marked_area(image, x0: int, x1: int) -> tuple[int, int, int, int] | None:
+    """The bounds (left, top, right, bottom) of the pixels in columns x0 to x1 that are the exact marker colour."""
+    import numpy as np
+    from PySide6.QtGui import QImage
+
+    rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    h, w = rgba.height(), rgba.width()
+    pixels = np.frombuffer(rgba.constBits(), np.uint8).reshape(h, rgba.bytesPerLine())[:, : w * 4].reshape(h, w, 4)
+    ys, xs = np.nonzero((pixels[:, x0:x1, :3] == np.array(config.MARKER_RGB, dtype=np.uint8)).all(axis=2))
+    if not len(xs):
+        return None
+    return x0 + int(xs.min()), int(ys.min()), x0 + int(xs.max()) + 1, int(ys.max()) + 1
+
+
 def test_marker_png_is_the_real_overlay_on_both_backgrounds(generated):
-    image, rgb = marker_image(generated)
-    w, h = image.width(), image.height()
-    mark = tuple(config.MARKER_RGB)
-
-    def marked(x: int) -> int:
-        """Rows in column x painted in the exact marker colour."""
-        return sum(rgb(x, y) == mark for y in range(h))
-
-    # The sketched page is inset in the card; its top corners are clear of the sketch.
-    light, dark = image.pixelColor(64, 64), image.pixelColor(w - 65, 64)
+    """Two panels: the marker on the box over a white page, and closed onto a
+    control over a near black one. Both are the overlay's own pixels."""
+    script = load_script()
+    image, _ = marker_image(generated)
+    w = image.width()
+    # The top right corner of each panel is clear of the sketch and of the marker.
+    light, dark = image.pixelColor(w // 2 - 40, 64), image.pixelColor(w - 64, 64)
     assert light.lightness() > 200 and dark.lightness() < 60
-    # The frame's top and bottom edges cross both halves.
-    assert marked(w // 2 - 100) >= 8 and marked(w // 2 + 100) >= 8
+
+    on_box, on_control = marked_area(image, 0, w // 2), marked_area(image, w // 2, w)
+    assert on_box and on_control, "the marker colour is in both panels, exactly"
+    box = script.box_at((SCREEN[0] / 2, SCREEN[1] / 2))
+    per_px = w / MARKER_SHOWN_AT * script.marker_png_scale(box)  # file pixels to a pixel of the screen
+    line = 6  # about the width of the frame's line on the reference screen
+    # On the left, the frame is the box at the figure's scale, with the tag above it.
+    assert on_box[2] - on_box[0] == pytest.approx((box.w + line) * per_px, abs=6 * per_px)
+    assert on_box[3] - on_box[1] >= (box.h + line) * per_px
+    # On the right it has closed onto one control, which is far smaller than the box.
+    assert on_control[3] - on_control[1] < 0.4 * (on_box[3] - on_box[1])
+
+
+def test_marker_png_shows_the_marker_as_the_app_puts_it_on_a_box_and_on_a_control():
+    pytest.importorskip("PySide6.QtSvg")
+    script = load_script()
+    on_box, on_control = script.marker_states()
+    assert set(on_box) == {"pin"} and on_box["pin"] == script.box_at((SCREEN[0] / 2, SCREEN[1] / 2))
+    # The control is the block's button, and the marker stands just outside it, as selection.marker_rect says.
+    bx, by = script.block_under(on_box["pin"])
+    x, y, w, h = script.BUTTON_IN_BLOCK
+    button = selection.Rect(round(bx + x), round(by + y), w, h)
+    assert on_control["pin"] == selection.marker_rect(button, *SCREEN)
+    assert on_control["pin"].w > button.w and on_control["pin"].h > button.h
+
+    def tag(state) -> list[str]:
+        return [p.text for p in script.paint_overlay(**state) if p.kind == "text"]
+
+    assert tag(on_box) == [config.MARKER_TAG]
+    assert tag(on_control) == [config.marker_tag(script.CONTROL_NAME)] != [config.MARKER_TAG]
 
 
 def test_marker_png_sits_on_the_card_the_other_figures_use(generated):
     """A page that ran to the edge of the picture would melt into GitHub's own
-    page: the light half on the light theme, the dark half on the dark one."""
+    page: the light panel on the light theme, the dark one on the dark theme."""
     script = load_script()
     image, rgb = marker_image(generated)
     w, h = image.width(), image.height()
@@ -518,7 +663,7 @@ def test_marker_png_sits_on_the_card_the_other_figures_use(generated):
     # Cropped to the marker: from the top of its tag to the bottom of its frame, plus the page's margin and the card's.
     box = script.box_at((SCREEN[0] / 2, SCREEN[1] / 2))
     marker_h = box.y + box.h - script.extent(script.paint_overlay(pin=box))[0]
-    assert h / 2 <= marker_h + 90
+    assert h / 2 <= (marker_h + 60) * script.marker_png_scale(box) + 48
 
 
 def test_figures_follow_the_code(tmp_path):

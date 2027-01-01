@@ -12,7 +12,7 @@ import types
 
 import numpy as np
 
-from gazebox import config, macos, permissions, setup, tracker
+from gazebox import __version__, config, macos, permissions, setup, tracker
 from gazebox.model import GazeModel
 
 HOST = {"name": "Terminal", "bundle_id": "com.apple.Terminal", "pid": 501}
@@ -42,7 +42,7 @@ def facts(**changes) -> dict:
         "platform": "darwin",
         "macos": "26.1",
         "machine": "arm64",
-        "gazebox": "0.3.0",
+        "gazebox": __version__,
         "python": "3.12.3",
         "requires": setup.REQUIRES,
         "supported": True,

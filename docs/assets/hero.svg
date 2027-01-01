@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 780" width="1200" height="780" role="img" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
 <title id="title">How gazebox is used</title>
-<desc id="desc">Illustration. On a sketched screen, a grey disc shows where the eye rests; it is part of the illustration, and gazebox does not draw it. While the right option key is held, a blue box follows the disc in steps, a little to one side of it, because a webcam's estimate of the gaze is that far off. The eye comes to rest on a block of content. When the key is released, the region stays marked with a magenta frame tagged “gazebox: this”: the block is inside the frame, away from its middle, and the frame cuts through the text around it. The tag is shown a second time, enlarged, so that it can be read. The words “click this” are then spoken to Skydive.</desc>
+<desc id="desc">Illustration. On a sketched screen, a grey disc shows where the eye rests; it is part of the illustration, and gazebox does not draw it. While the right option key is held, a blue box follows the disc in steps, a little to one side of it, because a webcam's estimate of the gaze is that far off. The eye comes to rest on a block of content. When the key is released, the region stays marked with a magenta frame tagged “gazebox: this”: the block is inside the frame, away from its middle, and the frame cuts through the text around it. The words “click this” are then spoken to Skydive.</desc>
 <style>
 @media (prefers-reduced-motion: no-preference){
   .gaze{animation:gaze 9s linear infinite}
@@ -9,16 +9,14 @@
   .box{animation:box 9s linear infinite}
   .box-move{animation:box-move 9s linear infinite}
   .mark{animation:mark 9s linear infinite}
-  .callout{animation:callout 9s linear infinite}
   .say{animation:say 9s linear infinite}
   .agent{animation:agent 9s linear infinite}
   @keyframes gaze{0%{opacity:0} 2.22%{opacity:0} 4.44%{opacity:1} 93.33%{opacity:1} 97.78%{opacity:0} 100%{opacity:0}}
-  @keyframes gaze-move{0%{transform:translate(-482.07px,-82.13px)} 15.56%{transform:translate(-482.07px,-82.13px)} 16.89%{transform:translate(-38.07px,-179.13px)} 23.33%{transform:translate(-38.07px,-179.13px)} 24.67%{transform:translate(0px,0px)} 100%{transform:translate(0px,0px)}}
+  @keyframes gaze-move{0%{transform:translate(-490.01px,-29px)} 15.56%{transform:translate(-490.01px,-29px)} 16.89%{transform:translate(-46.01px,-164px)} 23.33%{transform:translate(-46.01px,-164px)} 24.67%{transform:translate(0px,0px)} 100%{transform:translate(0px,0px)}}
   @keyframes key-down{0%{opacity:0} 6.67%{opacity:0} 7.78%{opacity:1} 33.33%{opacity:1} 34.44%{opacity:0} 100%{opacity:0}}
   @keyframes box{0%{opacity:0} 10%{opacity:0} 11.67%{opacity:1} 33.33%{opacity:1} 34.44%{opacity:0} 100%{opacity:0}}
-  @keyframes box-move{0%{transform:translate(-482px,-82px)} 18.33%{transform:translate(-482px,-82px)} 19.67%{transform:translate(-38px,-179px)} 26.11%{transform:translate(-38px,-179px)} 27.44%{transform:translate(0px,0px)} 100%{transform:translate(0px,0px)}}
+  @keyframes box-move{0%{transform:translate(-490px,-29px)} 18.33%{transform:translate(-490px,-29px)} 19.67%{transform:translate(-46px,-85px)} 26.11%{transform:translate(-46px,-85px)} 27.44%{transform:translate(0px,0px)} 100%{transform:translate(0px,0px)}}
   @keyframes mark{0%{opacity:0} 36.11%{opacity:0} 37.78%{opacity:1} 93.33%{opacity:1} 97.78%{opacity:0} 100%{opacity:0}}
-  @keyframes callout{0%{opacity:0} 41.11%{opacity:0} 43.33%{opacity:1} 93.33%{opacity:1} 97.78%{opacity:0} 100%{opacity:0}}
   @keyframes say{0%{opacity:0} 48.89%{opacity:0} 52.22%{opacity:1} 93.33%{opacity:1} 97.78%{opacity:0} 100%{opacity:0}}
   @keyframes agent{0%{opacity:0} 55.56%{opacity:0} 58.89%{opacity:1} 93.33%{opacity:1} 97.78%{opacity:0} 100%{opacity:0}}
 }
@@ -60,51 +58,39 @@
 <rect x="356" y="700" width="272" height="13" rx="6.5" fill="#d3d7dd"/>
 <rect x="356" y="766" width="466" height="13" rx="6.5" fill="#d3d7dd"/>
 <rect x="356" y="796" width="360" height="13" rx="6.5" fill="#d3d7dd"/>
-<rect x="884" y="228" width="240" height="18" rx="9" fill="#aeb4be"/>
-<rect x="884" y="268" width="500" height="13" rx="6.5" fill="#d3d7dd"/>
-<rect x="884" y="298" width="440" height="13" rx="6.5" fill="#d3d7dd"/>
+<rect x="884" y="190" width="240" height="18" rx="9" fill="#aeb4be"/>
+<rect x="884" y="230" width="500" height="13" rx="6.5" fill="#d3d7dd"/>
+<rect x="884" y="260" width="440" height="13" rx="6.5" fill="#d3d7dd"/>
 <g id="target">
-<rect x="1010" y="350" width="184" height="96" rx="12" fill="#e9ebef"/>
-<rect x="1010" y="464" width="184" height="12" rx="6" fill="#d3d7dd"/>
-<rect x="1010" y="486" width="112" height="12" rx="6" fill="#d3d7dd"/>
-<rect x="1010" y="512" width="104" height="34" rx="9" fill="#8b92a0"/>
-<rect x="1038" y="524" width="48" height="10" rx="5" fill="#ffffff"/>
+<rect x="1010" y="312" width="184" height="96" rx="12" fill="#e9ebef"/>
+<rect x="1010" y="426" width="184" height="12" rx="6" fill="#d3d7dd"/>
+<rect x="1010" y="448" width="112" height="12" rx="6" fill="#d3d7dd"/>
+<rect x="1010" y="474" width="104" height="34" rx="9" fill="#8b92a0"/>
+<rect x="1038" y="486" width="48" height="10" rx="5" fill="#ffffff"/>
 </g>
-<rect x="884" y="610" width="500" height="13" rx="6.5" fill="#d3d7dd"/>
-<rect x="884" y="640" width="470" height="13" rx="6.5" fill="#d3d7dd"/>
-<rect x="884" y="670" width="488" height="13" rx="6.5" fill="#d3d7dd"/>
-<rect x="884" y="700" width="260" height="13" rx="6.5" fill="#d3d7dd"/>
+<rect x="884" y="572" width="500" height="13" rx="6.5" fill="#d3d7dd"/>
+<rect x="884" y="602" width="470" height="13" rx="6.5" fill="#d3d7dd"/>
+<rect x="884" y="632" width="488" height="13" rx="6.5" fill="#d3d7dd"/>
+<rect x="884" y="662" width="260" height="13" rx="6.5" fill="#d3d7dd"/>
 <rect x="884" y="766" width="500" height="13" rx="6.5" fill="#d3d7dd"/>
 <rect x="884" y="796" width="388" height="13" rx="6.5" fill="#d3d7dd"/>
 <g class="gaze">
 <g class="gaze-move">
-<circle cx="1078.07" cy="463.13" r="52.73" fill="#111114" fill-opacity="0.12"/>
-<circle cx="1078.07" cy="463.13" r="26.37" fill="#111114" fill-opacity="0.2"/>
+<circle cx="1086.01" cy="410" r="52.73" fill="#111114" fill-opacity="0.12"/>
+<circle cx="1086.01" cy="410" r="26.37" fill="#111114" fill-opacity="0.2"/>
 </g>
 </g>
 <g class="box" opacity="0">
 <g class="box-move">
-<rect x="990" y="206" width="360" height="360" rx="10" fill="#409cff" fill-opacity="0.11" stroke="#409cff" stroke-width="3"/>
+<rect x="990" y="85" width="380" height="492" rx="10" fill="#409cff" fill-opacity="0.11" stroke="#409cff" stroke-width="3"/>
 </g>
 </g>
 <g class="mark">
-<rect x="990" y="206" width="360" height="360" rx="10" fill="none" stroke="#ffffff" stroke-width="8" stroke-opacity="0.92"/>
-<rect x="990" y="206" width="360" height="360" rx="10" fill="none" stroke="#ff00aa" stroke-width="4"/>
-<rect x="988" y="177" width="101" height="24" rx="6" fill="#ff00aa" stroke="#ffffff" stroke-width="2" stroke-opacity="0.92"/>
-<text x="1038.5" y="193.68" font-size="13" font-weight="700" text-anchor="middle" fill="#ffffff">gazebox: this</text>
+<rect x="990" y="85" width="380" height="492" rx="10" fill="none" stroke="#ffffff" stroke-width="12" stroke-opacity="0.92"/>
+<rect x="990" y="85" width="380" height="492" rx="10" fill="none" stroke="#ff00aa" stroke-width="6"/>
+<rect x="984" y="42" width="154" height="36" rx="6" fill="#ff00aa" stroke="#ffffff" stroke-width="2" stroke-opacity="0.92"/>
+<text x="1061" y="67.2" font-size="20" font-weight="700" text-anchor="middle" fill="#ffffff">gazebox: this</text>
 </g>
-</g>
-<g class="callout">
-<path d="M784.32 164.96L746.22 142.96M875.76 164.96L913.86 142.96" fill="none" stroke="#8e909c" stroke-width="1.2"/>
-<rect x="784.32" y="164.96" width="91.44" height="41.04" rx="3" fill="none" stroke="#8e909c" stroke-width="1.2"/>
-<rect x="746.22" y="67.72" width="167.64" height="75.24" rx="7" fill="#f5f6f8"/>
-<g transform="translate(-542.1 -154.04) scale(1.32)">
-<path d="M990 225V216A10 10 0 0 1 1000 206H1103" fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="butt" stroke-opacity="0.92"/>
-<path d="M990 225V216A10 10 0 0 1 1000 206H1103" fill="none" stroke="#ff00aa" stroke-width="4" stroke-linecap="butt"/>
-<rect x="988" y="177" width="101" height="24" rx="6" fill="#ff00aa" stroke="#ffffff" stroke-width="2" stroke-opacity="0.92"/>
-<text x="1038.5" y="193.68" font-size="13" font-weight="700" text-anchor="middle" fill="#ffffff">gazebox: this</text>
-</g>
-<rect x="746.22" y="67.72" width="167.64" height="75.24" rx="7" fill="none" stroke="#8e909c" stroke-width="1.2"/>
 </g>
 <rect x="81.6" y="714" width="104" height="44" rx="22" fill="none" stroke="#3b3c46" stroke-width="1.5"/>
 <path d="M101.6 736Q114.6 725 127.6 736Q114.6 747 101.6 736Z" fill="none" stroke="#8e909c" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>

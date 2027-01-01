@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import made_up_mac
-from gazebox import cli, config, permissions, setup
+from gazebox import __version__, cli, config, permissions, setup
 
 
 @pytest.fixture(autouse=True)
@@ -607,7 +607,8 @@ def test_doctor_says_what_the_config_file_sets_or_what_is_wrong_with_it(mac, cap
 def test_doctor_exits_with_0_only_when_gazebox_is_ready_to_run(mac, capsys):
     assert cli.main(["doctor"]) == 0
     out = capsys.readouterr().out
-    assert out.splitlines()[0].startswith("gazebox 0.3.0, Python ") and "macOS 26.1 on arm64" in out.splitlines()[0]
+    first = out.splitlines()[0]
+    assert first.startswith(f"gazebox {__version__}, Python ") and "macOS 26.1 on arm64" in first
     assert "needs: macOS 13 or later on Apple silicon" in out
     assert "macOS gives the permissions to the app gazebox is started from, which is Terminal." in out
     assert "  ok   Camera: on for Terminal" in out and "  ok   camera 0 opens" in out
@@ -666,7 +667,7 @@ def test_doctor_json_prints_the_same_as_one_object(mac, capsys):
     for name in ("camera", "input_monitoring", "screen_recording", "accessibility"):
         assert report[name] == mac.summary[name]
     assert report["host_app"]["name"] == "Terminal" and report["secure_input"] is True
-    assert report["gazebox"] == "0.3.0" and report["requires"] == "macOS 13 or later on Apple silicon"
+    assert report["gazebox"] == __version__ and report["requires"] == "macOS 13 or later on Apple silicon"
     assert report["camera_opens"] is True and report["face_model"]["present"] is True
     assert report["calibration"]["error_px"] == 80.0 and report["calibration"]["screen"] == [1440, 900]
     assert report["calibration"]["for_this_screen"] is True and report["calibration"]["age_days"] >= 0

@@ -1,17 +1,18 @@
 {
   "marker.png": {
     "box": [
-      360,
-      360
+      380,
+      492
     ],
-    "overlay": "eb18cf26e6f2a936"
+    "control": "29daf0abb2bd4d80",
+    "overlay": "78e13fe8d4fd4cb0"
   },
   "social-preview.png": {
     "box": [
-      360,
-      360
+      380,
+      492
     ],
-    "overlay": "eb18cf26e6f2a936",
-    "tagline": "A macOS tool that captures the part of the screen you are looking at and hands it to an AI agent."
+    "overlay": "78e13fe8d4fd4cb0",
+    "tagline": "A macOS tool that lets you point at things on screen by looking at them, so that Skydive, Codex and Claude Code can tell which thing you mean."
   }
 }

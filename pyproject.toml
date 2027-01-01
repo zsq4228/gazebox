@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gazebox"
-version = "0.3.0"
-description = "A macOS tool that captures the part of the screen you are looking at and hands it to an AI agent. Webcam-only gaze selection."
+version = "0.4.0"
+description = "A macOS tool that lets you point at things on screen by looking at them, so that Skydive, Codex and Claude Code can tell which thing you mean."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

@@ -1,6 +1,6 @@
 {
   "name": "gazebox",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Point at things on your screen with your eyes. Codex and ChatGPT fetch the region you looked at, so \"fix this\" works without describing it.",
   "author": {
     "name": "zsq4228",
@@ -20,7 +20,7 @@
   "interface": {
     "displayName": "gazebox",
     "shortDescription": "Point at things on screen with your eyes",
-    "longDescription": "gazebox tracks your gaze with the Mac's webcam. Look at something, hold right Option and release: the region you looked at is saved. With this plugin, Codex and ChatGPT on the desktop fetch that region when you say \"explain this\" or \"fix this\", together with whatever gazebox recorded about it, so you don't have to describe what you mean. gazebox itself has to be installed and running on your Mac, and the plugin's setup skill takes you through that. Skydive is a separate case: it does not load plugins or MCP servers, so it never calls this plugin. gazebox works with Skydive through a marker it draws on your screen, and the setup skill shows how to turn that on. Camera frames never leave your machine. What you select, and a picture of the screen around it if gazebox is keeping one, go to the chat that asks for them.",
+    "longDescription": "gazebox tracks your gaze with the Mac's webcam. Look at something, hold right Option and release: the region you looked at is saved. With this plugin, Codex and ChatGPT on the desktop fetch that region when you say \"explain this\" or \"fix this\", together with what gazebox read there (the app and window, the page or file, the control, the text), so you don't have to describe what you mean. gazebox itself has to be installed and running on your Mac, and the plugin's setup skill takes you through that. Skydive is a separate case: it does not load plugins or MCP servers, so it never calls this plugin. gazebox works with Skydive through a marker it draws on your screen while Skydive is running, and the setup skill covers the one step that needs you. Camera frames never leave your machine. What you select, and a picture of the screen around it if gazebox is keeping one, go to the chat that asks for them.",
     "developerName": "zsq4228",
     "category": "Productivity",
     "capabilities": ["Read"],

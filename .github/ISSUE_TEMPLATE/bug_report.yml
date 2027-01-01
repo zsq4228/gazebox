@@ -1,11 +1,11 @@
 name: Bug or accuracy report
-description: The box lands in the wrong place, the key does nothing, or something else does not work.
+description: The box lands in the wrong place, the key does nothing, setup stops, or something else does not work.
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Webcam gaze tracking depends on the room and on the person, so the conditions matter as much as the symptom.
+        The first five fields are for every report. The ones after them are for a box that lands in the wrong place: webcam gaze tracking depends on the room and on the person, so there the conditions matter as much as the symptom. Leave them empty for a bug that has nothing to do with accuracy, such as one in setup.
         Check any screenshot for private content before you attach it.
   - type: textarea
     id: what-happened
@@ -19,7 +19,7 @@ body:
     attributes:
       label: Command
       description: The gazebox command you ran, with its flags.
-      placeholder: gazebox run --skydive
+      placeholder: gazebox --snap
     validations:
       required: true
   - type: input
@@ -38,41 +38,50 @@ body:
       placeholder: MacBook Air 13-inch, M3, built-in camera
     validations:
       required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of gazebox doctor --json
+      description: Paste everything `gazebox doctor --json` prints. It includes paths in your home folder; edit them out if you prefer.
+      render: json
+    validations:
+      required: true
   - type: dropdown
     id: eyewear
     attributes:
-      label: Glasses
+      label: Glasses (accuracy reports)
       options:
         - No glasses
         - Glasses
         - Glasses with a tint or a blue-light coating
         - Contact lenses
     validations:
-      required: true
+      required: false
   - type: textarea
     id: lighting
     attributes:
-      label: Lighting
+      label: Lighting (accuracy reports)
       description: Where the light comes from, and whether a window or a lamp is behind you. Day or night.
       placeholder: Evening, one ceiling light, no window behind me.
     validations:
-      required: true
+      required: false
   - type: input
     id: calibration-error
     attributes:
-      label: Calibration error
-      description: The error in pixels that `gazebox calibrate` shows on its last screen. `gazebox doctor` prints it again.
+      label: Calibration error (accuracy reports)
+      description: The error in pixels that `gazebox calibrate` shows on its last screen. `gazebox doctor` prints it again. Leave it empty if there is no calibration yet.
       placeholder: 118 px
     validations:
-      required: true
+      required: false
   - type: textarea
-    id: doctor
+    id: trace
     attributes:
-      label: Output of gazebox doctor
-      description: Paste everything it prints. It includes the path of your home folder; edit that out if you prefer.
-      render: text
+      label: Trace or recording (accuracy reports)
+      description: |
+        For a selection that went wrong: start gazebox with `--trace`, make that selection again, and attach the newest file from `~/.gazebox/traces`. It holds gaze estimates, key timing and the box, no pixels and no key names.
+        For a calibration that came out badly: `gazebox calibrate --record`, and attach the file it names. It holds gaze features, face landmarks and head pose, and never an image.
     validations:
-      required: true
+      required: false
   - type: textarea
     id: more
     attributes:

@@ -194,6 +194,44 @@ def test_setup_skill_covers_the_way_from_nothing_to_a_working_gazebox():
     assert len(body.strip().splitlines()) <= 80
 
 
+def test_setup_skill_describes_the_first_run_as_the_code_does_it():
+    """`gazebox` alone does the setting up. The skill says what that run goes through, in the order it does."""
+    from gazebox import calibration, setup
+
+    _, body = skill(SETUP_SKILL)
+    flat = " ".join(body.split())
+    assert setup.REQUIRES in flat
+    assert f"the face model ({config.FACE_MODEL_BYTES / 1e6:.1f} MB)" in flat
+    assert f"a calibration of {len(calibration.CALIBRATION_POINTS)} dots" in flat
+    named = {
+        "camera": "the Camera permission",
+        "face_model": "the face model",
+        "calibration": "a calibration of",
+        "input_monitoring": "the Input Monitoring permission",
+        "key_test": "a test of the key",
+        "screen_recording": "the Screen Recording permission",
+    }
+    assert set(named) == set(setup.STEPS) - {"platform"}
+    places = [flat.index(named[step]) for step in setup.STEPS if step in named]
+    assert places == sorted(places)
+    # The doctor only reads, and marks what running `gazebox` deals with as `todo`: nothing for an agent to repair.
+    for said in ("`gazebox doctor --json`", "`ready`", "`todo`", "`FAIL`", "only reads"):
+        assert said in flat, said
+    assert "Deal with every line marked FAIL" not in flat and "downloads the face model" not in flat
+    # It is installed as a tool of its own, never into the project the agent is working in.
+    assert "uv tool install" in body and "Do not clone it into the user's project" in flat
+    assert "Accessibility is optional" in flat
+
+
+def test_selection_skill_knows_a_selection_that_is_still_being_read_and_one_that_became_a_control():
+    _, body = skill(SELECTION_SKILL)
+    flat = " ".join(body.split())
+    assert "While `enrichment` says pending" in flat and "call `get_gaze_selection` again" in flat
+    assert "With `kind` `element`" in flat
+    # The agent is not asked to work out when the request was made: the server says what is stale.
+    assert "puts it before the request" not in flat and "`age_seconds` is how long ago it was made" in flat
+
+
 def test_skills_name_only_tools_the_server_has():
     tools = server_tools()
     assert tools == TOOLS

@@ -14,7 +14,7 @@ import types
 import pytest
 
 import made_up_mac
-from gazebox import config, hotkey, macos, permissions, setup, tracker
+from gazebox import __version__, config, hotkey, macos, permissions, setup, tracker
 from made_up_mac import CALIBRATION, HOST, HOTKEY, NO_CALIBRATION, everything_in_place, facts, save_calibration
 
 # What setup.System really does, kept from before conftest puts its refusals in the way of each test.
@@ -877,7 +877,7 @@ def test_report_on_a_mac_that_is_set_up(mac):
     for name in permissions.PANES:
         assert report[name] == mac.summary[name]
     assert report["ready"] is True and report["missing"] == []
-    assert report["gazebox"] == "0.3.0" and report["requires"] == "macOS 13 or later on Apple silicon"
+    assert report["gazebox"] == __version__ and report["requires"] == "macOS 13 or later on Apple silicon"
     assert report["supported"] is True and report["unsupported"] is None and report["machine"] == "arm64"
     assert report["host_app"] == HOST and report["camera_opens"] is True and mac.opened == [0]
     assert report["face_model"] == {"path": str(config.face_model_path()), "present": True}
@@ -1174,7 +1174,7 @@ def test_accessibility_is_reported_as_optional_with_what_it_adds():
 def test_the_doctor_says_what_it_found_on_a_mac_that_is_set_up():
     text = setup.doctor_text(facts(skydive={"installed": True, "running": True}))
     head = text.splitlines()
-    assert head[0] == "gazebox 0.3.0, Python 3.12.3, macOS 26.1 on arm64"
+    assert head[0] == f"gazebox {__version__}, Python 3.12.3, macOS 26.1 on arm64"
     assert head[1] == "needs: macOS 13 or later on Apple silicon"
     assert head[2] == "data dir: /home/me/.gazebox"
     assert head[3] == "macOS gives the permissions to the app gazebox is started from, which is Terminal."
