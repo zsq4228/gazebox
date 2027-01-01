@@ -141,8 +141,8 @@ def print_steps(settings: config.Settings) -> None:
         f"   {held}, or {seconds:.0f} s{follows}.\n"
         '   Then tell Skydive what to do: "click this", "what is this", "rename this to draft".\n\n'
         f'If Skydive does not go by the frame, name it: "click {SPOKEN_FALLBACK}".\n'
-        "Select first, then speak: Skydive often starts before you have finished the sentence, and it takes mouse\n"
-        "and keyboard input for you taking over.\n"
+        "Select first, then speak: Skydive often starts acting before you have finished the sentence, and it reads\n"
+        f"mouse movement and typing as you taking over. Holding {held} may count as typing.\n"
         f"Do not hold {held} while Skydive is waiting for you to confirm an action: it may take a key press for\n"
         "your answer."
     )

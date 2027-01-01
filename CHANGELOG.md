@@ -10,17 +10,17 @@ gazebox runs on macOS 13 or later on Apple silicon. It no longer needs the Acces
 
 ### Added
 
-- `gazebox` with no command takes a new Mac from nothing to running. It goes through the Camera permission, the face model, the calibration, Input Monitoring, a test of the key and Screen Recording, names the app macOS gives each permission to, and opens the right page of System Settings. `s` skips a step, `q` quits, and the next `gazebox` carries on from there. `gazebox setup` does the same on request.
+- `gazebox` with no command takes a new Mac from nothing to running. It goes through the Camera permission, the face model, the calibration, Input Monitoring, a test of the key and Screen Recording, names the app macOS gives each permission to and, for Input Monitoring and Screen Recording, opens the right page of System Settings. `s` and Enter skips a step, `q` and Enter quits, and the next `gazebox` carries on from there. `gazebox setup` does the same, and also says what is in place and tries the key.
 - Skydive mode needs no flag. While the Skydive app is running, each selection stays marked, and gazebox notices by itself when Skydive starts or quits. `--mode auto`, `skydive` or `plain` sets it, as does `mode` in the config file or Skydive mode in the menu.
 - Each selection says what it is. Besides the crop it keeps a scaled-down picture of the whole screen, the app and window, the URL or file, the control under your gaze when one is clearly ahead, and the text in the box. All of it is read on your Mac. Control names, the URL and the file need the Accessibility permission, which is optional. `--no-context` keeps the crop alone.
 - When it is clear which control you looked at, the selection becomes that control. The marker closes onto it and its tag names it, as in `gazebox: this = Export report`. `--no-snap-elements` keeps the box.
 - A menu bar item: pause and resume (the camera is off while paused), re-centre, recalibrate, Skydive mode, open the config file, quit. With it, gazebox has no Dock icon. `--no-menu` runs without it.
-- A config file, `~/.gazebox/config.toml`. `gazebox config` lists every setting in effect and where it comes from, and `gazebox config --edit` creates the file with every setting explained. `gazebox --snap` and other flags work without the word `run`.
+- A config file, `~/.gazebox/config.toml`. `gazebox config` lists every setting the config file can hold, with its value and where it comes from, and `gazebox config --edit` creates the file with every setting explained. `gazebox --snap` and other flags work without the word `run`.
 - Re-centre. A dot in the middle of the screen measures how far the estimate is off today, from one look. It is shown at start-up, and a double tap of the key brings it back.
 - gazebox notices when your head has moved since calibration. The next box is then larger and says "You have moved since calibrating."
 - The MCP server has four tools, all read-only: `get_gaze_selection`, `wait_for_gaze_selection`, `get_gaze_context` and `list_gaze_selections`. A result is what gazebox read at the selection, as text, followed by the crop. The plugin gained a setup skill.
 - `gazebox doctor --json` prints the report as one JSON object, `--fix` opens the System Settings page of the first permission that is off, and `--skip-camera` leaves the camera alone.
-- `--trace` writes a small file about every selection (gaze points, key timing, the box; no pixels, no key names), so that a selection that missed can be replayed. `gazebox calibrate --record` saves what the camera measured during a calibration, without any image, and `gazebox eval FILE` fits it again.
+- `--trace` writes a small file about every selection (gaze points, head position and turn, key timing, the box; no pixels, no key names), so that a selection that missed can be replayed. `gazebox calibrate --record` saves what the camera measured during a calibration, without any image, and `gazebox eval FILE` fits it again.
 - `--marker-scale` sets the marker's size, and `--no-marker-follows-content` keeps a marker up whatever is under it.
 - `--hotkey-backend` chooses the key listener, and the key can be written `right_option`, `right_command`, `right_control` or `right_shift`.
 - `gazebox skydive --open` also opens Skydive.
@@ -32,7 +32,7 @@ gazebox runs on macOS 13 or later on Apple silicon. It no longer needs the Acces
 
 - Each start shows a dot in the middle of the screen. Look at it and tap the key, and gazebox lines itself up with how you are sitting. Esc skips it, and it goes away by itself after 20 seconds. `--no-recenter` turns it off.
 - The box is no longer square. Its width and height each come from the error that calibration measured on that axis, so that the box holds what you look at about 95% of the time. It is usually taller than wide. Each side stays between 160 px and 0.6 of the screen's height. Before, it was a square of three times the error.
-- The box waits for your gaze to settle and then jumps there, and a release captures the box you saw. Before, it trailed behind your gaze. `--box-follow drag` brings that back.
+- The box waits for your gaze to settle and then jumps there, and a release captures the box you saw. It stays still under a still gaze, also when the signal is jittery. Before, it trailed behind your gaze. `--box-follow drag` brings that back.
 - Calibration fits all 17 dots and tests every one of them with a model fitted on the others. Before, 13 were fitted and 4 tested. Frames in which the eyes were plainly elsewhere are dropped, and a dot that got too few frames is shown once more.
 - With `--snap`, the first candidate is taken at once. A tap takes the next one and Esc goes back to the whole region. Before, you waited 2 seconds to accept. Claude is only asked when gazebox could not name a control itself.
 - The marker has a thicker line and a larger tag, and both grow on a larger screen. For Skydive it stays up to 60 seconds, not 20. It also goes when what it frames scrolls away or changes.
@@ -46,7 +46,6 @@ gazebox runs on macOS 13 or later on Apple silicon. It no longer needs the Acces
 ### Fixed
 
 - A quick look, press and release captured the place you had looked at before. A release now never uses gaze from before the key went down.
-- The steady box no longer hops about under a still gaze when the signal is jittery.
 - The text under the box or the dot was cut short with some fonts.
 
 ## 0.3.0 - 2026-12-25

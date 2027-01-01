@@ -199,6 +199,7 @@ def test_assets_readme_states_the_example_and_the_rule_as_the_script_and_the_cod
         f"a box of {w} x {h} px",
         f"a mean error of about {script.EXAMPLE_ERROR_PX:.0f} px, which is {degrees:.1f} degrees",
         f"The {len(looks)} small marks",
+        f"keeps every mark {script.LOOK_CLEAR_PX:g} px clear of the box's edge",
         f"{held} of the {len(looks)} fall inside it",
         f"and {len(looks) - held} fall outside",
         f"reaches {reach:.2f} times the root-mean-square error",
@@ -396,12 +397,18 @@ def test_box_scale_figure_shows_the_rule_the_box_is_sized_by():
     fx, fy, fw, fh = box_of(frame)
     fx, fy = fx - SCREEN[0] / 2, fy - SCREEN[1] / 2
     assert (fw, fh) == script.example_estimator().box_wh
+    widest = max(float(r.get("stroke-width")) for r in root.iter(SVG + "rect") if box_of(r) == box_of(frame))
+    assert widest > float(frame.get("stroke-width"))  # the white line under the frame, which covers more
     held = 0
     for mark in marks:
         cx, cy = float(mark.get("cx")), float(mark.get("cy"))
         inside = fx <= cx <= fx + fw and fy <= cy <= fy + fh
         assert (mark.get("fill") != "none") == inside, "a dot is inside the box and a ring is outside it"
         held += inside
+        # No mark lies under the frame's line or the white line beneath it: a reader who counts can tell every one.
+        gap = min(abs(cx - fx), abs(cx - fx - fw)) if fy <= cy <= fy + fh else math.inf
+        gap = min(gap, min(abs(cy - fy), abs(cy - fy - fh)) if fx <= cx <= fx + fw else math.inf)
+        assert gap >= float(mark.get("r")) + widest / 2, f"the mark at {cx:g}, {cy:g} touches the frame's line"
     # As many inside as the setting promises, to the nearest mark, and the figure does show a miss.
     assert abs(held / len(marks) - coverage) <= 0.5 / len(marks) + 1e-9
     assert 0 < held < len(marks)

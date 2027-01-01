@@ -46,6 +46,10 @@ SECTIONS = [
     ("License", "许可"),
 ]
 QUICK_START_BY_LINE = 30
+# The page has grown with what it has to say. These keep it from growing unnoticed: the English file's
+# words as `words_only` leaves them, and the lines of either file.
+MAX_WORDS = 2450
+MAX_LINES = 260
 # Years of the papers in the acknowledgements, and the day the claims about other products were checked.
 CITED = {"1999", "2005", "2012"}
 CHECKED_ON = "2026-12-31"
@@ -179,6 +183,14 @@ def test_what_it_is_what_it_looks_like_and_how_to_run_it_come_first(lang):
     assert "uv tool install" in blocks[1] and blocks[1].strip().splitlines()[-1] == "gazebox"
 
 
+@pytest.mark.parametrize("lang", FILES)
+def test_the_page_does_not_grow_unnoticed(lang):
+    assert len(read(lang).splitlines()) <= MAX_LINES
+    if lang == "en":
+        words = [w for w in words_only(read(lang)).split() if re.search(r"[A-Za-z0-9]", w)]
+        assert len(words) <= MAX_WORDS, f"{len(words)} words: cut something, or raise MAX_WORDS on purpose"
+
+
 def test_header_sentence_is_the_project_description():
     description = re.search(r'(?m)^description\s*=\s*"(.*)"\s*$', PYPROJECT).group(1)
     header = re.search(r"<p><b>(.+?)</b></p>", read("en")).group(1)
@@ -254,11 +266,6 @@ def ci_macos_versions() -> list[str]:
     return re.findall(r"macos-(\d+)", re.search(r"(?m)^\s+os: \[(.+)\]$", CI).group(1))
 
 
-def marker_png_scale(script) -> float:
-    """The scale marker.png draws the screen at, for the box the product gives the example calibration."""
-    return script.marker_png_scale(script.box_at((script.SCREEN_W / 2, script.SCREEN_H / 2)))
-
-
 def box_figure_counts() -> tuple[int, int]:
     """How many marks box-scale.svg shows, and how many of them are dots inside the box."""
     svg = (ASSETS / "box-scale.svg").read_text(encoding="utf-8")
@@ -280,8 +287,6 @@ def known_numbers() -> dict[str, object]:
         f"{round(dots * (calibration.SETTLE_S + calibration.COLLECT_S), -1):.0f}": "seconds a calibration takes",
         f"{config.FACE_MODEL_BYTES / 1e6:.1f}": "config.FACE_MODEL_BYTES, in MB",
         f"{config.SKYDIVE_PIN_S:.0f}": "config.SKYDIVE_PIN_S",
-        f"{marker_png_scale(script):g}": "the scale of marker.png",
-        str(config.TAG_NAME_CHARS): "config.TAG_NAME_CHARS",
         f"{context.OCR_DEADLINE_S:g}": "context.OCR_DEADLINE_S",
         f"{context.DEADLINE_S:g}": "context.DEADLINE_S",
         f"{s.box_coverage:.0%}": "Settings.box_coverage",
@@ -318,7 +323,7 @@ def test_every_number_in_the_text_comes_from_the_code(lang):
     known = known_numbers()
     text = words_only(read(lang)).replace(CHECKED_ON, " ")
     quoted = re.findall(r"(?<![\w.-])\d+(?:\.\d+)?%?(?![\w-]|\.\d)", text)
-    assert len(quoted) > 40
+    assert len(quoted) > 30
     unknown = sorted({n for n in quoted if n not in known})
     assert not unknown, f"{FILES[lang].name} quotes {unknown}: say in known_numbers() where each comes from"
     assert read(lang).count(CHECKED_ON) == 2  # what is said of Skydive, and of the related projects
@@ -354,11 +359,9 @@ def test_numbers_are_said_of_the_things_they_measure():
         ("three macOS permissions", "三项 macOS 权限"),
         (f"or {pin} seconds", f"满 {pin} 秒"),
         (f"{pin} while marking for Skydive", f"为 Skydive 做标记时是 {pin}"),
-        (f"at {marker_png_scale(script):g} of its size on screen", f"屏幕上的 {marker_png_scale(script):g} 倍"),
         ("four MCP tools", "四个 MCP 工具"),
         (f"up to {snap.MAX_CANDIDATES} candidates", f"最多 {snap.MAX_CANDIDATES} 个候选"),
-        (f"longer than {config.TAG_NAME_CHARS} characters", f"超过 {config.TAG_NAME_CHARS} 个字符"),
-        (f"up to {context.OCR_DEADLINE_S:g} seconds later", f"最多再等 {context.OCR_DEADLINE_S:g} 秒"),
+        (f"runs beside it and gets {context.OCR_DEADLINE_S:g} seconds", f"同时进行，时限是 {context.OCR_DEADLINE_S:g} 秒"),
         (f"covers {fovea[0]} to {fovea[1]} degrees", f"只有 {fovea[0]} 到 {fovea[1]} 度"),
         (f"typically {webcam[0]} to {webcam[1]} degrees off", f"通常偏 {webcam[0]} 到 {webcam[1]} 度"),
         (
@@ -366,10 +369,10 @@ def test_numbers_are_said_of_the_things_they_measure():
             f"{looks - held} are not",
             f"{looks} 个位置：{held} 个在框内，{looks - held} 个在框外",
         ),
-        (f"about {s.box_coverage:.0%} of the time", f"大约 {s.box_coverage:.0%} 的机会"),
+        (f"the box holds what you look at about {s.box_coverage:.0%} of the time", f"让框有大约 {s.box_coverage:.0%} 的机会"),
         (
-            f"between {s.box_min} px and {s.box_max_frac:g} of the screen's height",
-            f"最短 {s.box_min} px，最长是屏幕高度的 {s.box_max_frac:g}",
+            f"Each side stays between {s.box_min} px and {s.box_max_frac:g} of the screen's height",
+            f"每条边最短 {s.box_min} px，最长是屏幕高度的 {s.box_max_frac:g} 倍",
         ),
         (f"on screen {skip_ms} ms earlier", f"{skip_ms} 毫秒前屏幕上的那个框"),
         (f"{s.posture_widen:g} times larger", f"放大到 {s.posture_widen:g} 倍"),
@@ -388,8 +391,10 @@ def test_numbers_are_said_of_the_things_they_measure():
         assert en in english, en
         assert zh in chinese, zh
     assert "Apple silicon" in english and "Apple silicon" in setup.REQUIRES and "Apple 芯片" in chinese
-    # The flowchart is one block for both files.
+    # The flowchart is one block for both files. It runs from top to bottom: GitHub scales a chart to the width
+    # of the page, and a chain this long laid out from left to right comes out too small to read.
     (chart,) = [body for info, body in fenced(english) if info == "mermaid"]
+    assert chart.startswith("flowchart TD\n")
     for drawn in (
         f"{features.N_LANDMARKS} points",
         f"median of {s.settle_window_s:g} s",
@@ -479,7 +484,12 @@ def test_names_and_paths_are_the_ones_in_the_code(lang):
     for permission in ("摄像头", "输入监控", "屏幕录制", "辅助功能"):
         assert permission in read("zh")
     if lang == "en":
-        assert text.count(skydive.SPOKEN_FALLBACK) == 2  # in the Skydive section and under Troubleshooting
+        assert text.count(skydive.SPOKEN_FALLBACK) == 1  # in the section about Skydive
+    # Accessibility is optional, so the page has to say where it is switched on: the first run never asks.
+    assert setup.permissions.settings_path("accessibility") in read("en")
+    assert "系统设置 > 隐私与安全性 > 辅助功能" in read("zh")
+    # Screen Recording has another name on its page of System Settings, and in Chinese another one again.
+    assert "系统设置 > 隐私与安全性 > 录屏与系统录音" in read("zh")
 
 
 @pytest.mark.parametrize("lang", FILES)
@@ -572,7 +582,13 @@ def test_both_files_say_plainly_what_skydive_does_not_do_and_when_that_was_check
 def test_what_is_tested_on_a_mac_is_said_once_and_no_more_is_claimed():
     english, chinese = read("en"), read("zh")
     assert english.count("in CI") == 1 and chinese.count("CI 里") == 1
-    assert "has not been tried with Skydive yet" in english and "还没有和 Skydive 一起试过" in chinese
+    # What has not been tried is said where the feature is described, and what is tested by hand says by whom.
+    for text, heading, untried, by_hand in (
+        (english, SECTIONS[1][0], "has not been tried with Skydive yet", "has not yet done so for this version"),
+        (chinese, SECTIONS[1][1], "还没有和 Skydive 一起试过", "这个版本还没有测过"),
+    ):
+        assert untried in text.split(f"## {heading}\n", 1)[1].split("\n## ", 1)[0]
+        assert text.count(untried) == 1 and text.count(by_hand) == 1
     for claim in (r"tested with Skydive", r"works with Skydive\b", r"verified (?:with|on) Skydive", r"Skydive (?:reads|follows) the marker"):
         assert not re.search(claim, english), claim
     # What CI is said to cover is what its macOS smoke tests are.

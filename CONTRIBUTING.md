@@ -26,7 +26,7 @@ A change in behaviour comes with a test. For a bug, write the test that fails fi
 
 ## Change the README
 
-The README is two files, `README.md` in English and `README.zh-CN.md` in Chinese. Change both. `tests/test_readme.py` fails when their headings or code blocks differ, when a link or picture is missing, and when a number, flag or setting in them is not the one in the code.
+The README is two files, `README.md` in English and `README.zh-CN.md` in Chinese. Change both. `tests/test_readme.py` fails when their headings or code blocks differ, when a link or picture is missing, and when a number, flag or setting in them is not the one in the code. It also stops the page from growing unnoticed: to add something, cut something, or raise the limit in the test on purpose.
 
 ## Regenerate the figures
 
@@ -54,7 +54,7 @@ Webcam gaze tracking depends on the room and on the person. When the box lands i
 
 Two files say more than a description can. Both hold numbers only.
 
-- A trace. Start gazebox with `--trace`, make the selection that goes wrong, and attach the newest file from `~/.gazebox/traces`. It holds the gaze estimates, the key timing and the box of that selection. It holds no pixels and no key names.
+- A trace. Start gazebox with `--trace`, make the selection that goes wrong, and attach the newest file from `~/.gazebox/traces`. It holds the gaze estimates, the head's position and turn, the key timing and the box of that selection. It holds no pixels and no key names.
 - A recording. `gazebox calibrate --record` saves what the camera measured on every frame of a calibration to `~/.gazebox/recordings`: gaze features, face landmarks and head pose, and never an image. `gazebox eval FILE` fits it again. Landmarks describe the shape of your face, so attach one only if you are comfortable with that.
 
 Check a screenshot for anything private before you attach it.

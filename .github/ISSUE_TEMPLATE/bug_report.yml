@@ -78,7 +78,7 @@ body:
     attributes:
       label: Trace or recording (accuracy reports)
       description: |
-        For a selection that went wrong: start gazebox with `--trace`, make that selection again, and attach the newest file from `~/.gazebox/traces`. It holds gaze estimates, key timing and the box, no pixels and no key names.
+        For a selection that went wrong: start gazebox with `--trace`, make that selection again, and attach the newest file from `~/.gazebox/traces`. It holds gaze estimates, head position and turn, key timing and the box, no pixels and no key names.
         For a calibration that came out badly: `gazebox calibrate --record`, and attach the file it names. It holds gaze features, face landmarks and head pose, and never an image.
     validations:
       required: false

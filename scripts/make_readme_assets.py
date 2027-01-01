@@ -53,6 +53,9 @@ SCREEN_MM = 286.0  # width of that panel
 EXAMPLE_RMS_PX = (85.0, 110.0)
 ESTIMATE_BEARING = math.radians(-40)  # which way the example estimate is off, seen from where the eye rests
 LOOKS = 40  # how many places box-scale.svg shows the point looked at could be, for one estimate
+# No mark's centre comes nearer than this to the box's edge, in screen pixels: its own radius and half of the
+# frame's widest line. A mark under the line cannot be told for one the box holds or one it misses.
+LOOK_CLEAR_PX = 13.0
 FOVEA_DEG = (1.0, 2.0)  # the README's figure for the fovea
 WEBCAM_ERROR_DEG = (2.0, 5.0)  # the README's figure for webcam gaze tracking
 SPOKEN = "click this"
@@ -309,13 +312,36 @@ def example_looks() -> list[tuple[float, float]]:
     i-th lies as far out as that share of them does, each one a golden angle
     on from the last, so the cloud is even and comes out the same on every
     run. How many of them the real box holds is then counted, not assumed.
+
+    The first mark's bearing is the smallest whole number of degrees that
+    leaves every mark LOOK_CLEAR_PX clear of the box's edge, so that each one
+    is drawn plainly inside the frame or plainly outside it.
     """
     golden = math.pi * (3.0 - math.sqrt(5.0))
-    out = []
-    for i in range(LOOKS):
-        r = math.sqrt(-2.0 * math.log(1.0 - (i + 0.5) / LOOKS))
-        out.append((EXAMPLE_RMS_PX[0] * r * math.cos(i * golden), EXAMPLE_RMS_PX[1] * r * math.sin(i * golden)))
-    return out
+    half_w, half_h = (side / 2 for side in example_estimator().box_wh)
+
+    def placed(turn: float) -> list[tuple[float, float]]:
+        out = []
+        for i in range(LOOKS):
+            r = math.sqrt(-2.0 * math.log(1.0 - (i + 0.5) / LOOKS))
+            bearing = turn + i * golden
+            out.append((EXAMPLE_RMS_PX[0] * r * math.cos(bearing), EXAMPLE_RMS_PX[1] * r * math.sin(bearing)))
+        return out
+
+    def from_edge(x: float, y: float) -> float:
+        over_x, over_y = abs(x) - half_w, abs(y) - half_h
+        if over_x <= 0 and over_y <= 0:
+            return min(-over_x, -over_y)
+        return math.hypot(max(over_x, 0.0), max(over_y, 0.0))
+
+    for degrees in range(360):
+        looks = placed(math.radians(degrees))
+        if all(from_edge(x, y) >= LOOK_CLEAR_PX for x, y in looks):
+            return looks
+    raise SystemExit(
+        f"make_readme_assets: no bearing leaves all {LOOKS} marks {LOOK_CLEAR_PX:g} px clear of the example box's "
+        "edge.\nChange LOOKS or LOOK_CLEAR_PX in scripts/make_readme_assets.py, then run it again."
+    )
 
 
 def gaze_disc(cx: float, cy: float, colour: str, strength: float) -> list[str]:
@@ -1143,6 +1169,13 @@ def box_scale_svg() -> str:
     ])  # fmt: skip
     # Where the place looked at can be for this estimate: a dot where the box holds it, a ring where it does not.
     small = 3.0 / scale
+    widest = max(p.stroke[2] for p in frame_only(paint_overlay(pin=box)) if p.stroke)
+    if small + widest / 2 > LOOK_CLEAR_PX:
+        raise SystemExit(
+            f"make_readme_assets: a mark in box-scale.svg is {small:.1f} px in radius and the frame's line reaches "
+            f"{widest / 2:g} px from the box's edge. LOOK_CLEAR_PX ({LOOK_CLEAR_PX:g}) keeps less than that clear.\n"
+            "Raise LOOK_CLEAR_PX in scripts/make_readme_assets.py, then run it again."
+        )
     cloud = group([
         el("circle", cx=x, cy=y, r=small, fill=MUTED) if inside
         else el("circle", cx=x, cy=y, r=small, fill="none", stroke=INK, stroke_width=hair)

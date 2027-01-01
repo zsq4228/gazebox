@@ -464,7 +464,7 @@ class GazeboxApp:
             + self._pointer_notice()
             + (
                 f"Tracing is on: every selection writes a small file to {config.traces_dir()} "
-                "(gaze points and key timing, no pixels).\n"
+                "(gaze points, head position and turn, key timing and the box; no pixels, no key names).\n"
                 if self.settings.trace
                 else ""
             )

@@ -35,18 +35,18 @@ uv tool install --python 3.12 "gazebox[all] @ https://github.com/zsq4228/gazebox
 gazebox
 ```
 
-The first `gazebox` takes you through what is missing: three macOS permissions, a 3.8 MB face model, a calibration of about 30 seconds and a test of the key. Later runs start at once. [First run](#first-run) has the details.
+The first `gazebox` takes you through what is missing: three macOS permissions for your terminal app (Camera, Input Monitoring, Screen Recording), a 3.8 MB face model, a calibration of about 30 seconds and a test of the key. Later runs start at once. [First run](#first-run) has the details.
 
-To select, hold <kbd>right Option</kbd>, look at the thing, and release. A blue box shows where gazebox thinks you are looking, and on release what is in it is captured. Each start also shows a dot in the middle of the screen. Look at it and tap the key, and gazebox lines itself up with how you are sitting today.
+While you hold the key, a blue box shows where gazebox thinks you are looking. On release gazebox captures what is inside it. Each start also shows a dot in the middle of the screen. Look at it and tap the key, and gazebox lines itself up with how you are sitting today.
 
 ## Use it with Skydive
 
 Skydive is the voice-and-screen mode of the ChatGPT desktop app.
 
 > [!NOTE]
-> Skydive loads no plugins and no MCP servers. This was checked against OpenAI's documentation and the shipped app on 2026-12-31. gazebox reaches Skydive through the screen and through nothing else.
+> Skydive loads no plugins and no MCP servers. This was checked against OpenAI's documentation and the shipped app on 2026-12-31. gazebox can only show it things on screen, and this version's marker has not been tried with Skydive yet.
 
-Skydive does watch your screen, and its settings have a Custom instructions field. gazebox uses those two things.
+Skydive watches your screen, and its settings have a Custom instructions field. gazebox uses those two things.
 
 1. Run `gazebox skydive` once. Paste the text it prints into the ChatGPT desktop app under Settings > Integrations > Skydive > Custom instructions. It tells Skydive what the marker means.
 2. Start `gazebox`. While Skydive is running, each selection stays marked with a magenta frame tagged `gazebox: this`. gazebox notices by itself when Skydive starts or quits.
@@ -55,12 +55,12 @@ Skydive does watch your screen, and its settings have a Custom instructions fiel
 <p align="center">
   <img src="docs/assets/marker.png" width="720" alt="Two panels. Left, on a white page: a magenta frame tagged 'gazebox: this' around a region with some text, a picture and a button. Right, on a dark page: the same kind of frame closed onto the button alone, tagged 'gazebox: this = Export'.">
 </p>
-<p align="center"><sub>gazebox's own overlay over a sketched page, at 0.8 of its size on screen. Left: the marker on a region. Right: the marker closed onto one control, which needs the optional Accessibility permission.</sub></p>
+<p align="center"><sub>gazebox's own overlay over a sketched page. Left: the marker on a region. Right: the marker closed onto one control, which needs the optional Accessibility permission.</sub></p>
 
 - The marker stays until your next selection, a tap of the key, or 60 seconds. It goes sooner when what it frames scrolls away or changes. Clicks pass through it.
-- Select first, then speak. Skydive often starts before you finish the sentence, and it takes mouse and keyboard input for you taking over. So gazebox never moves the pointer while it marks selections for Skydive.
-- If Skydive does not go by the frame, name it: "click the thing inside the magenta frame".
-- Skydive may count as running whenever it is installed. To stop the marking, untick Skydive mode in the gazebox menu or start with `--mode plain`.
+- Select first, then speak. Skydive often starts acting before you finish the sentence, and it reads mouse movement and typing as you taking over. The hold key may count as typing.
+- If Skydive does not go by the frame, name it: "click the thing inside the magenta frame". `--marker-scale 1.5` draws the marker larger. If Skydive still ignores it, please open an issue.
+- gazebox can only tell that the Skydive app is running, and that may be all the time once it is installed. To stop the marking, untick Skydive mode in gazebox's menu-bar item or start with `--mode plain`.
 
 ## Use it with Codex, ChatGPT and Claude Code
 
@@ -71,7 +71,7 @@ codex plugin marketplace add zsq4228/gazebox
 codex plugin add gazebox@gazebox
 ```
 
-You can also add the marketplace, restart the ChatGPT desktop app and install gazebox from its plugin directory. Then select something and say "fix this".
+Or run only the first line, restart the ChatGPT desktop app and install gazebox from its plugin directory. Then select something and say "fix this".
 
 | Tool | What the agent gets |
 |---|---|
@@ -86,8 +86,6 @@ The plugin does not contain gazebox. It starts the one you installed, and its se
 claude mcp add gazebox -- "$(command -v gazebox)" mcp
 ```
 
-`gazebox --snap` brings Claude in earlier. When gazebox cannot name a control itself, it sends the crop to the Claude API, and the first of up to 3 candidates becomes the selection. Tap the key for the next one, or press <kbd>Esc</kbd> for the whole region. This needs `ANTHROPIC_API_KEY`, and the model is `claude-opus-5-5` unless `--model` names another.
-
 ## What a selection carries
 
 | Part | What it holds | Needs |
@@ -95,78 +93,80 @@ claude mcp add gazebox -- "$(command -v gazebox)" mcp
 | Crop | A PNG of the region, also on the clipboard | Screen Recording |
 | Screen | A scaled-down picture of the whole screen at that moment | Screen Recording |
 | Place | The app, the window title, and the URL or file the window shows | Accessibility for the URL and the file |
-| Control | The control under your gaze and the path to it, when one is clearly ahead of the rest. Otherwise a shortlist. | Accessibility |
+| Control | The control under your gaze and the path to it, when it is clear which one. Otherwise a shortlist. | Accessibility |
 | Text | The lines of text in the box, nearest to your gaze first | Apple's Vision bindings, which `[all]` installs |
 
-The words are read on your Mac: names through the macOS accessibility interface, text by Apple's Vision framework. Accessibility is optional, and without it a selection still has everything else.
+The description is made on your Mac: names come through the macOS accessibility interface, and text is read by Apple's Vision framework.
 
-When it is clear which control you meant, the selection becomes that control. The frame closes onto it, and the tag reads `gazebox: this = Export` for a control named Export. Names longer than 32 characters are left off the tag. The name arrives a fraction of a second after the release, and the text up to 2 seconds later. `--no-snap-elements` keeps the box, and `--no-context` keeps the crop alone.
+When it is clear which control you meant, the selection becomes that control. The frame closes onto it, and the tag reads `gazebox: this = Export` for a control named Export. `--no-snap-elements` keeps the box, and `--no-context` keeps the crop alone.
+
+With `--snap`, gazebox asks Claude which thing you meant when it cannot name a control itself. It sends the crop to the Claude API, and the first of up to 3 candidates becomes the selection. Tap the key for the next one, or press <kbd>Esc</kbd> for the whole region. This needs `ANTHROPIC_API_KEY`, and the model is `claude-opus-5-5` unless `--model` names another.
 
 ## Why a box and not a cursor
 
 <p align="center">
   <img src="docs/assets/box-scale.svg" width="720" alt="Three views of the same patch of screen, to scale, each with a ruler in degrees. A: the fovea, 1 to 2 degrees across. B: a ring from 2 to 5 degrees around it, with one gaze estimate on it. C: a magenta box around that estimate, which still contains the fovea, and 40 small marks, 38 of them inside the box.">
 </p>
-<p align="center"><sub>A: the part of the eye that sees sharply covers 1 to 2 degrees. B: a webcam's estimate of where you look is typically 2 to 5 degrees off. The dot is one such estimate. C: the box around that estimate still holds what you looked at. The small marks are 40 places the real point could be for this estimate: 38 are inside the box and 2 are not.</sub></p>
+<p align="center"><sub>To scale, for an example calibration. The rulers are in degrees of visual angle.</sub></p>
 
-- 2 to 5 degrees is a few centimetres on a laptop screen. The range is what published webcam trackers report. gazebox's own error has not been measured across many people, and calibration tells you yours.
-- The box is sized from your own error. Each side is made long enough to hold what you look at about 95% of the time, between 160 px and 0.6 of the screen's height. A coarse calibration hits that limit, and gazebox then says how often to expect a hit.
+- A: the part of the eye that sees sharply covers 1 to 2 degrees.
+- B: a webcam's estimate of where you look is typically 2 to 5 degrees off, a few centimetres on a laptop screen. The dot is one such estimate. The range is what published webcam trackers report. gazebox's own error has not been measured across many people, and calibration tells you yours.
+- C: the box around that estimate still holds what you looked at. The small marks are 40 places the real point could be for this estimate: 38 are inside the box and 2 are not.
+- The box is sized from the error that calibration measured on you. Its width and height are set so that the box holds what you look at about 95% of the time. That is a calculation and not a count of hits, and it assumes that you sit as you did when you calibrated. Each side stays between 160 px and 0.6 of the screen's height. A coarse calibration hits that limit, and gazebox then says how often to expect a hit.
 - The box waits for your gaze to settle and then jumps there, so your eyes do not end up chasing it. A release takes the box that was on screen 80 ms earlier, because the eyes often leave just as the key comes up.
-- You sit differently every day. The dot at start-up corrects for that, and a double tap of the key brings the dot back. When your head has moved since calibration, the next box is 1.5 times larger and says so.
+- A double tap of the key brings the start-up dot back. When your head has moved since calibration, the next box is 1.5 times larger and says so.
 
 ## First run
 
-`gazebox` with no command looks at what is in place and takes the first step that is missing. At every wait, <kbd>s</kbd> skips the step and <kbd>q</kbd> quits, and the next `gazebox` carries on from there. `gazebox setup` goes through all of it again on request. `gazebox doctor` reports the same things and changes nothing.
+`gazebox` with no command looks at what is in place and takes the first step that is missing. At every wait you can skip the step or quit, and the next `gazebox` carries on from there. `gazebox setup` also says what is in place and tries the key. `gazebox doctor` only reports: it asks for no permission and downloads nothing, though it switches the camera on for a moment.
 
-macOS gives permissions to the app you start gazebox from, such as Terminal or iTerm, and not to gazebox. gazebox names that app and opens the right page of System Settings.
+macOS gives permissions to the app you start gazebox from, such as Terminal or iTerm, and not to gazebox. gazebox names that app and, for Input Monitoring and Screen Recording, opens the right page of System Settings. For the camera, macOS shows a prompt of its own.
 
 | Permission | What gazebox does with it | Needed |
 |---|---|---|
-| Camera | Follows your gaze. Frames are never stored or sent. | yes |
+| Camera | Follows your gaze | yes |
 | Input Monitoring | Notices the key while another app is in front. It keeps no record of any key. | yes |
 | Screen Recording | Captures the region you select | yes |
 | Accessibility | Names the control you looked at, and the page or file | no, and the first run does not ask for it |
 
-After you switch on Input Monitoring, macOS may apply it only once the terminal app has been quit and opened again. gazebox says so when it does not hear the key, and the next run starts with the key test.
+To get control names, switch Accessibility on for the same app under System Settings > Privacy & Security > Accessibility and start gazebox again.
 
 <p align="center">
   <img src="docs/assets/calibration.svg" width="480" alt="The calibration screen: 17 numbered dots spread over a dark screen.">
 </p>
 <p align="center"><sub>The 17 calibration dots at their real positions, numbered in the order they appear. On the real screen one dot shows at a time, and it is smaller.</sub></p>
 
-Every dot is used for the fit, and every dot also tests it: its error is measured with a model fitted on the other 16. Calibrate again when the screen, the lighting or your seat changes, with `gazebox calibrate` or Recalibrate in the menu. That menu is gazebox's item in the menu bar. It also pauses tracking, which switches the camera off.
+Every dot is used for the fit and also tests it: its error is measured with a model fitted on the other 16. Calibrate again when the screen, the lighting or your seat changes, with `gazebox calibrate` or Recalibrate in the menu-bar item. That item also pauses tracking, which switches the camera off.
 
 ## How it works
 
 ```mermaid
-flowchart LR
-    cam["Webcam"] --> lm["MediaPipe face landmarks<br/>478 points, irises included"]
+flowchart TD
+    lm["MediaPipe face landmarks from the webcam<br/>478 points, irises included"]
     lm --> feat["Iris offsets, face position,<br/>head yaw and pitch"]
     feat --> reg["Ridge regression fitted in calibration,<br/>plus today's re-centre offset"]
     reg --> live["Box on the median of 0.35 s,<br/>with a dead zone"]
     live --> shot["On release: screenshot of the box<br/>shown 80 ms earlier"]
     shot --> clip["Clipboard and marker"]
-    shot --> read["Place and control, then text"]
-    read --> mcp["MCP tools"]
+    shot --> read["Place and control, then text,<br/>kept for the MCP tools"]
 ```
 
-The crop is saved, copied and marked as soon as the key comes up. The reading follows: the accessibility lookup gets 0.25 seconds, and text recognition runs beside it.
+The crop is saved, copied and marked as soon as the key comes up. The description follows: the accessibility lookup gets 0.25 seconds, and text recognition runs beside it and gets 2 seconds.
 
 ## Options
 
-`gazebox config` lists every setting in effect. `gazebox config --edit` creates `~/.gazebox/config.toml`, with every setting explained and commented out. A flag overrides the file for one run, and `gazebox --snap` is `gazebox run --snap` after the first-run check.
+`gazebox config` lists the settings the config file can hold, each with its value and where it came from. `gazebox config --edit` creates `~/.gazebox/config.toml`, with every setting explained and commented out. A flag overrides the file for one run and goes straight after `gazebox`, as in `gazebox --snap`.
 
-| In `config.toml` | Flag | What it sets | Built in |
+| In `config.toml` | Flag | What it sets | Default |
 |---|---|---|---|
-| `hotkey` | `--key` | The key to hold: `right_option`, `right_command`, `f13`, or one character | `alt_r`, right Option |
+| `hotkey` | `--key` | The key to hold: `right_option`, `right_command`, `f13`, or one character | `right_option`, listed as `alt_r` |
 | `mode` | `--mode` | Marking for Skydive: `auto` while it runs, `skydive` always, `plain` never | `auto` |
 | `pin_seconds` | `--pin` | How long a marker stays at most, for any agent that watches the screen. 0 is no marker. | 60 while marking for Skydive |
 | `marker_scale` | `--marker-scale` | The marker's size. 1 is a 6 px line and a 20 pt tag on a laptop screen. | 1 |
-| `marker_follows_content` | `--no-marker-follows-content` | Take the marker away when what it frames has changed | on |
 | `snap_elements` | `--no-snap-elements` | Let the selection become the control you looked at | on |
-| `context` | `--no-context` | Keep the screen picture and the words with each selection | on |
+| `context` | `--no-context` | Keep the screen picture and the description with each selection | on |
 | `snap` | `--snap` | Ask Claude to pick the target in the box | off |
-| `warp` | `--warp` | Move the pointer to each selection, for tools that go by the pointer | off |
+| `warp` | `--warp` | Move the pointer to each selection, for tools that go by the pointer. Never while gazebox marks selections for Skydive. | off |
 | `box_coverage` | `--box-coverage` | How often the box should hold what you look at | 0.95 |
 
 `gazebox run --help` lists the rest.
@@ -176,9 +176,9 @@ The crop is saved, copied and marked as soon as the key comes up. The reading fo
 | What | Where it goes | When |
 |---|---|---|
 | Camera frames | Worked on in memory on your Mac by MediaPipe. Never stored, never sent. | While gazebox tracks |
-| Selections: the crop, the screen picture, the words | `~/.gazebox/selections`, the last 50. The crop also goes to the clipboard. | Every selection |
+| Selections: the crop, the screen picture, the description | `~/.gazebox/selections`, the last 50. The crop also goes to the clipboard. | Every selection |
 | The screen under a marker | Looked at about twice a second, in memory only | While a marker is up |
-| Gaze points and key timing. No pixels, no key names. | `~/.gazebox/traces`, the newest 200 | Only with `--trace` |
+| Gaze points, head position and turn, key timing and the box. No pixels, no key names. | `~/.gazebox/traces`, the newest 200 | Only with `--trace` |
 | Gaze features, face landmarks and head pose. No image. | `~/.gazebox/recordings` | Only with `gazebox calibrate --record` |
 | The crop | The Anthropic API | Only with `--snap` |
 | The selection, and the screen picture when asked for | The agent that calls the MCP tools | Only when it calls them |
@@ -187,14 +187,14 @@ gazebox sends nothing to Skydive: Skydive sees its own view of your screen, with
 
 ## Status and known limits
 
-The macOS code runs in CI on real macOS 15 and macOS 26: the overlay in screen captures, key listening, reading controls and text, and a whole selection from key press to marker with a simulated camera. CI has no camera, cannot answer permission prompts and has no Skydive. Those are left to testing by hand on a Mac. This version's marker has not been tried with Skydive yet, so if Skydive ignores it, please open an issue.
+The macOS code runs in CI on real macOS 15 and macOS 26: the overlay in screen captures, key listening, reading controls and text, and a whole selection from key press to marker with a simulated camera. CI has no camera, cannot answer permission prompts and has no Skydive. The author tests those by hand on a Mac, and has not yet done so for this version.
 
 - Primary display only. A calibration belongs to one screen size.
 - The overlay may not show over a full-screen app in its own Space.
 - <kbd>Esc</kbd> also reaches the app you are using. gazebox does not intercept keys.
 - The marker shows in your own screenshots and recordings.
-- Lighting and glasses change the accuracy a great deal.
-- A control is named only when one candidate is clearly ahead. In a dense toolbar you get the box and a shortlist.
+- Light from behind you and reflections on glasses make tracking much worse.
+- In a dense toolbar no control is clearly ahead of the rest, and you get the box and a shortlist.
 - A marker stays when most of what it frames is unchanged, and a video under it never clears it.
 
 ## Troubleshooting
@@ -202,7 +202,7 @@ The macOS code runs in CI on real macOS 15 and macOS 26: the overlay in screen c
 <details>
 <summary>The box sits away from what I look at</summary>
 
-Double-tap the key and look at the dot. If that does not help, run `gazebox calibrate` with your head where it will be while you work. Light from behind you and reflections on glasses make tracking worse.
+Double-tap the key and look at the dot. If that does not help, run `gazebox calibrate` with your head where it will be while you work.
 </details>
 
 <details>
@@ -214,13 +214,7 @@ Run `gazebox doctor`. Usually Input Monitoring is off for the terminal app, or t
 <details>
 <summary>The capture shows only the desktop picture</summary>
 
-Screen Recording is off for the app gazebox was started from. Switch it on under System Settings > Privacy & Security > Screen & System Audio Recording, then quit that app and open it again.
-</details>
-
-<details>
-<summary>Skydive does not act on the marker</summary>
-
-Run `gazebox skydive` and paste the text into Skydive's Custom instructions again. Select before you speak, and name the marker: "the thing inside the magenta frame". `--marker-scale 1.5` draws it larger.
+Screen Recording is off for the app gazebox was started from. Switch it on under System Settings > Privacy & Security > Screen & System Audio Recording (Screen Recording on older macOS), then quit that app and open it again.
 </details>
 
 ## Related projects
@@ -229,11 +223,11 @@ As of 2026-12-31:
 
 - [Fovea](https://hellofovea.com/) is a commercial Mac app. You look, say "this", and the agent gets a screenshot with the spot marked.
 - [gaze-bridge](https://github.com/youfoundbruno/gaze-bridge) is open source: webcam gaze, a key to hold while you speak, snapping to controls, and an MCP server with a history tool.
-- [GazeLab](https://github.com/jocelynjia0201/GazeLab) is an open-source Swift app that draws a gaze ring and a frame for Skydive, and keeps a log of its tests with Skydive.
+- [GazeLab](https://github.com/jocelynjia0201/GazeLab) is an open-source Swift app that draws a gaze ring and a frame for Skydive, and keeps a log of its tests with Skydive. It also has an MCP server.
 - [GazeMirror](https://github.com/jscholler/GazeMirror) shows Skydive a floating mini-map with a dot where you look.
 - [Pinpoint](https://github.com/Ayush0054/pinpoint) draws a ring in place for Skydive and exposes it as an accessibility element.
 
-What gazebox brings: a box sized from the error it measured on you, a marker made to be read by an agent that watches the screen, selections that are also described in words, and open source code.
+gazebox differs in how large the selection is: the box is sized from the error that calibration measured on you. Like GazeLab, it is open source and has both a marker for an agent that watches the screen and an MCP server for agents that call tools.
 
 ## Roadmap
 

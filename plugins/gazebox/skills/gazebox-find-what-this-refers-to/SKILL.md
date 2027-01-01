@@ -28,9 +28,9 @@ they mean is inside the box or right next to it.
    While `enrichment` says pending, gazebox is still reading the selection:
    call `get_gaze_selection` again a second later for the names and the text.
 4. Work out which thing the user means, from their words and the selection
-   together. With `kind` `element`, gazebox has narrowed the selection to one
-   control and the crop shows that control. Otherwise the box is larger than
-   the target.
+   together. With `kind` `element` or `target`, the selection has been
+   narrowed to one thing and the crop shows it. With `kind` `region`, the box
+   is larger than the target.
    - `element` or `label` is present: gazebox named the target. Use it,
      unless their words plainly fit something else in the box.
    - `candidates` is gazebox's shortlist, likeliest first, with the `element`

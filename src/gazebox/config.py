@@ -234,7 +234,7 @@ class Settings:
     # wrong thing. Off, it stays until its time is up.
     marker_follows_content: bool = True
     # Write a small file about every selection to traces_dir(): gaze points,
-    # key timing and the box, no pixels (see trace.py).
+    # head position and turn, key timing and the box, no pixels (see trace.py).
     trace: bool = False
     # Show an item in the menu bar (pause, re-centre, recalibrate, Skydive
     # mode, quit) and run without a Dock icon, as menu bar apps do. Off, there
@@ -448,8 +448,8 @@ CONFIG_KEYS = (
         "trace",
         _flag,
         "Write a small file about every selection to the traces folder next to\n"
-        "this file: gaze points, key timing and the box. No pixels and no key\n"
-        "names. It is for working out why a selection missed.",
+        "this file: gaze points, head position and turn, key timing and the box.\n"
+        "No pixels and no key names. It is for working out why a selection missed.",
     ),
     ConfigKey(
         "menu_bar",

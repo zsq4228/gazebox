@@ -71,6 +71,11 @@ def test_the_steps_keep_the_user_s_hands_off_the_keys_that_mean_something_to_sky
         "Do not hold right Option while Skydive is waiting for you to confirm an action: "
         "it may take a key press for your answer."
     ) in flat
+    # Why the selection comes first. That a bare modifier key counts as typing is likely and not confirmed.
+    assert (
+        "Select first, then speak: Skydive often starts acting before you have finished the sentence, and it "
+        "reads mouse movement and typing as you taking over. Holding right Option may count as typing."
+    ) in flat
 
 
 def test_the_steps_name_the_key_that_is_in_use(capsys, monkeypatch):
@@ -78,6 +83,7 @@ def test_the_steps_name_the_key_that_is_in_use(capsys, monkeypatch):
     assert skydive.main(settings=config.Settings(hotkey="right_command")) == 0
     out = capsys.readouterr().out
     assert "hold right Command, release" in out and "Do not hold right Command while" in out
+    assert "Holding right Command may count as typing." in out
     assert "right Option" not in out
     # The command line hands over the key from the config file.
     config.config_path().parent.mkdir(parents=True, exist_ok=True)

@@ -94,13 +94,13 @@ To check the animation, open `hero.svg` in a browser. To check single frames wit
 
 ## box-scale.svg
 
-The figure has no words, so the caption under it in each README explains the letters:
+The figure has no words, so the list under it in each README explains the letters:
 
 - A: the fovea, the part of the eye that sees sharply, covers 1 to 2 degrees.
 - B: a webcam's estimate of where you look lands 2 to 5 degrees away. The dot is one such estimate.
 - C: the box gazebox draws around that estimate. It still contains what you looked at. The figure over the tile, 95%, is how often it does.
 
-C also shows the rule the box is sized by. gazebox knows the estimate and not the eye, so the question is where, for this estimate, the place really looked at can be. The 40 small marks answer it: they are spread around the estimate the way the example calibration's error spreads them. They are placed by rule and not drawn at random, so the figure is the same on every run: the i-th mark lies as far out as that share of all cases does, each a golden angle on from the last. The script then counts with the real box. 38 of the 40 fall inside it and are drawn as dots, and 2 fall outside and are drawn as rings. Those two are the selections that would have missed.
+C also shows the rule the box is sized by. gazebox knows the estimate and not the eye, so the question is where, for this estimate, the place really looked at can be. The 40 small marks answer it: they are spread around the estimate the way the example calibration's error spreads them. They are placed by rule and not drawn at random, so the figure is the same on every run: the i-th mark lies as far out as that share of all cases does, each a golden angle on from the last. The first mark's bearing is the smallest whole number of degrees that keeps every mark 13 px clear of the box's edge, so that none lies under the frame's line, where it could not be told for a hit or a miss. The script then counts with the real box. 38 of the 40 fall inside it and are drawn as dots, and 2 fall outside and are drawn as rings. Those two are the selections that would have missed.
 
 The rule itself is in `gazebox.selection.box_dims`: each side reaches 2.24 times the root-mean-square error on its axis to either side of the estimate, which holds the point 95% of the time (`box_coverage`), and stays between 160 px and 0.6 of the screen's height.
 

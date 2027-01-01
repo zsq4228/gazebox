@@ -22,7 +22,8 @@ screen, and gazebox keeps running.
 1. See what is there: `gazebox doctor --json`. If the command is not found but
    `~/.gazebox/python` exists, run
    `"$(head -n 1 ~/.gazebox/python)" -m gazebox doctor --json`. When `ready`
-   is true there is nothing to set up: go to step 5.
+   is true there is nothing to set up: go to step 5. If `running_pid` is null,
+   gazebox is not running: have the user type `gazebox` first.
 2. Install it if it is missing, as a tool of its own. Do not clone it into
    the user's project or make a virtualenv there.
 
@@ -36,9 +37,10 @@ screen, and gazebox keeps running.
 3. `gazebox`, typed by the user. With no command it goes through whatever is
    missing and then starts: the Camera permission, the face model (3.8 MB),
    a calibration of 17 dots (about 30 seconds), the Input Monitoring
-   permission, a test of the key, and the Screen Recording permission. For
-   each permission it opens the right page of System Settings and names the
-   app to switch on. `s` skips a step and `q` quits; running `gazebox` again
+   permission, a test of the key, and the Screen Recording permission. macOS
+   asks about the camera in a prompt with Allow. For the other two, gazebox
+   opens the right page of System Settings and names the app to switch on.
+   `s` and Enter skips a step, `q` and Enter quits; running `gazebox` again
    carries on. When it says to quit the terminal app and open it again, that
    is what Input Monitoring needs to take effect.
 4. gazebox now runs, and stays running in that terminal window. A dot shows
@@ -74,12 +76,10 @@ what it prints. It gives the text to paste into Skydive's Custom instructions
 - No box while holding right Option: gazebox is not running, or the terminal
   app lacks Input Monitoring, or it has not been quit and opened again since
   that was switched on. `gazebox doctor` says which.
-- The capture shows only the desktop picture: the terminal app lacks Screen
-  Recording.
+- A capture shows only the wallpaper: the terminal app lacks Screen Recording.
 - The box sits far from where they look: double-tap right Option and look at
   the dot. If that does not help, run `gazebox calibrate` with the head where
   it will be while working.
 - The MCP server does not start: gazebox has to have run once, which records
   where it is installed. Then start a new chat. `GAZEBOX_BIN`, set to the
-  gazebox executable in the environment Codex is started from, overrides the
-  search.
+  gazebox executable in the environment Codex is started from, overrides it.

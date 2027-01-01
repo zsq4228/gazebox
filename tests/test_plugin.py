@@ -20,6 +20,8 @@ LAUNCHER = PLUGIN / "scripts" / "launch-gazebox-mcp"
 SELECTION_SKILL = "gazebox-find-what-this-refers-to"
 SETUP_SKILL = "gazebox-setup"
 TOOLS = ["get_gaze_selection", "wait_for_gaze_selection", "get_gaze_context", "list_gaze_selections"]
+# What a record's `kind` can be: the box, a control the box closed onto, a target Claude picked in it.
+KINDS = {"region", "element", "target"}
 
 
 def load(path: Path) -> dict:
@@ -217,6 +219,14 @@ def test_setup_skill_describes_the_first_run_as_the_code_does_it():
     # The doctor only reads, and marks what running `gazebox` deals with as `todo`: nothing for an agent to repair.
     for said in ("`gazebox doctor --json`", "`ready`", "`todo`", "`FAIL`", "only reads"):
         assert said in flat, said
+    # Ready is not running: the report says which under another key, and the check of a selection needs both.
+    assert "running_pid" in setup.report(try_camera=False)
+    assert "If `running_pid` is null, gazebox is not running: have the user type `gazebox` first." in flat
+    # macOS asks about the camera itself. The page of System Settings is opened for the other two.
+    assert "macOS asks about the camera in a prompt with Allow" in flat
+    assert "For the other two, gazebox opens the right page of System Settings" in flat
+    # A skip or a quit is a typed line, so it takes Enter.
+    assert "`s` and Enter skips a step, `q` and Enter quits" in flat
     assert "Deal with every line marked FAIL" not in flat and "downloads the face model" not in flat
     # It is installed as a tool of its own, never into the project the agent is working in.
     assert "uv tool install" in body and "Do not clone it into the user's project" in flat
@@ -227,9 +237,17 @@ def test_selection_skill_knows_a_selection_that_is_still_being_read_and_one_that
     _, body = skill(SELECTION_SKILL)
     flat = " ".join(body.split())
     assert "While `enrichment` says pending" in flat and "call `get_gaze_selection` again" in flat
-    assert "With `kind` `element`" in flat
+    # A control gazebox closed onto and a target Claude picked are both saved with a crop of that one thing.
+    assert "With `kind` `element` or `target`, the selection has been narrowed to one thing" in flat
+    assert "With `kind` `region`, the box is larger than the target" in flat
     # The agent is not asked to work out when the request was made: the server says what is stale.
     assert "puts it before the request" not in flat and "`age_seconds` is how long ago it was made" in flat
+
+
+def test_the_kinds_the_selection_skill_tells_apart_are_the_ones_the_app_saves():
+    source = (REPO / "src" / "gazebox" / "app.py").read_text(encoding="utf-8")
+    saved = {a or b for a, b in re.findall(r'"kind": "(\w+)"|kind="(\w+)"', source)}
+    assert saved == KINDS
 
 
 def test_skills_name_only_tools_the_server_has():
@@ -260,6 +278,10 @@ def test_selection_skill_names_only_fields_the_server_sends():
     sent = set(describe(record)) | {"selection_id"}  # the last is the argument that takes an id
     _, body = skill(SELECTION_SKILL)
     named = set(re.findall(r"`([a-z]+(?:_[a-z]+)*)`", body)) - set(TOOLS) - {"gazebox"}
+    # `element` is a field as well as a value of `kind`; the other two values are only values.
+    only_values = KINDS - {"element"}
+    assert only_values <= named
+    named -= only_values
     assert {"returned_before", "age_seconds", "text", "element", "label", "candidates", "other_candidates"} <= named
     assert named <= sent, named - sent
 

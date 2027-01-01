@@ -209,8 +209,8 @@ def build_parser(defaults: config.Settings, in_file: dict) -> argparse.ArgumentP
         "--trace",
         action=switch,
         default=defaults.trace,
-        help="write a small file about every selection to the traces folder: gaze points, key timing and "
-        "the box, no pixels and no key names. It lets a selection that missed be replayed later",
+        help="write a small file about every selection to the traces folder: gaze points, head position and turn, "
+        "key timing and the box, no pixels and no key names. It lets a selection that missed be replayed later",
     )
 
     run.add_argument(
